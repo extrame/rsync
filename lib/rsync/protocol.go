@@ -1,0 +1,449 @@
+package rsync
+
+import (
+	"bufio"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/user"
+	"path/filepath"
+
+	"github.com/gosync/gosync/lib/checksum"
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
+)
+
+const (
+	PROTOCOL_VERSION = 32
+	BLOCK_SIZE      = 700
+)
+
+type SSHConfig struct {
+	User     string
+	Host     string
+	Port     int
+	KeyFile  string
+	Password string
+	Timeout  int
+}
+
+type Protocol struct {
+	reader   *bufio.Reader
+	writer   *bufio.Writer
+	session  *ssh.Session
+	client   *ssh.Client
+	proto    int
+	compatFlags int32
+}
+
+func NewProtocol() *Protocol {
+	return &Protocol{proto: PROTOCOL_VERSION}
+}
+
+func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool) error {
+	config := &ssh.ClientConfig{
+		User:            sshConfig.User,
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+	}
+
+	var authMethods []ssh.AuthMethod
+	if sshConfig.Password != "" {
+		authMethods = append(authMethods, ssh.Password(sshConfig.Password))
+	}
+
+	if sshConfig.KeyFile != "" {
+		signer, err := loadKeyFile(sshConfig.KeyFile)
+		if err == nil {
+			authMethods = append(authMethods, ssh.PublicKeys(signer))
+		}
+	}
+
+	if sock := os.Getenv("SSH_AUTH_SOCK"); sock != "" {
+		if agentClient, err := connectAgent(sock); err == nil {
+			if keys, err := agentClient.List(); err == nil && len(keys) > 0 {
+				authMethods = append(authMethods, ssh.PublicKeysCallback(agentClient.Signers))
+			}
+		}
+	}
+
+	if len(authMethods) == 0 {
+		usr, _ := user.Current()
+		defaultKeys := []string{"id_rsa", "id_ed25519", "id_dsa"}
+		for _, keyName := range defaultKeys {
+			defaultKeyFile := filepath.Join(usr.HomeDir, ".ssh", keyName)
+			if signer, err := loadKeyFile(defaultKeyFile); err == nil {
+				authMethods = append(authMethods, ssh.PublicKeys(signer))
+				break
+			}
+		}
+	}
+
+	if len(authMethods) == 0 {
+		return fmt.Errorf("no authentication method available")
+	}
+
+	config.Auth = authMethods
+
+	addr := fmt.Sprintf("%s:%d", sshConfig.Host, sshConfig.Port)
+	client, err := ssh.Dial("tcp", addr, config)
+	if err != nil {
+		return fmt.Errorf("SSH dial failed: %w", err)
+	}
+	p.client = client
+
+	session, err := client.NewSession()
+	if err != nil {
+		return fmt.Errorf("create session: %w", err)
+	}
+	p.session = session
+
+	var rsyncCmd string
+	if sender {
+		rsyncCmd = fmt.Sprintf("rsync --server --sender . %s", remotePath)
+	} else {
+		rsyncCmd = fmt.Sprintf("rsync --server . %s", remotePath)
+	}
+
+	stdin, err := session.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("stdin pipe: %w", err)
+	}
+
+	stdout, err := session.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("stdout pipe: %w", err)
+	}
+
+	stderr, err := session.StderrPipe()
+	if err != nil {
+		return fmt.Errorf("stderr pipe: %w", err)
+	}
+
+	if err := session.Start(rsyncCmd); err != nil {
+		return fmt.Errorf("start rsync: %w", err)
+	}
+
+	go func() {
+		buf := make([]byte, 1024)
+		for {
+			n, err := stderr.Read(buf)
+			if n > 0 {
+				fmt.Fprintf(os.Stderr, "[rsync] %s", string(buf[:n]))
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	p.reader = bufio.NewReader(stdout)
+	p.writer = bufio.NewWriter(stdin)
+
+	return p.handshake()
+}
+
+func connectAgent(sockPath string) (agent.Agent, error) {
+	conn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		return nil, err
+	}
+	return agent.NewClient(conn), nil
+}
+
+func loadKeyFile(keyFile string) (ssh.Signer, error) {
+	file, err := os.Open(keyFile)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+
+	buffer := make([]byte, info.Size())
+	length, err := file.Read(buffer)
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+
+	return ssh.ParsePrivateKey(buffer[:length])
+}
+
+func (p *Protocol) handshake() error {
+	proto := make([]byte, 4)
+	binary.LittleEndian.PutUint32(proto, uint32(p.proto))
+
+	if _, err := p.writer.Write(proto); err != nil {
+		return err
+	}
+
+	if err := p.writer.Flush(); err != nil {
+		return err
+	}
+
+	protoResp := make([]byte, 4)
+	if _, err := io.ReadFull(p.reader, protoResp); err != nil {
+		return fmt.Errorf("read protocol: %w", err)
+	}
+
+	remoteProto := binary.LittleEndian.Uint32(protoResp)
+	if remoteProto > uint32(p.proto) {
+		return fmt.Errorf("remote protocol %d > local %d", remoteProto, p.proto)
+	}
+	p.proto = int(remoteProto)
+
+	var err error
+	p.compatFlags, err = ReadVarintRaw(p.reader)
+	if err != nil {
+		return fmt.Errorf("read compat_flags: %w", err)
+	}
+
+	seedBuf := make([]byte, 4)
+	if _, err := io.ReadFull(p.reader, seedBuf); err != nil {
+		return fmt.Errorf("read checksum_seed: %w", err)
+	}
+
+	return nil
+}
+
+func (p *Protocol) GetReader() io.Reader {
+	return p.reader
+}
+
+func (p *Protocol) GetWriter() io.Writer {
+	return p.writer
+}
+
+func (p *Protocol) Proto() int {
+	return p.proto
+}
+
+func (p *Protocol) CompatFlags() int32 {
+	return p.compatFlags
+}
+
+func (p *Protocol) WriteMsg(tag byte, data []byte) error {
+	if tag == 0 {
+		return nil
+	}
+
+	if err := p.writer.WriteByte(tag); err != nil {
+		return err
+	}
+
+	if len(data) > 0 {
+		if _, err := p.writer.Write(data); err != nil {
+			return err
+		}
+	}
+
+	return p.writer.Flush()
+}
+
+func (p *Protocol) ReadMsg() (byte, []byte, error) {
+	tag, err := p.reader.ReadByte()
+	if err != nil {
+		return 0, nil, err
+	}
+
+	var data []byte
+	if tag != 0 {
+		data, err = p.reader.ReadBytes(0)
+		if err != nil && err != io.EOF {
+			return tag, nil, err
+		}
+		if len(data) > 0 {
+			data = data[:len(data)-1]
+		}
+	}
+
+	return tag, data, nil
+}
+
+func (p *Protocol) Close() error {
+	if p.writer != nil {
+		p.writer.Flush()
+	}
+	if p.session != nil {
+		p.session.Close()
+	}
+	if p.client != nil {
+		p.client.Close()
+	}
+	return nil
+}
+
+type FileInfo struct {
+	Name  string
+	Path  string
+	Mode  uint32
+	Size  uint64
+	Mtime uint32
+	UID   uint32
+	GID   uint32
+}
+
+func (p *Protocol) ReadFileList() ([]FileInfo, error) {
+	var files []FileInfo
+
+	for {
+		tag, data, err := p.ReadMsg()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+
+		if tag == 0 {
+			break
+		}
+
+		if tag == 'f' {
+			if fi := p.parseFileEntry(data); fi != nil {
+				files = append(files, *fi)
+			}
+		}
+	}
+
+	return files, nil
+}
+
+func (p *Protocol) parseFileEntry(data []byte) *FileInfo {
+	if len(data) < 4 {
+		return nil
+	}
+
+	fi := &FileInfo{}
+	offset := 0
+
+	pathLen := int(data[offset])
+	offset++
+
+	if len(data) < offset+pathLen {
+		return nil
+	}
+	fi.Name = string(data[offset : offset+pathLen])
+	fi.Path = fi.Name
+	offset += pathLen
+
+	if len(data) < offset+4 {
+		return nil
+	}
+	fi.Mode = binary.LittleEndian.Uint32(data[offset:])
+	offset += 4
+
+	if len(data) < offset+8 {
+		return nil
+	}
+	fi.Size = binary.LittleEndian.Uint64(data[offset:])
+	offset += 8
+
+	if len(data) >= offset+4 {
+		fi.Mtime = binary.LittleEndian.Uint32(data[offset:])
+	}
+
+	return fi
+}
+
+func (p *Protocol) SendFileList(files []FileInfo) error {
+	for _, fi := range files {
+		data := p.marshalFileEntry(fi)
+		if _, err := p.writer.Write(data); err != nil {
+			return err
+		}
+	}
+
+	if err := p.writer.WriteByte(0); err != nil {
+		return err
+	}
+
+	ioerror := make([]byte, 4)
+	binary.LittleEndian.PutUint32(ioerror, 0)
+	if _, err := p.writer.Write(ioerror); err != nil {
+		return err
+	}
+
+	return p.writer.Flush()
+}
+
+func (p *Protocol) marshalFileEntry(fi FileInfo) []byte {
+	var data []byte
+
+	flag := byte(0x40)
+
+	data = append(data, flag)
+
+	nameLen := make([]byte, 4)
+	binary.LittleEndian.PutUint32(nameLen, uint32(len(fi.Name)))
+	data = append(data, nameLen...)
+
+	data = append(data, []byte(fi.Name)...)
+
+	if fi.Size <= 0x7FFFFFFF {
+		size := make([]byte, 4)
+		binary.LittleEndian.PutUint32(size, uint32(fi.Size))
+		data = append(data, size...)
+	} else {
+		size := make([]byte, 4)
+		binary.LittleEndian.PutUint32(size, 0xFFFFFFFF)
+		data = append(data, size...)
+
+		size64 := make([]byte, 8)
+		binary.LittleEndian.PutUint64(size64, fi.Size)
+		data = append(data, size64...)
+	}
+
+	mtime := make([]byte, 4)
+	binary.LittleEndian.PutUint32(mtime, fi.Mtime)
+	data = append(data, mtime...)
+
+	mode := make([]byte, 4)
+	binary.LittleEndian.PutUint32(mode, fi.Mode)
+	data = append(data, mode...)
+
+	return data
+}
+
+func (p *Protocol) RequestChecksums(offset, length int) (uint32, []byte, error) {
+	data := make([]byte, 8)
+	binary.LittleEndian.PutUint32(data[0:4], uint32(offset))
+	binary.LittleEndian.PutUint32(data[4:8], uint32(length))
+
+	if err := p.WriteMsg('c', data); err != nil {
+		return 0, nil, err
+	}
+
+	tag, resp, err := p.ReadMsg()
+	if err != nil {
+		return 0, nil, err
+	}
+
+	if tag != 'C' || len(resp) < 4+checksum.MD4_DIGEST_LEN {
+		return 0, nil, fmt.Errorf("invalid checksum response")
+	}
+
+	weak := binary.LittleEndian.Uint32(resp[0:4])
+	strong := resp[4 : 4+checksum.MD4_DIGEST_LEN]
+
+	return weak, strong, nil
+}
+
+func (p *Protocol) SendData(data []byte) error {
+	return p.WriteMsg('d', data)
+}
+
+func (p *Protocol) ReadData() ([]byte, error) {
+	tag, data, err := p.ReadMsg()
+	if err != nil {
+		return nil, err
+	}
+	if tag != 'd' {
+		return nil, fmt.Errorf("expected 'd', got %c", tag)
+	}
+	return data, nil
+}

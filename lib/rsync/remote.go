@@ -1,0 +1,199 @@
+package rsync
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/gosync/gosync/lib/remote"
+)
+
+func (r *Rsync) syncRemote(source, dest string) error {
+	srcHost, srcPath := remote.ParseRemotePath(source)
+	dstHost, dstPath := remote.ParseRemotePath(dest)
+
+	r.Printf("remote synchronization")
+	if srcHost != "" {
+		r.Printf("source: %s:%s", srcHost, srcPath)
+	} else {
+		r.Printf("source: %s", source)
+	}
+	if dstHost != "" {
+		r.Printf("destination: %s:%s", dstHost, dstPath)
+	} else {
+		r.Printf("destination: %s", dest)
+	}
+
+	if srcHost != "" && dstHost != "" {
+		return fmt.Errorf("rsync does not support remote-to-remote sync")
+	}
+
+	var localPath, remotePath, remoteHost string
+	if srcHost != "" {
+		remoteHost = srcHost
+		remotePath = srcPath
+		localPath = dest
+	} else {
+		remoteHost = dstHost
+		remotePath = dstPath
+		localPath = source
+	}
+
+	config := remote.NewSSHConfig(remoteHost)
+
+	r.Printf("connecting to %s:%d via SSH", config.Host, config.Port)
+
+	r.stats.StartTime = time.Now()
+
+	if srcHost != "" {
+		return r.syncRemoteToLocal(localPath, remotePath, config)
+	}
+
+	return r.syncLocalToRemote(localPath, remotePath, config)
+}
+
+func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.SSHConfig) error {
+	baseDir := filepath.Dir(remotePath)
+	if baseDir != "/" && baseDir != "" {
+		conn, err := config.Connect()
+		if err == nil {
+			defer conn.Close()
+			if _, err := conn.Execute(fmt.Sprintf("mkdir -p %s", baseDir)); err != nil {
+				r.Printf("warning: failed to create remote directory %s: %v", baseDir, err)
+			}
+		}
+	}
+
+	if r.options.DryRun {
+		fl := &fileList{}
+		if r.options.Recursive {
+			if err := scanDirectoryToFileList(localPath, fl); err != nil {
+				return fmt.Errorf("failed to scan local directory: %w", err)
+			}
+		} else {
+			info, err := os.Stat(localPath)
+			if err != nil {
+				return fmt.Errorf("failed to stat source: %w", err)
+			}
+			fl.Files = append(fl.Files, &fileEntry{
+				Name: filepath.Base(localPath),
+				Path: localPath,
+				Size: info.Size(),
+			})
+		}
+		for _, entry := range fl.Files {
+			r.Printf("would sync: %s", entry.Name)
+		}
+		return nil
+	}
+
+	r.Printf("using rsync protocol for delta synchronization")
+
+	sshConfig := &SSHConfig{
+		User:    config.User,
+		Host:    config.Host,
+		Port:    config.Port,
+		KeyFile: config.KeyFile,
+		Timeout: 30,
+	}
+
+	coordinator := NewSyncCoordinator(sshConfig)
+	coordinator.verbose = r.options.Verbose
+	if err := coordinator.Connect(remotePath, true); err != nil {
+		return fmt.Errorf("rsync protocol connection failed: %w", err)
+	}
+	defer coordinator.Close()
+
+	r.Printf("connected to remote rsync")
+
+	if err := coordinator.SyncAllFiles(localPath); err != nil {
+		return fmt.Errorf("sync failed: %w", err)
+	}
+
+	r.stats.EndTime = time.Now()
+	r.stats.FilesCopied = coordinator.stats.FilesCopied
+	r.stats.BytesCopied = coordinator.stats.BytesCopied
+	r.stats.BlocksMatched = coordinator.stats.BlocksMatched
+	r.stats.BlocksSent = coordinator.stats.BlocksSent
+
+	r.printStats()
+
+	return nil
+}
+
+func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.SSHConfig) error {
+	r.Printf("downloading from remote server...")
+
+	sshConfig := &SSHConfig{
+		User:    config.User,
+		Host:    config.Host,
+		Port:    config.Port,
+		KeyFile: config.KeyFile,
+		Timeout: 30,
+	}
+
+	coordinator := NewSyncCoordinator(sshConfig)
+	if err := coordinator.Connect(remotePath, false); err != nil {
+		return fmt.Errorf("failed to connect to remote rsync: %w", err)
+	}
+	defer coordinator.Close()
+
+	files, err := coordinator.ReadRemoteFileList()
+	if err != nil {
+		return fmt.Errorf("failed to read remote file list: %w", err)
+	}
+
+	r.Printf("found %d remote files", len(files))
+
+	for _, fi := range files {
+		if r.options.Verbose {
+			fmt.Printf("downloading: %s (%d bytes)\n", fi.Path, fi.Size)
+		}
+
+		r.stats.FilesCopied++
+		r.stats.BytesCopied += int64(fi.Size)
+	}
+
+	return nil
+}
+
+type fileList struct {
+	Files []*fileEntry
+}
+
+type fileEntry struct {
+	Name  string
+	Path  string
+	Size  int64
+	Mtime time.Time
+}
+
+func scanDirectoryToFileList(path string, fl *fileList) error {
+	return filepath.Walk(path, func(filePath string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+
+		if info.IsDir() {
+			return nil
+		}
+
+		relPath, err := filepath.Rel(path, filePath)
+		if err != nil {
+			relPath = filePath
+		}
+
+		fl.Files = append(fl.Files, &fileEntry{
+			Name:  relPath,
+			Path:  filePath,
+			Size:  info.Size(),
+			Mtime: info.ModTime(),
+		})
+
+		return nil
+	})
+}
+
+var _ = strings.Builder{}

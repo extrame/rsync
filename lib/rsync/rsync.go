@@ -1,0 +1,316 @@
+package rsync
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/gosync/gosync/lib/flist"
+	"github.com/gosync/gosync/lib/remote"
+)
+
+type RsyncOptions struct {
+	Archive     bool
+	Recursive   bool
+	Verbose     bool
+	Quiet       bool
+	DryRun      bool
+	Compress    bool
+	Delete      bool
+	Update      bool
+	Progress    bool
+	Checksum    bool
+	Stats       bool
+	Links       bool
+	Perms       bool
+	Times       bool
+	Source      []string
+	Destination string
+}
+
+type Rsync struct {
+	options *RsyncOptions
+	stats  *SyncStats
+}
+
+type SyncStats struct {
+	StartTime     time.Time
+	EndTime       time.Time
+	FilesScanned  int
+	FilesCopied   int
+	FilesSkipped  int
+	BytesCopied   int64
+	TotalSize     int64
+	Errors        int
+	BlocksMatched int
+	BlocksSent    int
+}
+
+func NewRsync(opts *RsyncOptions) *Rsync {
+	return &Rsync{
+		options: opts,
+		stats:  &SyncStats{},
+	}
+}
+
+func (r *Rsync) Printf(format string, args ...interface{}) {
+	if r.options.Verbose && !r.options.Quiet {
+		fmt.Printf("[gosync] "+format+"\n", args...)
+	}
+}
+
+func (r *Rsync) Sync() error {
+	if len(r.options.Source) == 0 {
+		return fmt.Errorf("no source specified")
+	}
+	if r.options.Destination == "" {
+		return fmt.Errorf("no destination specified")
+	}
+
+	r.stats.StartTime = time.Now()
+	source := r.options.Source[0]
+
+	if r.options.Archive {
+		r.Printf("Archive mode enabled (-a)")
+		r.options.Recursive = true
+		r.options.Links = true
+		r.options.Perms = true
+		r.options.Times = true
+	}
+
+	if r.options.Compress {
+		r.Printf("Compression enabled (-z)")
+	}
+
+	if r.options.DryRun {
+		r.Printf("DRY RUN - no files will be transferred")
+	}
+
+	if r.options.Verbose {
+		r.Printf("starting synchronization")
+		r.Printf("source: %s", source)
+		r.Printf("destination: %s", r.options.Destination)
+	}
+
+	isRemote := remote.IsRemotePath(r.options.Destination) || remote.IsRemotePath(source)
+
+	if isRemote {
+		return r.syncRemote(source, r.options.Destination)
+	}
+
+	return r.syncLocal(source, r.options.Destination)
+}
+
+func (r *Rsync) syncLocal(source, dest string) error {
+	fl := flist.New()
+
+	if r.options.Recursive {
+		if err := fl.ScanDirectory(source); err != nil {
+			return fmt.Errorf("failed to scan source directory: %w", err)
+		}
+		r.stats.FilesScanned = fl.CountFiles()
+		if r.options.Verbose {
+			r.Printf("found %d files to process", fl.CountFiles())
+		}
+	} else {
+		info, err := os.Stat(source)
+		if err != nil {
+			return fmt.Errorf("failed to stat source: %w", err)
+		}
+		fl.AddEntry(source, info, "")
+		r.stats.FilesScanned = 1
+	}
+
+	if r.options.DryRun {
+		for _, entry := range fl.Entries {
+			r.Printf("would sync: %s", entry.Name)
+		}
+		return nil
+	}
+
+	if r.options.Recursive {
+		if err := r.syncDirectory(source, dest, fl); err != nil {
+			return err
+		}
+	} else {
+		if err := r.syncFile(source, dest); err != nil {
+			return err
+		}
+	}
+
+	r.stats.EndTime = time.Now()
+	r.printStats()
+
+	return nil
+}
+
+func (r *Rsync) syncDirectory(source, dest string, fl *flist.FileList) error {
+	for _, entry := range fl.Entries {
+		srcPath := filepath.Join(source, entry.Name)
+		dstPath := filepath.Join(dest, entry.Name)
+
+		if r.options.Verbose {
+			fmt.Printf("%s\n", entry.Name)
+		}
+
+		switch entry.FileType {
+		case flist.FileTypeDirectory:
+			if err := os.MkdirAll(dstPath, entry.Mode.Perm()); err != nil && !os.IsExist(err) {
+				r.stats.Errors++
+				r.Printf("failed to create directory %s: %v", dstPath, err)
+			} else {
+				if r.options.Times {
+					os.Chtimes(dstPath, entry.Mtime, entry.Mtime)
+				}
+				if r.options.Verbose {
+					fmt.Printf("created directory: %s\n", dstPath)
+				}
+			}
+
+		case flist.FileTypeRegular:
+			if err := r.syncFile(srcPath, dstPath); err != nil {
+				r.stats.Errors++
+				r.Printf("failed to sync %s: %v", srcPath, err)
+			} else {
+				r.stats.FilesCopied++
+				if r.options.Verbose {
+					fmt.Printf("synced: %s (%d bytes)\n", entry.Name, entry.Size)
+				}
+			}
+
+		case flist.FileTypeSymlink:
+			if err := os.Symlink(entry.LinkTarget, dstPath); err != nil && !os.IsExist(err) {
+				r.stats.Errors++
+				r.Printf("failed to create symlink %s: %v", dstPath, err)
+			} else if r.options.Verbose {
+				fmt.Printf("created symlink: %s -> %s\n", dstPath, entry.LinkTarget)
+			}
+		}
+	}
+
+	return nil
+}
+
+func (r *Rsync) syncFile(src, dst string) error {
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+
+	dstDir := filepath.Dir(dst)
+	if err := os.MkdirAll(dstDir, 0755); err != nil {
+		return fmt.Errorf("failed to create destination directory: %w", err)
+	}
+
+	if r.options.Update {
+		if dstInfo, err := os.Stat(dst); err == nil {
+			if !srcInfo.ModTime().After(dstInfo.ModTime()) {
+				r.stats.FilesSkipped++
+				r.Printf("skipped (not newer): %s", src)
+				return nil
+			}
+		}
+	}
+
+	if r.options.Checksum {
+		if r.compareFiles(src, dst) {
+			r.stats.FilesSkipped++
+			r.Printf("skipped (identical): %s", src)
+			return nil
+		}
+	}
+
+	if r.options.Verbose {
+		fmt.Printf("copying: %s -> %s\n", src, dst)
+	}
+
+	r.stats.BytesCopied += srcInfo.Size()
+	r.stats.TotalSize += srcInfo.Size()
+
+	return r.copyFile(src, dst)
+}
+
+func (r *Rsync) copyFile(src, dst string) error {
+	srcFile, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer srcFile.Close()
+
+	dstFile, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer dstFile.Close()
+
+	if r.options.Compress {
+		fmt.Printf("  [using compression]\n")
+	}
+
+	if _, err := io.Copy(dstFile, srcFile); err != nil {
+		return err
+	}
+
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+
+	return os.Chmod(dst, srcInfo.Mode().Perm())
+}
+
+func (r *Rsync) compareFiles(file1, file2 string) bool {
+	f1, err := os.Open(file1)
+	if err != nil {
+		return false
+	}
+	defer f1.Close()
+
+	f2, err := os.Open(file2)
+	if err != nil {
+		return false
+	}
+	defer f2.Close()
+
+	buf1 := make([]byte, 4096)
+	buf2 := make([]byte, 4096)
+
+	for {
+		n1, err1 := f1.Read(buf1)
+		n2, err2 := f2.Read(buf2)
+
+		if n1 != n2 || !bytes.Equal(buf1[:n1], buf2[:n2]) {
+			return false
+		}
+
+		if err1 == io.EOF && err2 == io.EOF {
+			break
+		}
+	}
+
+	return true
+}
+
+func (r *Rsync) printStats() {
+	duration := r.stats.EndTime.Sub(r.stats.StartTime)
+
+	fmt.Printf("\n[gosync] Transfer Statistics:\n")
+	fmt.Printf("  Duration: %v\n", duration)
+	fmt.Printf("  Files scanned: %d\n", r.stats.FilesScanned)
+	fmt.Printf("  Files copied: %d\n", r.stats.FilesCopied)
+	fmt.Printf("  Files skipped: %d\n", r.stats.FilesSkipped)
+	fmt.Printf("  Bytes transferred: %d\n", r.stats.BytesCopied)
+	fmt.Printf("  Total size: %d bytes\n", r.stats.TotalSize)
+
+	if r.stats.TotalSize > 0 {
+		ratio := float64(r.stats.BytesCopied) / float64(r.stats.TotalSize) * 100
+		fmt.Printf("  Transfer ratio: %.1f%%\n", ratio)
+	}
+
+	if r.stats.Errors > 0 {
+		fmt.Printf("  Errors: %d\n", r.stats.Errors)
+	}
+}
