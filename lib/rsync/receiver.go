@@ -21,6 +21,10 @@ type Receiver struct {
 	checksummer   *checksum.Checksum
 	blockSize     int
 	outputDir     string
+
+	// 压缩相关
+	compressLevel   int
+	compressedReader io.Reader // 压缩后的读取器，懒加载
 }
 
 func NewReceiver(r io.Reader, w io.Writer, outputDir string) *Receiver {
@@ -77,6 +81,57 @@ func (r *Receiver) Handshake() error {
 func (r *Receiver) SendFilterRules() error {
 	_, err := WriteMultiplexed(r.writer, make([]byte, 4))
 	return err
+}
+
+// SetCompressLevel 设置压缩级别
+// level=0 表示不压缩
+// level=1..9 表示 flate 压缩级别
+func (r *Receiver) SetCompressLevel(level int) {
+	r.compressLevel = level
+}
+
+// NotifyCompression 通知 sender 启用压缩
+// 对应 io.c 中 receiver 在 file list 接收完后发送的特殊标记
+// 格式：multiplexed 4 字节数据帧，载荷为 4 字节压缩级别（zlib 兼容）
+// 之后所有 token 数据都通过压缩流传输
+func (r *Receiver) NotifyCompression() error {
+	if r.compressLevel <= 0 {
+		return nil
+	}
+	levelBuf := make([]byte, 4)
+	levelBuf[0] = byte(r.compressLevel)
+	// 多路复用一帧 MSG_DATA，载荷为 4 字节的压缩级别
+	tag := uint32(4&0xFFFFFF) | uint32((MPLEX_BASE+MSG_DATA)<<24)
+	tagBytes := make([]byte, 4)
+	binary.LittleEndian.PutUint32(tagBytes, tag)
+	if _, err := r.writer.Write(tagBytes); err != nil {
+		return err
+	}
+	_, err := r.writer.Write(levelBuf)
+	return err
+}
+
+// readRaw 在压缩启用时从压缩流读，否则从 multiplexed 读
+// 返回 io.Reader 适配 io.ReadFull
+func (r *Receiver) readRaw(p []byte) (int, error) {
+	if r.compressLevel > 0 {
+		if r.compressedReader == nil {
+			r.compressedReader = NewCompressedReader(r.reader)
+		}
+		return r.compressedReader.Read(p)
+	}
+	return r.mplex.Read(p)
+}
+
+// readerForRead 返回当前阶段用于 io.ReadFull 的 reader
+func (r *Receiver) readerForRead() io.Reader {
+	if r.compressLevel > 0 {
+		if r.compressedReader == nil {
+			r.compressedReader = NewCompressedReader(r.reader)
+		}
+		return r.compressedReader
+	}
+	return r.mplex
 }
 
 func (r *Receiver) SendNdx(ndx int32) error {
@@ -183,9 +238,10 @@ func (r *Receiver) ReceiveTokens(fileSize int64) ([]byte, error) {
 		return result, nil
 	}
 
+	rdr := r.readerForRead()
 	for {
 		buf := make([]byte, 4)
-		if _, err := io.ReadFull(r.mplex, buf); err != nil {
+		if _, err := io.ReadFull(rdr, buf); err != nil {
 			return nil, fmt.Errorf("read token: %w", err)
 		}
 		token := int32(binary.LittleEndian.Uint32(buf))
@@ -196,7 +252,7 @@ func (r *Receiver) ReceiveTokens(fileSize int64) ([]byte, error) {
 
 		if token > 0 {
 			data := make([]byte, token)
-			if _, err := io.ReadFull(r.mplex, data); err != nil {
+			if _, err := io.ReadFull(rdr, data); err != nil {
 				return nil, fmt.Errorf("read literal data: %w", err)
 			}
 			result = append(result, data...)

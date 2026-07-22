@@ -19,6 +19,7 @@ type RsyncOptions struct {
 	Quiet       bool
 	DryRun      bool
 	Compress    bool
+	CompressLevel int
 	Delete      bool
 	Update      bool
 	Progress    bool

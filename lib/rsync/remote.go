@@ -101,6 +101,14 @@ func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.S
 
 	coordinator := NewSyncCoordinator(sshConfig)
 	coordinator.verbose = r.options.Verbose
+	if r.options.Compress {
+		level := r.options.CompressLevel
+		if level <= 0 {
+			level = 6
+		}
+		coordinator.SetCompressLevel(level)
+		r.Printf("compression enabled (level %d)", level)
+	}
 	if err := coordinator.Connect(remotePath, true); err != nil {
 		return fmt.Errorf("rsync protocol connection failed: %w", err)
 	}

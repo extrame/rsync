@@ -12,6 +12,9 @@ type SyncCoordinator struct {
 	sshConfig *SSHConfig
 	stats     *SyncStats
 	verbose   bool
+
+	// 压缩
+	compressLevel int
 }
 
 func NewSyncCoordinator(sshConfig *SSHConfig) *SyncCoordinator {
@@ -31,9 +34,20 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 		sc.sender = NewSender(sc.protocol.GetReader(), sc.protocol.GetWriter())
 		sc.sender.proto = sc.protocol.Proto()
 		sc.sender.compatFlags = sc.protocol.CompatFlags()
+		if sc.compressLevel > 0 {
+			sc.sender.SetCompressLevel(sc.compressLevel)
+		}
 	}
 
 	return nil
+}
+
+// SetCompressLevel 启用压缩传输
+func (sc *SyncCoordinator) SetCompressLevel(level int) {
+	sc.compressLevel = level
+	if sc.sender != nil {
+		sc.sender.SetCompressLevel(level)
+	}
 }
 
 func (sc *SyncCoordinator) Close() error {
@@ -132,6 +146,11 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 		return fmt.Errorf("send file list: %w", err)
 	}
 
+	// 等待 receiver 发送的压缩启用通知
+	if err := sc.sender.WaitCompression(); err != nil {
+		return fmt.Errorf("wait compression: %w", err)
+	}
+
 	for _, file := range files {
 		if sc.verbose {
 			fmt.Printf("  %s: %d bytes\n", file.Name, len(file.Data))
@@ -149,6 +168,11 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 		sc.stats.FilesCopied++
 		sc.stats.TotalSize += int64(len(file.Data))
 		sc.stats.BytesCopied += int64(len(file.Data))
+	}
+
+	// 关闭压缩流
+	if err := sc.sender.FinishCompression(); err != nil {
+		return fmt.Errorf("finish compression: %w", err)
 	}
 
 	return nil

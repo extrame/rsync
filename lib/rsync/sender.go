@@ -12,15 +12,19 @@ import (
 )
 
 type Sender struct {
-	reader      io.Reader
-	writer      io.Writer
-	mplex       *MultiplexedReader
-	proto       int
-	compatFlags int32
+	reader       io.Reader
+	writer       io.Writer
+	mplex        *MultiplexedReader
+	proto        int
+	compatFlags  int32
 	checksumSeed uint32
-	blockSize   int
-	checksummer *checksum.Checksum
-	lastFname   string // 上一个文件名，用于 SAME_NAME 优化
+	blockSize    int
+	checksummer  *checksum.Checksum
+	lastFname    string // 上一个文件名，用于 SAME_NAME 优化
+
+	// 压缩相关
+	compressLevel  int    // 0 表示不压缩；>0 表示 flate 压缩级别
+	compressedWriter io.Writer // 压缩后的写入器，懒加载
 }
 
 func NewSender(r io.Reader, w io.Writer) *Sender {
@@ -37,6 +41,13 @@ func NewSender(r io.Reader, w io.Writer) *Sender {
 func (s *Sender) Protocol() int { return s.proto }
 func (s *Sender) CompatFlags() int32 { return s.compatFlags }
 func (s *Sender) ChecksumSeed() uint32 { return s.checksumSeed }
+
+// SetCompressLevel 设置压缩级别
+// level=0 表示不压缩（默认）
+// level=1..9 表示 flate 压缩级别
+func (s *Sender) SetCompressLevel(level int) {
+	s.compressLevel = level
+}
 
 // ReadNdx 从 server 读取一个 file-list 索引 (NDX)
 // server 端在 write_sum_head 前会先 write_ndx(f_out, ndx)
@@ -281,19 +292,19 @@ func (s *Sender) writeSumTokensAllLiteral(data []byte) error {
 		hdrAndData := make([]byte, 4+n)
 		binary.LittleEndian.PutUint32(hdrAndData[:4], uint32(int32(n)))
 		copy(hdrAndData[4:], data[pos:pos+n])
-		if _, err := WriteMultiplexed(s.writer, hdrAndData); err != nil {
+		if _, err := s.writeRaw(hdrAndData); err != nil {
 			return err
 		}
 		pos += n
 	}
 	// end marker: write_int(f, 0) — 即 -(token+1) where token = -1 → 0
-	if _, err := WriteMultiplexed(s.writer, []byte{0, 0, 0, 0}); err != nil {
+	if _, err := s.writeRaw([]byte{0, 0, 0, 0}); err != nil {
 		return err
 	}
 	// match_sums 最后还会写 sender_file_sum (xfer_sum_len bytes)
 	// checksum.New() 默认 MD4 长度（16 字节）
 	sumBuf := make([]byte, 16)
-	if _, err := WriteMultiplexed(s.writer, sumBuf); err != nil {
+	if _, err := s.writeRaw(sumBuf); err != nil {
 		return err
 	}
 	return nil
@@ -301,7 +312,7 @@ func (s *Sender) writeSumTokensAllLiteral(data []byte) error {
 
 func (s *Sender) SendToken(token int, data []byte, blockIdx int) error {
 	if token == 0 {
-		_, err := WriteMultiplexed(s.writer, []byte{0})
+		_, err := s.writeRaw([]byte{0})
 		return err
 	}
 
@@ -318,8 +329,67 @@ func (s *Sender) SendToken(token int, data []byte, blockIdx int) error {
 		buf = append(buf, encodedToken...)
 	}
 
-	_, err := WriteMultiplexed(s.writer, buf)
+	_, err := s.writeRaw(buf)
 	return err
+}
+
+// writeRaw 把一段字节通过压缩流（若启用）或 multiplexed 发出
+// 压缩流一旦建立，所有写操作都进入压缩路径
+func (s *Sender) writeRaw(data []byte) (int, error) {
+	if s.compressLevel > 0 {
+		if s.compressedWriter == nil {
+			cw, err := NewCompressedWriter(s.writer, s.compressLevel)
+			if err != nil {
+				return 0, err
+			}
+			s.compressedWriter = cw
+		}
+		return s.compressedWriter.Write(data)
+	}
+	return WriteMultiplexed(s.writer, data)
+}
+
+// FinishCompression 关闭压缩流，把最后的同步标记发送给 receiver
+// 在所有文件 token 发送完后调用
+func (s *Sender) FinishCompression() error {
+	if s.compressedWriter == nil {
+		return nil
+	}
+	cw, ok := s.compressedWriter.(*CompressedWriter)
+	if !ok {
+		return nil
+	}
+	return cw.Close()
+}
+
+// WaitCompression 等待 receiver 发送的压缩启用通知
+// 协议：receiver 发送一帧 multiplexed MSG_DATA，载荷为 4 字节压缩级别
+// sender 在 file list 写完后、token 阶段开始前调用
+func (s *Sender) WaitCompression() error {
+	if s.compatFlags&CF_COMPRESS_LEVEL == 0 {
+		return nil
+	}
+	// 读 4 字节 tag
+	tagBuf := make([]byte, 4)
+	if _, err := io.ReadFull(s.reader, tagBuf); err != nil {
+		return fmt.Errorf("read compression tag: %w", err)
+	}
+	tag := binary.LittleEndian.Uint32(tagBuf)
+	msgType := int(tag>>24) - MPLEX_BASE
+	length := int(tag & 0xFFFFFF)
+	if msgType != MSG_DATA || length != 4 {
+		// 不是压缩通知消息，可能是其他数据 - 当前未压缩继续
+		return nil
+	}
+	levelBuf := make([]byte, 4)
+	if _, err := io.ReadFull(s.reader, levelBuf); err != nil {
+		return fmt.Errorf("read compression level: %w", err)
+	}
+	level := int(levelBuf[0])
+	if level > 0 {
+		s.compressLevel = level
+	}
+	return nil
 }
 
 func (s *Sender) encodeInt32(v int32) []byte {
