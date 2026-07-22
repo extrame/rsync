@@ -55,8 +55,12 @@ func (r *Rsync) syncRemote(source, dest string) error {
 }
 
 func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.SSHConfig) error {
+	if remotePath == "" {
+		remotePath = filepath.Base(localPath)
+	}
+
 	baseDir := filepath.Dir(remotePath)
-	if baseDir != "/" && baseDir != "" {
+	if baseDir != "/" && baseDir != "" && baseDir != "." {
 		conn, err := config.Connect()
 		if err == nil {
 			defer conn.Close()
