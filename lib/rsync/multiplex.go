@@ -43,6 +43,8 @@ const (
 	CF_SYMLINK_TIMES      = 0x02
 	CF_SYMLINK_ICONV      = 0x04
 	CF_XATTRS_NEED_SORT   = 0x08
+	CF_ICONV              = 0x10
+	CF_COMPRESS_LEVEL     = 0x20
 	CF_VARINT_FLIST_FLAGS = 0x80
 )
 
