@@ -101,9 +101,11 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 
 	var rsyncCmd string
 	if sender {
-		rsyncCmd = fmt.Sprintf("rsync --server --sender . %s", remotePath)
-	} else {
+		// 本地是 sender，远程启动 receiver 模式
 		rsyncCmd = fmt.Sprintf("rsync --server . %s", remotePath)
+	} else {
+		// 本地是 receiver，远程启动 sender 模式
+		rsyncCmd = fmt.Sprintf("rsync --server --sender . %s", remotePath)
 	}
 
 	stdin, err := session.StdinPipe()

@@ -65,24 +65,25 @@ func (sc *SyncCoordinator) collectFilesToSend(path string) ([]FileToSend, error)
 			return err
 		}
 
-		if info.IsDir() {
+		relPath, _ := filepath.Rel(path, filePath)
+		if relPath == "." {
 			return nil
 		}
 
-		relPath, _ := filepath.Rel(path, filePath)
-		if relPath == "" {
-			relPath = filepath.Base(filePath)
-		}
+		mode := FileModeToUnixMode(info.Mode())
 
-		data, err := os.ReadFile(filePath)
-		if err != nil {
-			return fmt.Errorf("read %s: %w", filePath, err)
+		var data []byte
+		if info.Mode().IsRegular() {
+			data, err = os.ReadFile(filePath)
+			if err != nil {
+				return fmt.Errorf("read %s: %w", filePath, err)
+			}
 		}
 
 		files = append(files, FileToSend{
 			Name:    relPath,
 			Size:    info.Size(),
-			Mode:    FileModeToUnixMode(info.Mode()),
+			Mode:    mode,
 			ModTime: info.ModTime().Unix(),
 			Data:    data,
 		})
@@ -132,10 +133,6 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 	}
 
 	for _, file := range files {
-		if len(file.Data) == 0 {
-			continue
-		}
-
 		if sc.verbose {
 			fmt.Printf("  %s: %d bytes\n", file.Name, len(file.Data))
 		}
