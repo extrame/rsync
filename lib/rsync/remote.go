@@ -101,6 +101,7 @@ func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.S
 
 	coordinator := NewSyncCoordinator(sshConfig)
 	coordinator.verbose = r.options.Verbose
+	coordinator.archive = r.options.Archive
 	if r.options.Compress {
 		level := r.options.CompressLevel
 		if level <= 0 {
@@ -121,6 +122,7 @@ func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.S
 	}
 
 	r.stats.EndTime = time.Now()
+	r.stats.FilesScanned = coordinator.stats.FilesScanned
 	r.stats.FilesCopied = coordinator.stats.FilesCopied
 	r.stats.BytesCopied = coordinator.stats.BytesCopied
 	r.stats.BlocksMatched = coordinator.stats.BlocksMatched

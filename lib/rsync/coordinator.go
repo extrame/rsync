@@ -13,7 +13,8 @@ type SyncCoordinator struct {
 	stats     *SyncStats
 	verbose   bool
 
-	// 压缩
+	// 选项
+	archive       bool
 	compressLevel int
 }
 
@@ -26,6 +27,8 @@ func NewSyncCoordinator(sshConfig *SSHConfig) *SyncCoordinator {
 
 func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 	sc.protocol = NewProtocol()
+	sc.protocol.archive = sc.archive
+	sc.protocol.compress = sc.compressLevel > 0
 	if err := sc.protocol.Connect(sc.sshConfig, remotePath, isSender); err != nil {
 		return err
 	}
@@ -34,6 +37,7 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 		sc.sender = NewSender(sc.protocol.GetReader(), sc.protocol.GetWriter())
 		sc.sender.proto = sc.protocol.Proto()
 		sc.sender.compatFlags = sc.protocol.CompatFlags()
+		sc.sender.checksumSeed = sc.protocol.ChecksumSeed()
 		if sc.compressLevel > 0 {
 			sc.sender.SetCompressLevel(sc.compressLevel)
 		}
@@ -80,6 +84,7 @@ func (sc *SyncCoordinator) collectFilesToSend(path string) ([]FileToSend, error)
 		}
 
 		relPath, _ := filepath.Rel(path, filePath)
+
 		if relPath == "." {
 			return nil
 		}
@@ -142,16 +147,38 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 
 	sc.stats.FilesScanned = len(files)
 
+	// 1. 发送 filter rules（单向：sender 发送，receiver 接收）
+	if err := sc.sender.SendFilterRules(); err != nil {
+		return fmt.Errorf("send filter rules: %w", err)
+	}
+
+	// 2. 发送 file list
 	if err := sc.sender.SendFileList(files); err != nil {
 		return fmt.Errorf("send file list: %w", err)
 	}
 
-	// 等待 receiver 发送的压缩启用通知
+	// 3. 等待 receiver 发送的压缩启用通知
 	if err := sc.sender.WaitCompression(); err != nil {
 		return fmt.Errorf("wait compression: %w", err)
 	}
 
-	for _, file := range files {
+	// 4. 循环读取 NDX，发送 tokens
+	for {
+		ndx, err := sc.sender.ReadNdx()
+		if err != nil {
+			return fmt.Errorf("read ndx: %w", err)
+		}
+		if ndx == NDX_DONE {
+			break
+		}
+		if ndx < 0 {
+			return fmt.Errorf("unexpected ndx: %d", ndx)
+		}
+		if int(ndx) >= len(files) {
+			return fmt.Errorf("ndx %d out of range (max %d)", ndx, len(files)-1)
+		}
+
+		file := files[ndx]
 		if sc.verbose {
 			fmt.Printf("  %s: %d bytes\n", file.Name, len(file.Data))
 		}
@@ -165,12 +192,17 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 			return fmt.Errorf("send tokens for %s: %w", file.Name, err)
 		}
 
+		// Flush 确保 token 数据发送到服务器
+		if err := sc.sender.Flush(); err != nil {
+			return fmt.Errorf("flush after sending tokens for %s: %w", file.Name, err)
+		}
+
 		sc.stats.FilesCopied++
 		sc.stats.TotalSize += int64(len(file.Data))
 		sc.stats.BytesCopied += int64(len(file.Data))
 	}
 
-	// 关闭压缩流
+	// 5. 关闭压缩流
 	if err := sc.sender.FinishCompression(); err != nil {
 		return fmt.Errorf("finish compression: %w", err)
 	}

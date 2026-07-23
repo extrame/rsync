@@ -80,6 +80,14 @@ func (m *MultiplexedReader) GetRawLog() []byte {
 	return m.rawLog
 }
 
+// BufRemaining 返回缓冲区中剩余未读字节数
+func (m *MultiplexedReader) BufRemaining() int {
+	if m.buf == nil || m.bufPos >= len(m.buf) {
+		return 0
+	}
+	return len(m.buf) - m.bufPos
+}
+
 // Read 实现 io.Reader 接口
 // 自动处理 multiplexed header，只返回 MSG_DATA 类型的数据
 func (m *MultiplexedReader) Read(p []byte) (int, error) {
@@ -117,32 +125,44 @@ func (m *MultiplexedReader) Read(p []byte) (int, error) {
 			if msgBytes == 0 {
 				continue
 			}
-			// 如果请求的长度足够，直接读取到 p 中
-			if msgBytes <= len(p)-totalRead {
-				_, err = io.ReadFull(m.src, p[totalRead:totalRead+msgBytes])
-				if err != nil {
-					return totalRead, err
-				}
-				if m.logging {
-					m.rawLog = append(m.rawLog, p[totalRead:totalRead+msgBytes]...)
-				}
-				totalRead += msgBytes
-			} else {
-				// 读取到缓冲区，然后从中复制
-				m.buf = make([]byte, msgBytes)
-				_, err = io.ReadFull(m.src, m.buf)
-				if err != nil {
-					return totalRead, err
-				}
-				if m.logging {
-					m.rawLog = append(m.rawLog, m.buf...)
-				}
-				m.bufPos = 0
-				// 下一次循环会从缓冲区中读取
+			// 先将整个 MSG_DATA 读入缓冲区，再按需复制到 p
+			rawMsg := make([]byte, msgBytes)
+			_, err = io.ReadFull(m.src, rawMsg)
+			if err != nil {
+				return totalRead, err
 			}
+			if m.logging {
+				m.rawLog = append(m.rawLog, rawMsg...)
+			}
+
+			// 将 rawMsg 存入缓冲区（追加到现有缓冲区后面）
+			if m.buf != nil && m.bufPos < len(m.buf) {
+				remaining := m.buf[m.bufPos:]
+				m.buf = make([]byte, len(remaining)+msgBytes&0xFFFFFF)
+				copy(m.buf, remaining)
+				copy(m.buf[len(remaining):], rawMsg)
+				m.bufPos = 0
+			} else {
+				m.buf = rawMsg
+				m.bufPos = 0
+			}
+
+			// 从缓冲区复制到 p
+			n := copy(p[totalRead:], m.buf[m.bufPos:])
+			m.bufPos += n
+			totalRead += n
+			// 如果已经满足了读取请求，直接返回
+			if totalRead >= len(p) {
+				return totalRead, nil
+			}
+			// 如果缓冲区已空，清空缓冲区引用
+			if m.bufPos >= len(m.buf) {
+				m.buf = nil
+				m.bufPos = 0
+			}
+			continue
 		} else {
 			// 非 MSG_DATA 消息（如 MSG_INFO, MSG_ERROR, MSG_LOG）
-			fmt.Printf("[MultiplexedReader] Received message type=%d len=%d\n", tagType, msgBytes)
 			if msgBytes > 0 {
 				msgData := make([]byte, msgBytes)
 				_, err = io.ReadFull(m.src, msgData)
@@ -152,7 +172,6 @@ func (m *MultiplexedReader) Read(p []byte) (int, error) {
 				if m.logging {
 					m.rawLog = append(m.rawLog, msgData...)
 				}
-				fmt.Printf("[MultiplexedReader] Message: %s\n", string(msgData))
 			}
 		}
 	}
@@ -296,6 +315,12 @@ func WriteMultiplexed(w io.Writer, data []byte) (int, error) {
 	}
 
 	return n1, nil
+}
+
+// WriteVarintRaw 直接向 io.Writer 写入 varint（不经过 MultiplexedWriter）
+func WriteVarintRaw(w io.Writer, v int32) error {
+	_, err := w.Write(EncodeVarint(v))
+	return err
 }
 
 // ReadVarintRaw 直接从 io.Reader 读取 varint（不经过 MultiplexedReader）

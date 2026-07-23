@@ -30,12 +30,15 @@ type SSHConfig struct {
 }
 
 type Protocol struct {
-	reader   *bufio.Reader
-	writer   *bufio.Writer
-	session  *ssh.Session
-	client   *ssh.Client
-	proto    int
-	compatFlags int32
+	reader       *bufio.Reader
+	writer       *bufio.Writer
+	session      *ssh.Session
+	client       *ssh.Client
+	proto        int
+	compatFlags  int32
+	checksumSeed uint32
+	archive      bool
+	compress     bool
 }
 
 func NewProtocol() *Protocol {
@@ -102,10 +105,26 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 	var rsyncCmd string
 	if sender {
 		// 本地是 sender，远程启动 receiver 模式
-		rsyncCmd = fmt.Sprintf("rsync --server . %s", remotePath)
+		// 选项需要与客户端匹配：-r (recursive), -a (archive), -z (compress), -v (verbose)
+		// 注意：rsync --server 的选项必须与客户端完全匹配
+		opts := "-rvvv"
+		if p.archive {
+			opts += "a"
+		}
+		if p.compress {
+			opts += "z"
+		}
+		rsyncCmd = fmt.Sprintf("rsync %s --server . %s", opts, remotePath)
 	} else {
 		// 本地是 receiver，远程启动 sender 模式
-		rsyncCmd = fmt.Sprintf("rsync --server --sender . %s", remotePath)
+		opts := "-rvvv"
+		if p.archive {
+			opts += "a"
+		}
+		if p.compress {
+			opts += "z"
+		}
+		rsyncCmd = fmt.Sprintf("rsync %s --server --sender . %s", opts, remotePath)
 	}
 
 	stdin, err := session.StdinPipe()
@@ -128,11 +147,11 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 	}
 
 	go func() {
-		buf := make([]byte, 1024)
+		buf := make([]byte, 4096)
 		for {
 			n, err := stderr.Read(buf)
 			if n > 0 {
-				fmt.Fprintf(os.Stderr, "[rsync] %s", string(buf[:n]))
+				fmt.Fprintf(os.Stderr, "[rsync-stderr] %s", string(buf[:n]))
 			}
 			if err != nil {
 				return
@@ -198,16 +217,21 @@ func (p *Protocol) handshake() error {
 	}
 	p.proto = int(remoteProto)
 
+	// 本地是 SSH client，远程 rsync --server 是 server。
+	// rsync 协议中：server 发送 compat_flags + checksum_seed，client 读取。
 	var err error
 	p.compatFlags, err = ReadVarintRaw(p.reader)
 	if err != nil {
 		return fmt.Errorf("read compat_flags: %w", err)
 	}
 
+	fmt.Printf("[DEBUG] handshake: proto=%d compatFlags=0x%X\n", p.proto, p.compatFlags)
+
 	seedBuf := make([]byte, 4)
 	if _, err := io.ReadFull(p.reader, seedBuf); err != nil {
 		return fmt.Errorf("read checksum_seed: %w", err)
 	}
+	p.checksumSeed = binary.LittleEndian.Uint32(seedBuf)
 
 	return nil
 }
@@ -226,6 +250,10 @@ func (p *Protocol) Proto() int {
 
 func (p *Protocol) CompatFlags() int32 {
 	return p.compatFlags
+}
+
+func (p *Protocol) ChecksumSeed() uint32 {
+	return p.checksumSeed
 }
 
 func (p *Protocol) WriteMsg(tag byte, data []byte) error {
