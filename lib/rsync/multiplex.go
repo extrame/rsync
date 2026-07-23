@@ -31,10 +31,31 @@ const (
 	XMIT_USER_NAME_FOLLOWS = 0x0400
 	XMIT_GROUP_NAME_FOLLOWS = 0x0800
 	XMIT_NO_CONTENT_DIR   = 0x1000
-	XMIT_HLINK_FIRST      = 0x2000
-	XMIT_IO_ERROR_ENDLIST = 0x2000
-	XMIT_MOD_NSEC         = 0x4000
-	XMIT_SAME_ATIME       = 0x8000
+	XMIT_HLINK_FIRST      = 0x1000
+	XMIT_IO_ERROR_ENDLIST = 0x1000
+	XMIT_MOD_NSEC         = 0x2000
+	XMIT_SAME_ATIME       = 0x4000
+)
+
+// Item flags — generator.itemize() 输出的 iflags 字段位定义
+// 参考 rsync.h:237-252
+const (
+	ITEM_REPORT_ATIME         = 1 << 0
+	ITEM_REPORT_CHANGE        = 1 << 1
+	ITEM_REPORT_SIZE          = 1 << 2
+	ITEM_REPORT_TIMEFAIL      = 1 << 2 // symlinks only
+	ITEM_REPORT_TIME          = 1 << 3
+	ITEM_REPORT_PERMS         = 1 << 4
+	ITEM_REPORT_OWNER         = 1 << 5
+	ITEM_REPORT_GROUP         = 1 << 6
+	ITEM_REPORT_ACL           = 1 << 7
+	ITEM_REPORT_XATTR         = 1 << 8
+	ITEM_REPORT_CRTIME        = 1 << 10
+	ITEM_BASIS_TYPE_FOLLOWS   = 1 << 11
+	ITEM_XNAME_FOLLOWS        = 1 << 12
+	ITEM_IS_NEW               = 1 << 13
+	ITEM_LOCAL_CHANGE         = 1 << 14
+	ITEM_TRANSFER             = 1 << 15
 )
 
 // Compat flags — 协议兼容性标志
@@ -239,6 +260,194 @@ func (m *MultiplexedReader) ReadVarint() (int32, error) {
 	// 小端序 int32
 	val := int32(b[0]) | int32(b[1])<<8 | int32(b[2])<<16 | int32(b[3])<<24
 	return val, nil
+}
+
+// =========================================================================
+// Fixed-width wire primitives (no multiplexed framing, no varint encoding)
+// 通用 raw wire primitives，与 rsync C 库 io.c 中的 write_int/read_int/
+// write_shortint/read_shortint 一一对应。注意：write_int/read_int 与 varint
+// 是两套完全不同的编码；混淆二者会导致 sum_head 等字段被误解析。
+// =========================================================================
+
+// WriteFixedInt32 向 w 写入一个固定 4 字节小端序 int32（对应 rsync write_int）。
+// 参考 io.c:write_int — 永远是 4 字节 LE，与 protocol 版本无关。
+// 注意：write_int 是固定 4 字节，不是 varint。sum_head 等结构用此函数。
+func WriteFixedInt32(w io.Writer, val int32) (int, error) {
+	var buf [4]byte
+	binary.LittleEndian.PutUint32(buf[:], uint32(val))
+	return w.Write(buf[:])
+}
+
+// ReadFixedInt32 从 r 读取一个固定 4 字节小端序 int32（对应 rsync read_int）。
+// 参考 io.c:read_int — 永远是 4 字节 LE。
+func ReadFixedInt32(r io.Reader) (int32, error) {
+	var buf [4]byte
+	if _, err := io.ReadFull(r, buf[:]); err != nil {
+		return 0, err
+	}
+	return int32(binary.LittleEndian.Uint32(buf[:])), nil
+}
+
+// WriteShortInt 向 w 写入一个固定 2 字节小端序 uint16（对应 rsync write_shortint）。
+// 参考 io.c:write_shortint — 主要用于 iflags（itemize 输出）。
+func WriteShortInt(w io.Writer, val uint16) (int, error) {
+	var buf [2]byte
+	binary.LittleEndian.PutUint16(buf[:], val)
+	return w.Write(buf[:])
+}
+
+// ReadShortInt 从 r 读取一个固定 2 字节小端序 uint16（对应 rsync read_shortint）。
+// 参考 io.c:read_shortint — 主要用于 iflags（itemize 输出）。
+func ReadShortInt(r io.Reader) (uint16, error) {
+	var buf [2]byte
+	if _, err := io.ReadFull(r, buf[:]); err != nil {
+		return 0, err
+	}
+	return binary.LittleEndian.Uint16(buf[:]), nil
+}
+
+// WriteSumHead 写入 generator 的 sum_head（4 个固定 4 字节 LE int32）。
+// 完全对应 rsync C 库 io.c:write_sum_head (line 2084)。
+// 即使 count==0 也要写全部 4 个字段；read_sum_head 无条件读取所有 4 个字段。
+// 重要：使用 write_int (固定 4 字节 LE)，不是 varint。
+func WriteSumHead(w io.Writer, count, blength, s2length, remainder int32) (int, error) {
+	var buf [16]byte
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(count))
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(blength))
+	binary.LittleEndian.PutUint32(buf[8:12], uint32(s2length))
+	binary.LittleEndian.PutUint32(buf[12:16], uint32(remainder))
+	return w.Write(buf[:])
+}
+
+// ReadSumHead 读取 generator 的 sum_head（4 个固定 4 字节 LE int32）。
+// 完全对应 rsync C 库 io.c:read_sum_head (line 2037)。
+// 即使 count==0 也要读全部 4 个字段。
+// 重要：使用 read_int (固定 4 字节 LE)，不是 varint。
+func ReadSumHead(r io.Reader) (count, blength, s2length, remainder int32, err error) {
+	var buf [16]byte
+	if _, err = io.ReadFull(r, buf[:]); err != nil {
+		return
+	}
+	count = int32(binary.LittleEndian.Uint32(buf[0:4]))
+	blength = int32(binary.LittleEndian.Uint32(buf[4:8]))
+	s2length = int32(binary.LittleEndian.Uint32(buf[8:12]))
+	remainder = int32(binary.LittleEndian.Uint32(buf[12:16]))
+	return
+}
+
+// WriteNdx 编码 NDX（与 rsync C 库 io.c:write_ndx 一一对应）。
+// 协议 >= 30 时使用增量字节编码（diff），否则 4 字节 LE int32。
+// prevPositive/prevNegative 是 *int32 指向调用方维护的状态变量。
+func WriteNdx(w io.Writer, ndx int32, prevPositive, prevNegative *int32, useIncremental bool) (int, error) {
+	if !useIncremental {
+		return WriteFixedInt32(w, ndx)
+	}
+
+	if ndx == NDX_DONE {
+		return w.Write([]byte{0})
+	}
+
+	diff := int32(0)
+	if ndx >= 0 {
+		diff = ndx - *prevPositive
+		*prevPositive = ndx
+	} else {
+		// 负 NDX：发送 0xFF 前缀
+		if _, err := w.Write([]byte{0xFF}); err != nil {
+			return 0, err
+		}
+		pos := -ndx
+		diff = pos - *prevNegative
+		*prevNegative = pos
+	}
+
+	// 1 字节 (diff 1..0xFD)
+	if diff > 0 && diff < 0xFE {
+		return w.Write([]byte{byte(diff)})
+	}
+
+	// 2 字节 (diff 在 0xFE..0x7FFF 区间)
+	if diff >= 0 && diff <= 0x7FFF {
+		var buf [3]byte
+		buf[0] = 0xFE
+		buf[1] = byte(diff >> 8)
+		buf[2] = byte(diff)
+		return w.Write(buf[:])
+	}
+
+	// 4 字节编码（diff < 0 或 diff > 0x7FFF）
+	pos := ndx
+	if pos < 0 {
+		pos = -pos
+	}
+	// C 编码：
+	//   b[0] = 0xFE
+	//   b[1] = (pos >> 24) | 0x80
+	//   b[2] = pos
+	//   b[3] = pos >> 8
+	// write_buf(f, b, 4)
+	var buf [4]byte
+	buf[0] = 0xFE
+	buf[1] = byte(pos>>24) | 0x80
+	buf[2] = byte(pos)
+	buf[3] = byte(pos >> 8)
+	return w.Write(buf[:])
+}
+
+// ReadNdx 读取 NDX（与 rsync C 库 io.c:read_ndx 一一对应）。
+// prevPositive/prevNegative 是 *int32 指向调用方维护的状态变量。
+func ReadNdx(r io.Reader, prevPositive, prevNegative *int32, useIncremental bool) (int32, error) {
+	if !useIncremental {
+		return ReadFixedInt32(r)
+	}
+
+	var b [1]byte
+	if _, err := io.ReadFull(r, b[:]); err != nil {
+		return 0, err
+	}
+
+	if b[0] == 0 {
+		return NDX_DONE, nil
+	}
+
+	var prevPtr *int32
+	if b[0] == 0xFF {
+		// 负 NDX 前缀：再读 1 字节作为首字节
+		if _, err := io.ReadFull(r, b[:]); err != nil {
+			return 0, err
+		}
+		prevPtr = prevNegative
+	} else {
+		prevPtr = prevPositive
+	}
+
+	var num int32
+	if b[0] == 0xFE {
+		var b2 [2]byte
+		if _, err := io.ReadFull(r, b2[:]); err != nil {
+			return 0, err
+		}
+		if b2[0]&0x80 != 0 {
+			// 4 字节编码
+			var b4 [4]byte
+			b4[3] = b2[0] & 0x7F
+			b4[0] = b2[1]
+			if _, err := io.ReadFull(r, b4[1:3]); err != nil {
+				return 0, err
+			}
+			num = int32(binary.LittleEndian.Uint32(b4[:]))
+		} else {
+			num = int32((uint32(b2[0])<<8)+uint32(b2[1])) + *prevPtr
+		}
+	} else {
+		num = int32(b[0]) + *prevPtr
+	}
+
+	*prevPtr = num
+	if prevPtr == prevNegative {
+		num = -num
+	}
+	return num, nil
 }
 
 // ReadVarlong30 读取 rsync varlong30 编码

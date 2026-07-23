@@ -34,6 +34,10 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 	}
 
 	if isSender {
+		// 注意：SSH 模式下 handshake 必须在 transport setup 之后立即执行，
+		// 否则 server 输出会错位。所以由 Protocol 完成 handshake，
+		// 然后把协商结果传给 Sender。
+		// Sender 负责 handshake 之后的所有协议逻辑（file list、NDX loop 等）。
 		sc.sender = NewSender(sc.protocol.GetReader(), sc.protocol.GetWriter())
 		sc.sender.proto = sc.protocol.Proto()
 		sc.sender.compatFlags = sc.protocol.CompatFlags()
@@ -140,35 +144,52 @@ func (sc *SyncCoordinator) SyncFile(localPath, remoteName string) error {
 }
 
 func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
+	fmt.Fprintf(os.Stderr, "[COORD] SyncAllFiles start: %s\n", localPath)
 	files, err := sc.collectFilesToSend(localPath)
 	if err != nil {
 		return err
 	}
 
 	sc.stats.FilesScanned = len(files)
+	fmt.Fprintf(os.Stderr, "[COORD] collected %d files\n", len(files))
 
 	// 1. 发送 filter rules（单向：sender 发送，receiver 接收）
+	fmt.Fprintf(os.Stderr, "[COORD] sending filter rules...\n")
 	if err := sc.sender.SendFilterRules(); err != nil {
 		return fmt.Errorf("send filter rules: %w", err)
 	}
+	fmt.Fprintf(os.Stderr, "[COORD] filter rules sent\n")
 
 	// 2. 发送 file list
+	fmt.Fprintf(os.Stderr, "[COORD] sending file list...\n")
 	if err := sc.sender.SendFileList(files); err != nil {
 		return fmt.Errorf("send file list: %w", err)
 	}
+	fmt.Fprintf(os.Stderr, "[COORD] file list sent\n")
 
 	// 3. 等待 receiver 发送的压缩启用通知
+	fmt.Fprintf(os.Stderr, "[COORD] waiting for compression notification...\n")
 	if err := sc.sender.WaitCompression(); err != nil {
 		return fmt.Errorf("wait compression: %w", err)
 	}
+	fmt.Fprintf(os.Stderr, "[COORD] compression done, entering NDX loop\n")
 
 	// 4. 循环读取 NDX，发送 tokens
 	for {
+		fmt.Fprintf(os.Stderr, "[COORD] waiting for NDX...\n")
 		ndx, err := sc.sender.ReadNdx()
 		if err != nil {
 			return fmt.Errorf("read ndx: %w", err)
 		}
+		fmt.Fprintf(os.Stderr, "[COORD] got ndx=%d\n", ndx)
 		if ndx == NDX_DONE {
+			// 转发 NDX_DONE 给 receiver（单字节 0x00，不更新 prev 状态）
+			if _, err := WriteMultiplexed(sc.sender.Writer(), []byte{0x00}); err != nil {
+				return fmt.Errorf("forward NDX_DONE: %w", err)
+			}
+			if err := sc.sender.Flush(); err != nil {
+				return fmt.Errorf("flush NDX_DONE: %w", err)
+			}
 			break
 		}
 		if ndx < 0 {
@@ -183,9 +204,32 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 			fmt.Printf("  %s: %d bytes\n", file.Name, len(file.Data))
 		}
 
+		// 协议 >= 29 时 generator 在 NDX 之后会发送 iflags（itemize 输出），
+		// 必须消费掉这些字节，否则 ReadBlockMetadata 会读到错误的 iflags 数据。
+		var iflags uint16
+		if sc.sender.Protocol() >= 29 {
+			iflags, err = sc.sender.ReadIflags()
+			if err != nil {
+				return fmt.Errorf("read iflags for %s: %w", file.Name, err)
+			}
+		}
+
 		meta, err := sc.sender.ReadBlockMetadata()
 		if err != nil {
 			return fmt.Errorf("read block metadata for %s: %w", file.Name, err)
+		}
+
+		// 【关键】sender 必须转发 NDX+iflags+sum_head 给 receiver！
+		// 参考 sender.c:442-443:
+		//   write_ndx_and_attrs(f_out, ndx, iflags, ...);
+		//   write_sum_head(f_xfer, s);
+		// receiver 的 f_in=socket 是 multiplexed 输入，所以这些数据必须用
+		// multiplexed MSG_DATA 帧包装。
+		if err := sc.sender.ForwardToReceiver(ndx, iflags, meta); err != nil {
+			return fmt.Errorf("forward to receiver for %s: %w", file.Name, err)
+		}
+		if err := sc.sender.Flush(); err != nil {
+			return fmt.Errorf("flush after forward: %w", err)
 		}
 
 		if err := sc.sender.SendTokens(meta, file.Data); err != nil {

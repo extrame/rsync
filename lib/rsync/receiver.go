@@ -1,6 +1,7 @@
 package rsync
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -22,6 +23,10 @@ type Receiver struct {
 	blockSize     int
 	outputDir     string
 
+	// NDX 增量编码状态（与 Sender 共用一套规则）
+	prevNdxPositive int32
+	prevNdxNegative int32
+
 	// 压缩相关
 	compressLevel   int
 	compressedReader io.Reader // 压缩后的读取器，懒加载
@@ -29,17 +34,21 @@ type Receiver struct {
 
 func NewReceiver(r io.Reader, w io.Writer, outputDir string) *Receiver {
 	return &Receiver{
-		reader:      r,
-		writer:      w,
-		mplex:       NewMultiplexedReader(r),
-		proto:       30,
-		blockSize:   700,
-		checksummer: checksum.New(),
-		outputDir:   outputDir,
+		reader:          r,
+		writer:          w,
+		mplex:           NewMultiplexedReader(r), // 初始化但不立即使用
+		proto:           30,
+		blockSize:       700,
+		checksummer:     checksum.New(),
+		outputDir:       outputDir,
+		prevNdxPositive: -1,
+		prevNdxNegative: 1,
 	}
 }
 
 func (r *Receiver) Handshake() error {
+	// handshake 阶段使用 raw reader（不经过 multiplexed）
+	// Step 1: 读取 server 的 protocol
 	proto := make([]byte, 4)
 	if _, err := io.ReadFull(r.reader, proto); err != nil {
 		return fmt.Errorf("read protocol: %w", err)
@@ -50,36 +59,87 @@ func (r *Receiver) Handshake() error {
 		r.proto = int(remoteProto)
 	}
 
+	// Step 2: 发送 protocol 给 server
 	_, err := r.writer.Write(proto)
 	if err != nil {
 		return fmt.Errorf("send protocol: %w", err)
 	}
 
-	compatFlags := int32(CF_VARINT_FLIST_FLAGS | CF_ICONV)
-	if r.proto >= 31 {
-		compatFlags |= CF_COMPRESS_LEVEL
-	}
-	encodedFlags := EncodeVarint(compatFlags)
-	_, err = r.writer.Write(encodedFlags)
+	// Step 3: 读取 server 的 compat_flags（varint）
+	// C server 在 setup_protocol 中调用 write_varint(f_out, compat_flags)
+	// 注意：只有 server 发送 compat_flags，client 不需要发送回去
+	serverCompatFlags, err := r.readVarintRaw()
 	if err != nil {
-		return fmt.Errorf("send compat_flags: %w", err)
+		return fmt.Errorf("read server compat_flags: %w", err)
 	}
+	fmt.Fprintf(os.Stderr, "[HS_TRACE] receiver got server compat_flags=0x%X\n", serverCompatFlags)
 
-	r.compatFlags = compatFlags
+	r.compatFlags = serverCompatFlags
 
+	// Step 4: 读取 server 的 checksum_seed（4 字节）
+	// compat.c:829: write_int(f_out, checksum_seed)
 	seedBuf := make([]byte, 4)
-	binary.LittleEndian.PutUint32(seedBuf, uint32(os.Getpid()))
-	r.checksumSeed = binary.LittleEndian.Uint32(seedBuf)
-	_, err = r.writer.Write(seedBuf)
-	if err != nil {
-		return fmt.Errorf("send checksum_seed: %w", err)
+	if _, err := io.ReadFull(r.reader, seedBuf); err != nil {
+		return fmt.Errorf("read checksum_seed: %w", err)
 	}
+	r.checksumSeed = binary.LittleEndian.Uint32(seedBuf)
+	fmt.Fprintf(os.Stderr, "[HS_TRACE] receiver got checksum_seed=0x%08X\n", r.checksumSeed)
 
 	return nil
 }
 
+// readVarintRaw 从 raw reader 读取 varint（不经过 multiplexed）
+func (r *Receiver) readVarintRaw() (int32, error) {
+	// 参考 io.c:read_varint 和 int_byte_extra 查找表
+	var b [5]byte
+	ch, err := r.readByteRaw()
+	if err != nil {
+		return 0, err
+	}
+	b[0] = ch
+
+	extra := int_byte_extra[int(ch)/4]
+	if extra > 0 {
+		buf := make([]byte, extra)
+		if _, err := io.ReadFull(r.reader, buf); err != nil {
+			return 0, err
+		}
+		copy(b[1:], buf)
+		b[extra] = ch & (byte(1)<<(8-extra) - 1)
+	}
+
+	// 解码为 int32
+	result := int32(b[extra])
+	for i := extra - 1; i >= 0; i-- {
+		result = (result << 8) | int32(b[i])
+	}
+	return result, nil
+}
+
+// readByteRaw 从 raw reader 读取一个字节
+func (r *Receiver) readByteRaw() (byte, error) {
+	buf := make([]byte, 1)
+	_, err := io.ReadFull(r.reader, buf)
+	return buf[0], err
+}
+
+// int_byte_extra 查找表（与 C 代码 io.c:121-126 对应）
+var int_byte_extra = []int{
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // (00 - 3F)/4
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // (40 - 7F)/4
+	1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // (80 - BF)/4
+	2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 5, 6, // (C0 - FF)/4
+}
+
+func (r *Receiver) Proto() int { return r.proto }
+
 func (r *Receiver) SendFilterRules() error {
-	_, err := WriteMultiplexed(r.writer, make([]byte, 4))
+	// C sender 在 main.c:1295 启用 multiplexing 后才会读取 filter list
+	// 所以 receiver 必须用 multiplexed 格式发送
+	// 发送空 filter list：一个 4 字节的 0
+	// 对应 exclude.c:send_filter_list 的 write_int(f_out, 0)
+	zero := make([]byte, 4)
+	_, err := WriteMultiplexed(r.writer, zero)
 	return err
 }
 
@@ -135,29 +195,28 @@ func (r *Receiver) readerForRead() io.Reader {
 }
 
 func (r *Receiver) SendNdx(ndx int32) error {
-	if r.proto < 30 {
-		buf := make([]byte, 4)
-		binary.LittleEndian.PutUint32(buf, uint32(ndx))
-		_, err := r.writer.Write(buf)
+	// C sender 在 main.c:1295 启用 multiplexing 后调用 send_files
+	// send_files 通过 read_ndx_and_attrs → read_ndx 从 multiplexed stream 读取 NDX
+	// 所以 generator 发送的 NDX 必须封装成 multiplexed MSG_DATA 帧
+	var buf bytes.Buffer
+	if _, err := WriteNdx(&buf, ndx, &r.prevNdxPositive, &r.prevNdxNegative, r.proto >= 30); err != nil {
 		return err
 	}
+	_, err := WriteMultiplexed(r.writer, buf.Bytes())
+	return err
+}
 
-	if ndx == -1 {
-		_, err := r.writer.Write([]byte{0})
-		return err
+// SendIflags 写入 generator 在 NDX 之后的 iflags（对应 rsync write_shortint）。
+// 对应 generator.c:itemize() 在 protocol >= 29 时无条件调用的 write_shortint。
+// 调用本方法后再调用 SendBlockMetadata，否则 sender 端的 ReadBlockMetadata 会读到错误的 iflags 数据。
+func (r *Receiver) SendIflags(iflags uint16) error {
+	if r.proto < 29 {
+		return nil
 	}
-	if ndx == -2 {
-		_, err := r.writer.Write([]byte{0xFF, 0x01})
-		return err
-	}
-	if ndx < 0 {
-		_, err := r.writer.Write([]byte{0xFF, byte(-ndx)})
-		return err
-	}
-	if ndx >= 255 {
-		return fmt.Errorf("NDX %d too large for byte encoding", ndx)
-	}
-	_, err := r.writer.Write([]byte{byte(ndx)})
+	// iflags 也必须封装成 multiplexed frame
+	data := make([]byte, 2)
+	binary.LittleEndian.PutUint16(data, iflags)
+	_, err := WriteMultiplexed(r.writer, data)
 	return err
 }
 
@@ -221,13 +280,21 @@ func (r *Receiver) SendBlockMetadata(localPath string, fileSize int64) error {
 		}
 	}
 
-	hdr := make([]byte, 16)
+	// count==0 / fileSize==0 / 文件读取失败：写 sum_head(NULL) 即全 0
+	// 完全对应 io.c:write_sum_head(NULL)：
+	//   write_int(f, 0); write_int(f, 0); write_int(f, 0); write_int(f, 0)
+	return r.writeMultiplexedSumHead(count, blength, s2length, remainder)
+}
+
+// writeMultiplexedSumHead 把 4 个 sum_head 字段打包进一个 multiplexed MSG_DATA 帧
+// （对应 io.c:write_sum_head 一次性写入 4 个 write_int + 自动 multiplex）。
+func (r *Receiver) writeMultiplexedSumHead(count, blength, s2length, remainder int32) error {
+	var hdr [16]byte
 	binary.LittleEndian.PutUint32(hdr[0:4], uint32(count))
 	binary.LittleEndian.PutUint32(hdr[4:8], uint32(blength))
 	binary.LittleEndian.PutUint32(hdr[8:12], uint32(s2length))
 	binary.LittleEndian.PutUint32(hdr[12:16], uint32(remainder))
-
-	_, err := WriteMultiplexed(r.writer, hdr)
+	_, err := WriteMultiplexed(r.writer, hdr[:])
 	return err
 }
 
@@ -290,20 +357,52 @@ func (r *Receiver) ReceiveFiles() error {
 	}
 
 	for i, file := range files {
+		// 跳过目录（C sender 会发送 "." 作为第一个条目）
+		if file.Mode&0xF000 == 0x4000 { // S_IFDIR
+			fmt.Printf("skip directory: %s\n", file.Name)
+			continue
+		}
+
 		localPath := filepath.Join(r.outputDir, file.Name)
 
 		if err := os.MkdirAll(filepath.Dir(localPath), 0755); err != nil {
 			return fmt.Errorf("create dir for %s: %w", file.Name, err)
 		}
 
+		// 发送传输请求：NDX + iflags + sum_head
 		if err := r.SendNdx(int32(i)); err != nil {
 			return fmt.Errorf("send ndx for %s: %w", file.Name, err)
+		}
+
+		if err := r.SendIflags(ITEM_TRANSFER); err != nil {
+			return fmt.Errorf("send iflags for %s: %w", file.Name, err)
 		}
 
 		if err := r.SendBlockMetadata(localPath, file.Size); err != nil {
 			return fmt.Errorf("send block metadata for %s: %w", file.Name, err)
 		}
 
+		// C sender 会写回 NDX+iflags+sum_head（sender.c:442-443）
+		// Go receiver 需要读取这个响应
+		_, err := ReadNdx(r.mplex, &r.prevNdxPositive, &r.prevNdxNegative, r.proto >= 30)
+		if err != nil {
+			return fmt.Errorf("read response ndx for %s: %w", file.Name, err)
+		}
+
+		if r.proto >= 29 {
+			_, err := ReadShortInt(r.mplex)
+			if err != nil {
+				return fmt.Errorf("read response iflags for %s: %w", file.Name, err)
+			}
+		}
+
+		// 读取 sender 写回的 sum_head（内容与请求相同，忽略）
+		_, _, _, _, err = ReadSumHead(r.mplex)
+		if err != nil {
+			return fmt.Errorf("read response sum_head for %s: %w", file.Name, err)
+		}
+
+		// 现在可以读取 token 数据了
 		data, err := r.ReceiveTokens(file.Size)
 		if err != nil {
 			return fmt.Errorf("receive tokens for %s: %w", file.Name, err)

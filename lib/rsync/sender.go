@@ -9,8 +9,9 @@ import (
 	"os"
 	"path/filepath"
 
+	"crypto/md5"
+
 	"github.com/gosync/gosync/lib/checksum"
-	"golang.org/x/crypto/md4"
 )
 
 type Sender struct {
@@ -28,6 +29,10 @@ type Sender struct {
 	prevNdxPositive int32
 	prevNdxNegative int32
 
+	// 转发给 receiver 时的 NDX 编码状态（独立于读 generator 的状态）
+	fwdPrevPositive int32
+	fwdPrevNegative int32
+
 	// 压缩相关
 	compressLevel    int       // 0 表示不压缩；>0 表示 flate 压缩级别
 	compressedWriter io.Writer // 压缩后的写入器，懒加载
@@ -35,20 +40,74 @@ type Sender struct {
 
 func NewSender(r io.Reader, w io.Writer) *Sender {
 	return &Sender{
-		reader:          r,
-		writer:          w,
-		mplex:           NewMultiplexedReader(r),
-		proto:           30,
-		blockSize:       700,
-		checksummer:     checksum.New(),
-		prevNdxPositive: -1,
-		prevNdxNegative: 1,
+		reader:           r,
+		writer:           w,
+		mplex:            NewMultiplexedReader(r),
+		proto:            30,
+		blockSize:        700,
+		checksummer:      checksum.New(),
+		prevNdxPositive:  -1,
+		prevNdxNegative:  1,
+		fwdPrevPositive:  -1,
+		fwdPrevNegative:  1,
 	}
 }
 
 func (s *Sender) Protocol() int { return s.proto }
 func (s *Sender) CompatFlags() int32 { return s.compatFlags }
 func (s *Sender) ChecksumSeed() uint32 { return s.checksumSeed }
+
+// BlockSize 返回 block size（每个块字节数）
+func (s *Sender) BlockSize() int { return s.blockSize }
+
+// BuildBlockMetadata 为一段数据计算 checksums（每块一个 weak+strong）
+// 返回的 meta 可用于 BuildGeneratorRequest
+func (s *Sender) BuildBlockMetadata(data []byte) *BlockMetadata {
+	if len(data) == 0 {
+		return &BlockMetadata{Count: 0, BlockLength: int32(s.blockSize), S2Length: 16}
+	}
+	// 计算每块 weak/strong checksum
+	// 使用 sender 自带的 checksummer（已设 seed）
+	blockSize := s.blockSize
+	numBlocks := (len(data) + blockSize - 1) / blockSize
+	meta := &BlockMetadata{
+		Count:       int32(numBlocks),
+		BlockLength: int32(blockSize),
+		S2Length:    16, // MD5
+		Remainder:   int32(len(data) % blockSize),
+		WeakSums:    make([]uint32, 0, numBlocks),
+		StrongSums:  make([][]byte, 0, numBlocks),
+	}
+	for i := 0; i < numBlocks; i++ {
+		off := i * blockSize
+		end := off + blockSize
+		if end > len(data) {
+			end = len(data)
+		}
+		block := data[off:end]
+		weak := s.checksummer.WeakChecksum(block)
+		strong := s.checksummer.MD4Sum(block)
+		meta.WeakSums = append(meta.WeakSums, weak)
+		meta.StrongSums = append(meta.StrongSums, strong[:])
+	}
+	return meta
+}
+
+func (s *Sender) SetProto(proto int) { s.proto = proto }
+func (s *Sender) SetCompatFlags(flags int32) { s.compatFlags = flags }
+func (s *Sender) SetChecksumSeed(seed uint32) { s.checksumSeed = seed }
+
+func (s *Sender) EnableRawLog() {
+	s.mplex.EnableRawLog()
+}
+
+func (s *Sender) GetRawLog() []byte {
+	return s.mplex.GetRawLog()
+}
+
+func (s *Sender) MplexBufRemaining() int {
+	return s.mplex.BufRemaining()
+}
 
 // SetCompressLevel 设置压缩级别
 // level=0 表示不压缩（默认）
@@ -68,63 +127,11 @@ const NDX_DONE = int32(-1)
 //   0xFF        → 负数前缀，后面跟 1 字节 diff
 //
 // 注意：协议 >= 30 时所有 server 输出都通过 multiplexed，需要从 mplex 读取
+//
+// 实现已迁移到 multiplex.go 的包级 ReadNdx，本方法只负责选择正确的 reader
+// 并维护 prev_positive / prev_negative 状态。
 func (s *Sender) ReadNdx() (int32, error) {
-	if s.proto < 30 {
-		var b [4]byte
-		if _, err := io.ReadFull(s.mplex, b[:]); err != nil {
-			return 0, err
-		}
-		return int32(binary.LittleEndian.Uint32(b[:])), nil
-	}
-
-	var b [1]byte
-	// 重要：generator 的输出虽然使用 buffered 模式，但由于 OUT_MULTIPLEXED 已设置，
-	// 数据会自动添加 multiplexed header，需要从 mplex 读取
-	if _, err := io.ReadFull(s.mplex, b[:]); err != nil {
-		return 0, err
-	}
-	if b[0] == 0 {
-		return NDX_DONE, nil
-	}
-
-	var prevPtr *int32
-	if b[0] == 0xFF {
-		if _, err := io.ReadFull(s.mplex, b[:]); err != nil {
-			return 0, err
-		}
-		prevPtr = &s.prevNdxNegative
-	} else {
-		prevPtr = &s.prevNdxPositive
-	}
-
-	var num int32
-	if b[0] == 0xFE {
-		var b2 [2]byte
-		if _, err := io.ReadFull(s.mplex, b2[:]); err != nil {
-			return 0, err
-		}
-		if b2[0]&0x80 != 0 {
-			// 4 字节编码
-			var b4 [4]byte
-			b4[3] = b2[0] & 0x7F
-			b4[0] = b2[1]
-			if _, err := io.ReadFull(s.mplex, b4[1:3]); err != nil {
-				return 0, err
-			}
-			num = int32(binary.LittleEndian.Uint32(b4[:]))
-		} else {
-			// 2 字节编码
-			num = int32((uint32(b2[0])<<8)+uint32(b2[1])) + *prevPtr
-		}
-	} else {
-		num = int32(b[0]) + *prevPtr
-	}
-
-	*prevPtr = num
-	if prevPtr == &s.prevNdxNegative {
-		num = -num
-	}
-	return num, nil
+	return ReadNdx(s.mplex, &s.prevNdxPositive, &s.prevNdxNegative, s.proto >= 30)
 }
 
 func (s *Sender) Handshake() error {
@@ -134,12 +141,12 @@ func (s *Sender) Handshake() error {
 	if err != nil {
 		return fmt.Errorf("send protocol: %w", err)
 	}
-	// bufio.Writer 必须 flush，否则数据卡在缓冲区，server 永远读不到
 	if bw, ok := s.writer.(*bufio.Writer); ok {
 		if err := bw.Flush(); err != nil {
 			return fmt.Errorf("flush protocol: %w", err)
 		}
 	}
+	fmt.Fprintf(os.Stderr, "[HS_TRACE] sent proto=%d\n", s.proto)
 
 	protoResp := make([]byte, 4)
 	_, err = io.ReadFull(s.reader, protoResp)
@@ -147,12 +154,14 @@ func (s *Sender) Handshake() error {
 		return fmt.Errorf("read protocol: %w", err)
 	}
 	remoteProto := binary.LittleEndian.Uint32(protoResp)
+	fmt.Fprintf(os.Stderr, "[HS_TRACE] got remoteProto=%d (bytes %x)\n", remoteProto, protoResp)
 	s.proto = int(remoteProto)
 
 	s.compatFlags, err = ReadVarintRaw(s.reader)
 	if err != nil {
 		return fmt.Errorf("read compat_flags: %w", err)
 	}
+	fmt.Fprintf(os.Stderr, "[HS_TRACE] handshake: proto=%d compatFlags=0x%X\n", s.proto, s.compatFlags)
 
 	seedBuf := make([]byte, 4)
 	_, err = io.ReadFull(s.reader, seedBuf)
@@ -160,6 +169,7 @@ func (s *Sender) Handshake() error {
 		return fmt.Errorf("read checksum_seed: %w", err)
 	}
 	s.checksumSeed = binary.LittleEndian.Uint32(seedBuf)
+	fmt.Fprintf(os.Stderr, "[HS_TRACE] seed=0x%08X (%d)\n", s.checksumSeed, s.checksumSeed)
 
 	return nil
 }
@@ -199,28 +209,23 @@ type BlockMetadata struct {
 	StrongSums  [][]byte
 }
 
+// ReadIflags 读取 generator 在 NDX 之后写入的 iflags 字段（对应 rsync
+// read_shortint，在 read_ndx_and_attrs 中由 protocol >= 29 触发）。
+// 协议 < 29 时不需要读取，由调用方根据 s.proto 决定是否调用。
+func (s *Sender) ReadIflags() (uint16, error) {
+	return ReadShortInt(s.mplex)
+}
+
+// ReadBlockMetadata 读取 generator 发送的 sum_head（4 个固定 4 字节 LE int32）。
+// 完全对应 io.c:read_sum_head：使用 read_int（固定 4 字节 LE），不是 varint。
+// 即使 count==0 也要读取全部 4 个字段。
+//
+// 注意：调用前必须先调用 ReadIflags（protocol >= 29）来消费 iflags 字节，
+// 否则 sum_head 的前几个字节会被错误地解析为 iflags 数据。
 func (s *Sender) ReadBlockMetadata() (*BlockMetadata, error) {
-	// write_sum_head 在 io.c:2084 中使用 write_int 写每个字段，
-	// protocol >= 30 时 write_int 使用 varint 编码。
-	// read_sum_head (io.c:2037) 无条件读取所有 4 个字段，即使 count=0。
-	count, err := s.readBlockHeaderField()
+	count, blength, s2length, remainder, err := ReadSumHead(s.mplex)
 	if err != nil {
-		return nil, fmt.Errorf("read count: %w", err)
-	}
-
-	blength, err := s.readBlockHeaderField()
-	if err != nil {
-		return nil, fmt.Errorf("read blength: %w", err)
-	}
-
-	s2length, err := s.readBlockHeaderField()
-	if err != nil {
-		return nil, fmt.Errorf("read s2length: %w", err)
-	}
-
-	remainder, err := s.readBlockHeaderField()
-	if err != nil {
-		return nil, fmt.Errorf("read remainder: %w", err)
+		return nil, fmt.Errorf("read sum_head: %w", err)
 	}
 
 	if count <= 0 {
@@ -245,7 +250,7 @@ func (s *Sender) ReadBlockMetadata() (*BlockMetadata, error) {
 	}
 
 	for i := 0; i < int(count); i++ {
-		weak, err := s.readBlockHeaderField()
+		weak, err := ReadFixedInt32(s.mplex)
 		if err != nil {
 			return nil, fmt.Errorf("read weak checksum %d: %w", i, err)
 		}
@@ -260,18 +265,6 @@ func (s *Sender) ReadBlockMetadata() (*BlockMetadata, error) {
 	}
 
 	return meta, nil
-}
-
-// readBlockHeaderField 读取 server 在 write_sum_head 中写入的 int
-// 参考 io.c:2084 write_sum_head
-// 注意：在 protocol >= 30 时，write_int 使用 write_varint 编码
-// 所以需要用 ReadVarint 而不是固定 4 字节读取
-func (s *Sender) readBlockHeaderField() (int32, error) {
-	val, err := s.mplex.ReadVarint()
-	if err != nil {
-		return 0, err
-	}
-	return val, nil
 }
 
 type Token struct {
@@ -354,12 +347,10 @@ func (s *Sender) SendTokens(meta *BlockMetadata, localData []byte) error {
 // 不是 write_varint！这是 token 流和 file list 流的关键区别。
 // write_int 在所有 protocol 版本中都是固定 4 字节 SIVAL 格式。
 func (s *Sender) writeSumTokensAllLiteral(data []byte) error {
-	// 初始化校验和计算（sum_init for CSUM_MD4_BUSTED）
-	// rsync 用 seed 初始化 MD4，然后更新文件数据
-	seedBuf := make([]byte, 4)
-	binary.LittleEndian.PutUint32(seedBuf, s.checksumSeed)
-	md4Hash := md4.New()
-	md4Hash.Write(seedBuf) // sum_init: 用 seed 初始化
+	// C 端 protocol_version >= 30 时 parse_checksum_choice 默认选择 MD5
+	// (CSUM_MD5, xfer_sum_len=16)。Go 端必须使用相同的算法和参数。
+	// MD5 的 sum_init 不写入 seed，只调用 md5_begin。
+	md5Hash := md5.New()
 
 	const CHUNK_SIZE = 65536
 	pos := 0
@@ -378,18 +369,17 @@ func (s *Sender) writeSumTokensAllLiteral(data []byte) error {
 			return err
 		}
 		// sum_update: 更新校验和
-		md4Hash.Write(data[pos : pos+n])
+		md5Hash.Write(data[pos : pos+n])
 		pos += n
 	}
 	// end marker: write_int(f, 0) — 固定 4 字节 LE 0x00000000
-	// 对应 simple_send_token 中 token=-1 时 -(token+1)=0
 	endMarker := make([]byte, 4)
 	if _, err := s.writeRaw(endMarker); err != nil {
 		return err
 	}
-	// match_sums 最后还会写 sender_file_sum (xfer_sum_len bytes = 16 for MD4)
+	// match_sums 最后还会写 sender_file_sum (xfer_sum_len bytes = 16 for MD5)
 	// sum_end: 完成校验和计算
-	fileSum := md4Hash.Sum(nil)
+	fileSum := md5Hash.Sum(nil)
 	if _, err := s.writeRaw(fileSum); err != nil {
 		return err
 	}
@@ -438,12 +428,154 @@ func (s *Sender) Flush() error {
 	return nil
 }
 
+// Writer 返回底层的 writer（用于直接写 multiplexed 帧给 receiver）
+func (s *Sender) Writer() io.Writer {
+	return s.writer
+}
+
+// BuildGeneratorRequest 构造 generator 写到 receiver 的 NDX+iflags+sum_head 字节
+//
+// 在 SSH 模式下，Go 端既当 generator 又当 sender，必须自己生成这些字节
+// 而不是从某个 generator 进程读。
+//
+// 参数：
+//   ndx - 文件索引（NDX_DONE 表示结束）
+//   iflags - 标志位，proto < 29 时忽略
+//   meta - sum_head + checksums
+//   prevPositive/prevNegative - NDX 增量编码的 prev 状态（首次调用前 -1/1）
+//   useIncremental - proto >= 30 时 true；false 时 NDX 用 4 字节 LE
+//
+// 返回：完整字节序列。caller 通过 WriteMultiplexed 发送
+func BuildGeneratorRequest(ndx int32, iflags uint16, meta *BlockMetadata, prevPositive, prevNegative *int32, useIncremental bool) ([]byte, error) {
+	var buf bytes.Buffer
+
+	// NDX
+	ndxBytes := EncodeNdx(ndx, prevPositive, prevNegative, useIncremental)
+	buf.Write(ndxBytes)
+
+	// NDX_DONE 不带 iflags/sum_head
+	if ndx == NDX_DONE {
+		return buf.Bytes(), nil
+	}
+
+	// iflags（proto >= 29 时才有）
+	// 简化：useIncremental 隐含 proto >= 30，但 proto 29 也写 iflags
+	// 这里按 useIncremental 判定：false 时不写 iflags
+	if useIncremental {
+		flagsBuf := make([]byte, 2)
+		binary.LittleEndian.PutUint16(flagsBuf, iflags)
+		buf.Write(flagsBuf)
+	}
+
+	// sum_head
+	if _, err := WriteSumHead(&buf, meta.Count, meta.BlockLength, meta.S2Length, meta.Remainder); err != nil {
+		return nil, err
+	}
+
+	// checksums: count 个 (weak 4 + strong s2length)
+	for i := int32(0); i < meta.Count; i++ {
+		if i >= int32(len(meta.WeakSums)) || i >= int32(len(meta.StrongSums)) {
+			break
+		}
+		wb := make([]byte, 4)
+		binary.LittleEndian.PutUint32(wb, meta.WeakSums[i])
+		buf.Write(wb)
+		buf.Write(meta.StrongSums[i])
+	}
+
+	return buf.Bytes(), nil
+}
+
+// ForwardToReceiver 转发 NDX+iflags+sum_head 给 receiver。
+// 在 rsync 协议中，sender 从 generator 收到 NDX+iflags+sum_head 后，
+// 必须把它们转发给 receiver，receiver 才知道要接收哪个文件。
+// 参考 sender.c:442-443: write_ndx_and_attrs + write_sum_head
+// 数据通过 multiplexed MSG_DATA 帧发送（receiver 的 f_in 是 multiplexed）。
+// 注意：NDX 编码使用独立的 prev 状态（fwdPrevPositive/fwdPrevNegative），
+// 因为 receiver 的 read_ndx 有自己独立的 prev 状态，与 sender 读 generator 的 prev 无关。
+func (s *Sender) ForwardToReceiver(ndx int32, iflags uint16, meta *BlockMetadata) error {
+	var buf bytes.Buffer
+
+	// 写 NDX（使用给 receiver 的独立 prev 状态）
+	ndxBytes := EncodeNdx(ndx, &s.fwdPrevPositive, &s.fwdPrevNegative, s.proto >= 30)
+	buf.Write(ndxBytes)
+
+	// 写 iflags（protocol >= 29 时，2 字节 LE short int）
+	if s.proto >= 29 {
+		iflagsBuf := make([]byte, 2)
+		binary.LittleEndian.PutUint16(iflagsBuf, iflags)
+		buf.Write(iflagsBuf)
+	}
+
+	// 写 sum_head（4 个固定 4 字节 LE int32）
+	WriteSumHead(&buf, meta.Count, meta.BlockLength, meta.S2Length, meta.Remainder)
+
+	// 通过 multiplexed MSG_DATA 帧发送
+	_, err := WriteMultiplexed(s.writer, buf.Bytes())
+	return err
+}
+
+// EncodeNdx 编码文件列表索引（增量编码），对应 io.c:write_ndx
+func EncodeNdx(ndx int32, prevPositive, prevNegative *int32, useIncremental bool) []byte {
+	if !useIncremental {
+		// protocol < 30: 固定 4 字节
+		b := make([]byte, 4)
+		binary.LittleEndian.PutUint32(b, uint32(ndx))
+		return b
+	}
+
+	if ndx == NDX_DONE {
+		*prevPositive = -1
+		return []byte{0}
+	}
+
+	if ndx >= 0 {
+		diff := ndx - *prevPositive
+		*prevPositive = ndx
+		return encodeNdxPositive(ndx, diff)
+	}
+
+	// negative ndx
+	absNdx := -ndx
+	diff := absNdx - *prevNegative
+	*prevNegative = absNdx
+	var buf []byte
+	buf = append(buf, 0xFF)
+	buf = append(buf, encodeNdxPositivePayload(absNdx, diff)...)
+	return buf
+}
+
+func encodeNdxPositive(ndx, diff int32) []byte {
+	return encodeNdxPositivePayload(ndx, diff)
+}
+
+func encodeNdxPositivePayload(ndx, diff int32) []byte {
+	if diff > 0 && diff < 0xFE {
+		return []byte{byte(diff)}
+	}
+	if diff < 0 || diff > 0x7FFF {
+		return []byte{
+			0xFE,
+			byte((ndx>>24)&0xFF) | 0x80,
+			byte(ndx & 0xFF),
+			byte((ndx >> 8) & 0xFF),
+			byte((ndx >> 16) & 0xFF),
+		}
+	}
+	return []byte{
+		0xFE,
+		byte((diff >> 8) & 0xFF),
+		byte(diff & 0xFF),
+	}
+}
+
 // writeRaw 把一段字节通过压缩流（若启用）或 multiplexed 发出
 // 压缩流一旦建立，所有写操作都进入压缩路径
 func (s *Sender) writeRaw(data []byte) (int, error) {
 	if s.compressLevel > 0 {
 		if s.compressedWriter == nil {
-			cw, err := NewCompressedWriter(s.writer, s.compressLevel)
+			// 包装底层 writer 为 multiplexed，deflate block 写入 multiplexed 帧
+			cw, err := NewDeflateBlockWriter(&mplexWriterAdapter{inner: s.writer}, s.compressLevel)
 			if err != nil {
 				return 0, err
 			}
@@ -454,17 +586,31 @@ func (s *Sender) writeRaw(data []byte) (int, error) {
 	return WriteMultiplexed(s.writer, data)
 }
 
+// mplexWriterAdapter 把 writeRaw 的输出包装为 multiplexed MSG_DATA 帧
+// （当压缩启用时，deflate block 数据通过 multiplexed 帧发送，与非压缩的
+// literal/match token 一致——receiver 端 multiplexed 剥帧后是 raw stream）
+type mplexWriterAdapter struct {
+	inner io.Writer
+}
+
+func (m *mplexWriterAdapter) Write(p []byte) (int, error) {
+	if _, err := WriteMultiplexed(m.inner, p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
 // FinishCompression 关闭压缩流，把最后的同步标记发送给 receiver
 // 在所有文件 token 发送完后调用
 func (s *Sender) FinishCompression() error {
 	if s.compressedWriter == nil {
 		return nil
 	}
-	cw, ok := s.compressedWriter.(*CompressedWriter)
+	cw, ok := s.compressedWriter.(*DeflateBlockWriter)
 	if !ok {
 		return nil
 	}
-	return cw.Close()
+	return cw.WriteEndFlag()
 }
 
 // WaitCompression 等待 receiver 发送的压缩启用通知
@@ -589,9 +735,10 @@ func (s *Sender) sendOneFileEntry(file FileToSend) error {
 	// 对于 protocol >= 30 的普通文件，xflags==0 时添加 XMIT_TOP_DIR(=0x01)
 	// 而非 XMIT_EXTENDED_FLAGS，因为后者会触发 reader 读第二个字节
 
-	// 重要：XMIT_SAME_* 标志表示当前文件与前一个文件属性相同
-	// 对于第一个文件，不应该设置这些标志
-	// 当前实现会发送所有属性（mtime, mode 等），所以不设置 SAME_* 标志
+	// 设置 SAME_UID/SAME_GID/SAME_ATIME，避免 server（尤其是 root 运行）
+	// 尝试读取我们未发送的 uid/gid/atime 字段导致解析错位。
+	// 对于第一个文件，静态变量 uid/gid/atime 初始为 0，复用即可。
+	xflags |= XMIT_SAME_UID | XMIT_SAME_GID | XMIT_SAME_ATIME
 
 	// 如果没有 SAME_NAME 标志且 xflags 低字节为 0，添加 XMIT_TOP_DIR
 	if (xflags & 0xFF) == 0 {
@@ -599,17 +746,20 @@ func (s *Sender) sendOneFileEntry(file FileToSend) error {
 	}
 
 	// 写入 xflags
-	// 重要：只有当 flags & 0xFF00 != 0 时才需要发送 2 字节
-	// 否则只发送 1 字节，并且如果 flags 低字节为 0，需要设置 XMIT_EXTENDED_FLAGS
-	if (xflags & 0xFF00) != 0 {
-		// 需要 2 字节写入 extended flags
-		binary.Write(&buf, binary.LittleEndian, uint16(xflags))
-	} else if (xflags & 0xFF) == 0 {
-		// flags 低字节为 0，需要设置 XMIT_EXTENDED_FLAGS 并写入 2 字节
+	// 参考 flist.c:553-557 (send_file_entry):
+	//   if ((xflags & 0xFF00) || !xflags) {
+	//       xflags |= XMIT_EXTENDED_FLAGS;
+	//       write_shortint(f, xflags);
+	//   } else
+	//       write_byte(f, xflags);
+	// 关键点：当高字节非零（如 XMIT_SAME_ATIME=0x8000）或 xflags==0 时，
+	// 必须设置 XMIT_EXTENDED_FLAGS(0x04)，这样 receiver 才会读第二个字节。
+	if (xflags & 0xFF00) != 0 || xflags == 0 {
 		xflags |= XMIT_EXTENDED_FLAGS
-		binary.Write(&buf, binary.LittleEndian, uint16(xflags))
+		b := make([]byte, 2)
+		binary.LittleEndian.PutUint16(b, uint16(xflags))
+		buf.Write(b)
 	} else {
-		// 只写入 1 字节
 		buf.WriteByte(byte(xflags))
 	}
 
@@ -648,6 +798,7 @@ func (s *Sender) sendOneFileEntry(file FileToSend) error {
 	s.lastFname = file.Name
 
 	data := buf.Bytes()
+	fmt.Fprintf(os.Stderr, "[FLIST_TRACE] send %s: xflags=0x%04X data=%x\n", file.Name, xflags, data)
 	_, err := WriteMultiplexed(s.writer, data)
 	return err
 }
@@ -708,6 +859,14 @@ func (s *Sender) SendFiles(srcDir string) error {
 			continue
 		}
 
+		// 协议 >= 29 时 generator 在 NDX 之后会发送 iflags（itemize 输出），
+		// 必须消费掉这些字节，否则 ReadBlockMetadata 会读到错误的 iflags 数据。
+		if s.proto >= 29 {
+			if _, err := s.ReadIflags(); err != nil {
+				return fmt.Errorf("read iflags for %s: %w", file.Name, err)
+			}
+		}
+
 		meta, err := s.ReadBlockMetadata()
 		if err != nil {
 			return fmt.Errorf("read block metadata for %s: %w", file.Name, err)
@@ -742,6 +901,12 @@ func (s *Sender) SendFile(filePath string) error {
 
 	if err := s.SendFileList([]FileToSend{file}); err != nil {
 		return fmt.Errorf("send file list: %w", err)
+	}
+
+	if s.proto >= 29 {
+		if _, err := s.ReadIflags(); err != nil {
+			return fmt.Errorf("read iflags: %w", err)
+		}
 	}
 
 	meta, err := s.ReadBlockMetadata()

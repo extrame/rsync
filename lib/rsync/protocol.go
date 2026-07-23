@@ -45,6 +45,9 @@ func NewProtocol() *Protocol {
 	return &Protocol{proto: PROTOCOL_VERSION}
 }
 
+func (p *Protocol) SetArchive(v bool) { p.archive = v }
+func (p *Protocol) SetCompress(v bool) { p.compress = v }
+
 func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool) error {
 	config := &ssh.ClientConfig{
 		User:            sshConfig.User,
@@ -205,6 +208,7 @@ func (p *Protocol) handshake() error {
 	if err := p.writer.Flush(); err != nil {
 		return err
 	}
+	fmt.Fprintf(os.Stderr, "[HS_TRACE] sent proto=%d\n", p.proto)
 
 	protoResp := make([]byte, 4)
 	if _, err := io.ReadFull(p.reader, protoResp); err != nil {
@@ -212,6 +216,7 @@ func (p *Protocol) handshake() error {
 	}
 
 	remoteProto := binary.LittleEndian.Uint32(protoResp)
+	fmt.Fprintf(os.Stderr, "[HS_TRACE] got remoteProto=%d (bytes %x)\n", remoteProto, protoResp)
 	if remoteProto > uint32(p.proto) {
 		return fmt.Errorf("remote protocol %d > local %d", remoteProto, p.proto)
 	}
@@ -225,13 +230,14 @@ func (p *Protocol) handshake() error {
 		return fmt.Errorf("read compat_flags: %w", err)
 	}
 
-	fmt.Printf("[DEBUG] handshake: proto=%d compatFlags=0x%X\n", p.proto, p.compatFlags)
+	fmt.Fprintf(os.Stderr, "[HS_TRACE] handshake: proto=%d compatFlags=0x%X\n", p.proto, p.compatFlags)
 
 	seedBuf := make([]byte, 4)
 	if _, err := io.ReadFull(p.reader, seedBuf); err != nil {
 		return fmt.Errorf("read checksum_seed: %w", err)
 	}
 	p.checksumSeed = binary.LittleEndian.Uint32(seedBuf)
+	fmt.Fprintf(os.Stderr, "[HS_TRACE] seed=0x%08X (%d)\n", p.checksumSeed, p.checksumSeed)
 
 	return nil
 }
