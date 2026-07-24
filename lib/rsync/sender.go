@@ -25,6 +25,24 @@ type Sender struct {
 	checksummer  *checksum.Checksum
 	lastFname    string // 上一个文件名，用于 SAME_NAME 优化
 
+	// preserve 选项（对应 -a 的各个子选项）
+	preserveUID   bool
+	preserveGID   bool
+	preserveAtime bool
+	preserveLinks bool
+	preserveDevs  bool
+	preserveSpecs bool
+	numericIDs    bool // --numeric-ids，不发送/接收用户名组名
+
+	// 上一个文件的 uid/gid/atime，用于 SAME_* 优化
+	prevUID   uint32
+	prevGID   uint32
+	prevAtime int64
+
+	// id list：收集所有出现过的 uid/gid，用于发送 id list
+	uidList map[uint32]string
+	gidList map[uint32]string
+
 	// NDX 增量编码状态（对应 C 代码 read_ndx 中的静态变量）
 	prevNdxPositive int32
 	prevNdxNegative int32
@@ -34,8 +52,11 @@ type Sender struct {
 	fwdPrevNegative int32
 
 	// 压缩相关
-	compressLevel    int       // 0 表示不压缩；>0 表示 flate 压缩级别
-	compressedWriter io.Writer // 压缩后的写入器，懒加载
+	compressLevel    int                     // 0 表示不压缩；>0 表示 flate 压缩级别
+	compressedWriter *CompressedTokenWriter // 压缩 token 流 writer，懒加载
+
+	// --delete 模式
+	deleteMode bool
 }
 
 func NewSender(r io.Reader, w io.Writer) *Sender {
@@ -50,6 +71,8 @@ func NewSender(r io.Reader, w io.Writer) *Sender {
 		prevNdxNegative:  1,
 		fwdPrevPositive:  -1,
 		fwdPrevNegative:  1,
+		uidList:          make(map[uint32]string),
+		gidList:          make(map[uint32]string),
 	}
 }
 
@@ -96,6 +119,39 @@ func (s *Sender) BuildBlockMetadata(data []byte) *BlockMetadata {
 func (s *Sender) SetProto(proto int) { s.proto = proto }
 func (s *Sender) SetCompatFlags(flags int32) { s.compatFlags = flags }
 func (s *Sender) SetChecksumSeed(seed uint32) { s.checksumSeed = seed }
+
+// SetPreserveUID 设置是否保留 UID（对应 -o 或 -a）
+func (s *Sender) SetPreserveUID(v bool) { s.preserveUID = v }
+
+// SetPreserveGID 设置是否保留 GID（对应 -g 或 -a）
+func (s *Sender) SetPreserveGID(v bool) { s.preserveGID = v }
+
+// SetPreserveAtime 设置是否保留 atime（对应 -A 或 -a）
+func (s *Sender) SetPreserveAtime(v bool) { s.preserveAtime = v }
+
+// SetPreserveLinks 设置是否保留符号链接（对应 -l 或 -a）
+func (s *Sender) SetPreserveLinks(v bool) { s.preserveLinks = v }
+
+// SetPreserveDevices 设置是否保留设备文件（对应 -D 或 -a）
+func (s *Sender) SetPreserveDevices(v bool) { s.preserveDevs = v }
+
+// SetNumericIDs 设置是否使用数字 ID（对应 --numeric-ids）
+// 启用后不发送用户名/组名，只发送数字 uid/gid
+func (s *Sender) SetNumericIDs(v bool) { s.numericIDs = v }
+
+// SetArchive 设置 archive 模式（对应 -a）
+// 等价于 -rlptgoD：recursive + links + perms + times + group + owner + devices
+func (s *Sender) SetArchive(v bool) {
+	s.preserveUID = v
+	s.preserveGID = v
+	s.preserveLinks = v
+	s.preserveDevs = v
+	// perms 和 times 默认已支持（mode 和 mtime 总是发送）
+}
+
+// SetDelete 设置 --delete 模式
+// 启用后 sender 会发送 filter list 给 receiver，receiver 会删除目标端多余文件
+func (s *Sender) SetDelete(v bool) { s.deleteMode = v }
 
 func (s *Sender) EnableRawLog() {
 	s.mplex.EnableRawLog()
@@ -175,14 +231,25 @@ func (s *Sender) Handshake() error {
 }
 
 func (s *Sender) SendFilterRules() error {
-	// 重要：server receiver 只有在特定条件下才会读取 filter list：
+	// server receiver 只有在特定条件下才会读取 filter list：
 	//   receiver_wants_list = prune_empty_dirs || (delete_mode && ...)
 	// 当没有 --delete 或 --prune-empty-dirs 时，server receiver 不会读取 filter list。
 	// 因此我们不应该发送任何数据（连 4 字节的 0 都不发送）。
 	// 参考 exclude.c:1676-1687 和 main.c:1210
-	// 
-	// 当前实现不支持 --delete 和 --prune-empty-dirs，所以跳过 filter list 发送。
-	return nil
+	//
+	// 当 --delete 启用时，server receiver 会读取 filter list，
+	// 我们必须发送 filter rules（如果有）+ 4 字节 0 终止标记。
+	// filter list 是 multiplexed 的（proto >= 30 时在 io_start_multiplex_out 之后发送）。
+	if !s.deleteMode {
+		return nil
+	}
+
+	// 当前没有用户自定义 filter rules，只发送终止标记：write_int(0) = 4 字节 LE 0
+	// 参考 exclude.c:1660-1661: write_int(f_out, 0)
+	// 数据通过 multiplexed MSG_DATA 帧发送
+	endMarker := make([]byte, 4) // 00 00 00 00
+	_, err := WriteMultiplexed(s.writer, endMarker)
+	return err
 }
 
 func (s *Sender) ReadFilterRules() error {
@@ -274,6 +341,7 @@ type Token struct {
 }
 
 func (s *Sender) SendTokens(meta *BlockMetadata, localData []byte) error {
+	s.ResetCompression()
 	if meta.Count <= 0 {
 		// server 没有发送 block checksum，整个文件作为 literal 发送
 		// 参考 token.c:simple_send_token 与 match.c:match_sums (count=0 分支)
@@ -354,33 +422,65 @@ func (s *Sender) writeSumTokensAllLiteral(data []byte) error {
 
 	const CHUNK_SIZE = 65536
 	pos := 0
-	for pos < len(data) {
-		n := CHUNK_SIZE
-		if pos+n > len(data) {
-			n = len(data) - pos
+
+	if s.compressLevel > 0 {
+		// 压缩模式：使用 CompressedTokenWriter
+		if s.compressedWriter == nil {
+			cw, err := NewCompressedTokenWriter(&mplexWriterAdapter{inner: s.writer}, s.compressLevel)
+			if err != nil {
+				return err
+			}
+			s.compressedWriter = cw
 		}
-		// write_int(f, n1) — 固定 4 字节 LE int
-		hdr := make([]byte, 4)
-		binary.LittleEndian.PutUint32(hdr, uint32(n))
-		hdrAndData := make([]byte, 4+n)
-		copy(hdrAndData, hdr)
-		copy(hdrAndData[4:], data[pos:pos+n])
-		if _, err := s.writeRaw(hdrAndData); err != nil {
+
+		for pos < len(data) {
+			n := CHUNK_SIZE
+			if pos+n > len(data) {
+				n = len(data) - pos
+			}
+			// 写 literal 数据（自动压缩成 DEFLATED_DATA 块）
+			if err := s.compressedWriter.WriteLiteral(data[pos : pos+n]); err != nil {
+				return err
+			}
+			md5Hash.Write(data[pos : pos+n])
+			pos += n
+		}
+		// end marker: WriteEnd 写 END_FLAG
+		if err := s.compressedWriter.WriteEnd(); err != nil {
 			return err
 		}
-		// sum_update: 更新校验和
-		md5Hash.Write(data[pos : pos+n])
-		pos += n
+	} else {
+		// 非压缩模式：使用 write_int 格式
+		for pos < len(data) {
+			n := CHUNK_SIZE
+			if pos+n > len(data) {
+				n = len(data) - pos
+			}
+			// write_int(f, n1) — 固定 4 字节 LE int
+			hdr := make([]byte, 4)
+			binary.LittleEndian.PutUint32(hdr, uint32(n))
+			hdrAndData := make([]byte, 4+n)
+			copy(hdrAndData, hdr)
+			copy(hdrAndData[4:], data[pos:pos+n])
+			if _, err := s.writeRaw(hdrAndData); err != nil {
+				return err
+			}
+			// sum_update: 更新校验和
+			md5Hash.Write(data[pos : pos+n])
+			pos += n
+		}
+		// end marker: write_int(f, 0) — 固定 4 字节 LE 0x00000000
+		endMarker := make([]byte, 4)
+		if _, err := s.writeRaw(endMarker); err != nil {
+			return err
+		}
 	}
-	// end marker: write_int(f, 0) — 固定 4 字节 LE 0x00000000
-	endMarker := make([]byte, 4)
-	if _, err := s.writeRaw(endMarker); err != nil {
-		return err
-	}
+
 	// match_sums 最后还会写 sender_file_sum (xfer_sum_len bytes = 16 for MD5)
 	// sum_end: 完成校验和计算
 	fileSum := md5Hash.Sum(nil)
-	if _, err := s.writeRaw(fileSum); err != nil {
+	// file sum 直接通过 multiplexed 发送，不在 token 流内
+	if _, err := WriteMultiplexed(s.writer, fileSum); err != nil {
 		return err
 	}
 	return nil
@@ -390,6 +490,12 @@ func (s *Sender) writeSumTokensAllLiteral(data []byte) error {
 // 对应 token.c:simple_send_token
 // 重要：token 流使用 write_int（固定 4 字节 LE int），不是 varint
 func (s *Sender) SendToken(token int, data []byte, blockIdx int) error {
+	// 压缩模式：使用 CompressedTokenWriter
+	if s.compressLevel > 0 {
+		return s.sendTokenCompressed(token, data, blockIdx)
+	}
+
+	// 非压缩模式：使用原始 write_int 格式
 	// token=0 是结束标记：write_int(f, 0) = 4 字节 LE 0x00000000
 	if token == 0 {
 		endMarker := make([]byte, 4)
@@ -418,6 +524,31 @@ func (s *Sender) SendToken(token int, data []byte, blockIdx int) error {
 
 	_, err := s.writeRaw(buf)
 	return err
+}
+
+// sendTokenCompressed 压缩模式下发送 token
+func (s *Sender) sendTokenCompressed(token int, data []byte, blockIdx int) error {
+	// 懒加载压缩 writer
+	if s.compressedWriter == nil {
+		cw, err := NewCompressedTokenWriter(&mplexWriterAdapter{inner: s.writer}, s.compressLevel)
+		if err != nil {
+			return err
+		}
+		s.compressedWriter = cw
+	}
+
+	if token == 0 {
+		// 结束标记
+		return s.compressedWriter.WriteEnd()
+	}
+
+	if token > 0 {
+		// literal 数据
+		return s.compressedWriter.WriteLiteral(data)
+	}
+
+	// match token
+	return s.compressedWriter.WriteMatchToken(blockIdx)
 }
 
 // Flush 将缓冲区中的数据发送到底层 writer
@@ -507,8 +638,11 @@ func (s *Sender) ForwardToReceiver(ndx int32, iflags uint16, meta *BlockMetadata
 		buf.Write(iflagsBuf)
 	}
 
-	// 写 sum_head（4 个固定 4 字节 LE int32）
-	WriteSumHead(&buf, meta.Count, meta.BlockLength, meta.S2Length, meta.Remainder)
+	// 写 sum_head（仅当 meta 非 nil 时）
+	// 参考 sender.c:292-311: iflags 不含 ITEM_TRANSFER 时，不写 sum_head
+	if meta != nil {
+		WriteSumHead(&buf, meta.Count, meta.BlockLength, meta.S2Length, meta.Remainder)
+	}
 
 	// 通过 multiplexed MSG_DATA 帧发送
 	_, err := WriteMultiplexed(s.writer, buf.Bytes())
@@ -569,20 +703,9 @@ func encodeNdxPositivePayload(ndx, diff int32) []byte {
 	}
 }
 
-// writeRaw 把一段字节通过压缩流（若启用）或 multiplexed 发出
-// 压缩流一旦建立，所有写操作都进入压缩路径
+// writeRaw 把一段字节通过 multiplexed 发出
+// 注意：压缩模式下不应使用此方法，应使用 CompressedTokenWriter
 func (s *Sender) writeRaw(data []byte) (int, error) {
-	if s.compressLevel > 0 {
-		if s.compressedWriter == nil {
-			// 包装底层 writer 为 multiplexed，deflate block 写入 multiplexed 帧
-			cw, err := NewDeflateBlockWriter(&mplexWriterAdapter{inner: s.writer}, s.compressLevel)
-			if err != nil {
-				return 0, err
-			}
-			s.compressedWriter = cw
-		}
-		return s.compressedWriter.Write(data)
-	}
 	return WriteMultiplexed(s.writer, data)
 }
 
@@ -606,11 +729,21 @@ func (s *Sender) FinishCompression() error {
 	if s.compressedWriter == nil {
 		return nil
 	}
-	cw, ok := s.compressedWriter.(*DeflateBlockWriter)
-	if !ok {
-		return nil
+	return s.compressedWriter.Close()
+}
+
+// ResetCompression 重置压缩流状态（每个新文件开始前调用）
+// 对应 C 代码中每个文件开始时的 deflateReset
+func (s *Sender) ResetCompression() {
+	if s.compressedWriter != nil {
+		// 压缩 writer 是每个文件独立的吗？
+		// 实际上 C 代码中每个文件开始时会调用 deflateReset
+		// 但我们的 CompressedTokenWriter 是持久的——不对，让我再看看...
+		// 实际上，在 C 代码中，last_token == -1 时会 deflateReset
+		// 也就是说，每个新文件开始时会 reset
+		// 所以我们需要为每个文件创建新的压缩 writer
+		s.compressedWriter = nil
 	}
-	return cw.WriteEndFlag()
 }
 
 // WaitCompression 等待 receiver 发送的压缩启用通知
@@ -655,10 +788,26 @@ type FileToSend struct {
 	Size     int64
 	Mode     uint32
 	ModTime  int64
+	UID      uint32
+	GID      uint32
 	Data     []byte
 }
 
 func (s *Sender) SendFileList(files []FileToSend) error {
+	// 发送顶层目录条目 "."
+	// 参考 flist.c:2477-2493: send_file_name(..., FLAG_TOP_DIR | FLAG_CONTENT_DIR | flags, ...)
+	// 当 --delete 启用时，receiver 端的 generator 需要这个目录条目来执行 delete
+	// 目录条目带 XMIT_TOP_DIR（不设 XMIT_NO_CONTENT_DIR），receiver 会设置 FLAG_CONTENT_DIR
+	dotDir := FileToSend{
+		Name:   ".",
+		Mode:   0x41ED, // S_IFDIR | 0755
+		UID:    s.prevUID,
+		GID:    s.prevGID,
+	}
+	if err := s.sendOneFileEntry(dotDir); err != nil {
+		return err
+	}
+
 	for _, file := range files {
 		if err := s.sendOneFileEntry(file); err != nil {
 			return err
@@ -693,7 +842,96 @@ func (s *Sender) SendFileList(files []FileToSend) error {
 		}
 	}
 
+	// 发送 id list（uid list + gid list）
+	// 只有当 numericIDs 为 false 时才需要发送（numericIDs 模式下 receiver 不读取 id list）
+	// 参考 flist.c:2548-2549 和 uidlist.c:407-414
+	if !s.numericIDs {
+		if err := s.SendIDLists(); err != nil {
+			return fmt.Errorf("send id lists: %w", err)
+		}
+	}
+
 	return nil
+}
+
+// SendIDLists 发送 uid 和 gid 列表
+// 参考 uidlist.c:send_id_lists 和 send_one_list
+// 格式：
+//   uid list（如果 preserveUID）: 多个 id+name 条目，以 id=0 结束
+//   gid list（如果 preserveGID）: 多个 id+name 条目，以 id=0 结束
+// 每个条目：id (varint30) + name_len (byte) + name (name_len bytes)
+func (s *Sender) SendIDLists() error {
+	// uid list
+	if s.preserveUID {
+		if err := s.sendOneIDList(s.uidList, true); err != nil {
+			return fmt.Errorf("send uid list: %w", err)
+		}
+	}
+
+	// gid list
+	if s.preserveGID {
+		if err := s.sendOneIDList(s.gidList, false); err != nil {
+			return fmt.Errorf("send gid list: %w", err)
+		}
+	}
+
+	return nil
+}
+
+// sendOneIDList 发送单个 id 列表（uid 或 gid）
+// 参考 uidlist.c:send_one_list
+func (s *Sender) sendOneIDList(idList map[uint32]string, isUser bool) error {
+	var buf bytes.Buffer
+
+	// 发送所有非 0 的 id 条目
+	for id, name := range idList {
+		if id == 0 {
+			continue
+		}
+		sendOneIDName(&buf, id, name)
+	}
+
+	// 发送结束标记：id=0
+	// 注意：xmit_id0_names 由 CF_ID0_NAMES compat flag 控制
+	// 我们当前没有设置这个 flag，所以只发送 id=0（不带 name）
+	xmitID0Names := s.compatFlags&0x100 != 0 // CF_ID0_NAMES = 1<<8 = 0x100
+	if xmitID0Names {
+		// 发送 id=0 及其名称
+		name := ""
+		if isUser {
+			name = "root"
+		} else {
+			name = "root"
+		}
+		sendOneIDName(&buf, 0, name)
+	} else {
+		// 只发送 id=0
+		id0Buf := EncodeVarint(0)
+		buf.Write(id0Buf)
+	}
+
+	_, err := WriteMultiplexed(s.writer, buf.Bytes())
+	return err
+}
+
+// sendOneIDName 编码单个 id + name 条目
+// 参考 uidlist.c:send_one_name
+func sendOneIDName(buf *bytes.Buffer, id uint32, name string) {
+	// id (varint30)
+	idBuf := EncodeVarint(int32(id))
+	buf.Write(idBuf)
+
+	// name_len (byte)
+	nameLen := len(name)
+	if nameLen > 255 {
+		nameLen = 255
+	}
+	buf.WriteByte(byte(nameLen))
+
+	// name (name_len bytes)
+	if nameLen > 0 {
+		buf.WriteString(name[:nameLen])
+	}
 }
 
 // sendOneFileEntry 发送单个文件条目
@@ -708,6 +946,16 @@ func (s *Sender) sendOneFileEntry(file FileToSend) error {
 	xflags := uint16(0)
 	lastName := s.lastFname
 	nameLen := len(file.Name)
+
+	// 目录条目特殊处理：设置 XMIT_TOP_DIR（不设 XMIT_NO_CONTENT_DIR）
+	// 参考 flist.c:424-425:
+	//   if (file->flags & FLAG_CONTENT_DIR)
+	//       xflags = file->flags & FLAG_TOP_DIR;
+	// receiver 端通过 absence of XMIT_NO_CONTENT_DIR 来设置 FLAG_CONTENT_DIR (flist.c:1113-1116)
+	// 这样 generator 才会对该目录执行 delete
+	if file.Mode&0o040000 != 0 { // S_IFDIR
+		xflags = XMIT_TOP_DIR
+	}
 
 	// 计算 l1: 与上一个文件名共享的前缀长度 (上限 255)
 	l1 := 0
@@ -735,10 +983,43 @@ func (s *Sender) sendOneFileEntry(file FileToSend) error {
 	// 对于 protocol >= 30 的普通文件，xflags==0 时添加 XMIT_TOP_DIR(=0x01)
 	// 而非 XMIT_EXTENDED_FLAGS，因为后者会触发 reader 读第二个字节
 
-	// 设置 SAME_UID/SAME_GID/SAME_ATIME，避免 server（尤其是 root 运行）
-	// 尝试读取我们未发送的 uid/gid/atime 字段导致解析错位。
-	// 对于第一个文件，静态变量 uid/gid/atime 初始为 0，复用即可。
-	xflags |= XMIT_SAME_UID | XMIT_SAME_GID | XMIT_SAME_ATIME
+	// 根据 preserve 选项决定是否发送 uid/gid/atime
+	// 如果启用 preserve 且与上一个不同，则不设置 SAME_* 标志，发送实际值
+	// 如果启用 preserve 且与上一个相同，或未启用 preserve，则设置 SAME_* 标志
+	if s.preserveUID {
+		if file.UID == s.prevUID {
+			xflags |= XMIT_SAME_UID
+		}
+		// 收集 uid 到 id list
+		if !s.numericIDs {
+			s.uidList[file.UID] = ""
+		}
+	} else {
+		// 不 preserve uid，设置 SAME_UID 避免 receiver 读取
+		xflags |= XMIT_SAME_UID
+	}
+
+	if s.preserveGID {
+		if file.GID == s.prevGID {
+			xflags |= XMIT_SAME_GID
+		}
+		// 收集 gid 到 id list
+		if !s.numericIDs {
+			s.gidList[file.GID] = ""
+		}
+	} else {
+		// 不 preserve gid，设置 SAME_GID 避免 receiver 读取
+		xflags |= XMIT_SAME_GID
+	}
+
+	if s.preserveAtime {
+		if file.ModTime == s.prevAtime {
+			xflags |= XMIT_SAME_ATIME
+		}
+	} else {
+		// 不 preserve atime，设置 SAME_ATIME 避免 receiver 读取
+		xflags |= XMIT_SAME_ATIME
+	}
 
 	// 如果没有 SAME_NAME 标志且 xflags 低字节为 0，添加 XMIT_TOP_DIR
 	if (xflags & 0xFF) == 0 {
@@ -794,6 +1075,40 @@ func (s *Sender) sendOneFileEntry(file FileToSend) error {
 	binary.LittleEndian.PutUint32(modeBuf, file.Mode)
 	buf.Write(modeBuf)
 
+	// 写入 atime (如果 preserveAtime 且不是 SAME_ATIME)
+	// 注意：atime 只对非目录文件有意义，这里简化处理
+	if s.preserveAtime && xflags&XMIT_SAME_ATIME == 0 {
+		atimeBuf := EncodeVarlong(file.ModTime, 4)
+		buf.Write(atimeBuf)
+	}
+
+	// 写入 uid (如果 preserveUID 且不是 SAME_UID)
+	// protocol >= 30: varint
+	if s.preserveUID && xflags&XMIT_SAME_UID == 0 {
+		uidBuf := EncodeVarint(int32(file.UID))
+		buf.Write(uidBuf)
+		// 注意：XMIT_USER_NAME_FOLLOWS 暂不支持（numericIDs 模式下不发送名字）
+	}
+
+	// 写入 gid (如果 preserveGID 且不是 SAME_GID)
+	// protocol >= 30: varint
+	if s.preserveGID && xflags&XMIT_SAME_GID == 0 {
+		gidBuf := EncodeVarint(int32(file.GID))
+		buf.Write(gidBuf)
+		// 注意：XMIT_GROUP_NAME_FOLLOWS 暂不支持
+	}
+
+	// 更新上一个文件的 uid/gid/atime 供下一个条目使用
+	if s.preserveUID {
+		s.prevUID = file.UID
+	}
+	if s.preserveGID {
+		s.prevGID = file.GID
+	}
+	if s.preserveAtime {
+		s.prevAtime = file.ModTime
+	}
+
 	// 更新 lastname 供下一个条目使用（与 C 一致）
 	s.lastFname = file.Name
 
@@ -830,11 +1145,23 @@ func CollectFilesToSend(srcDir string) ([]FileToSend, error) {
 			}
 		}
 
+		// 获取 uid/gid
+		var uid, gid uint32
+		if stat, ok := info.Sys().(interface{ Uid() uint32; Gid() uint32 }); ok {
+			uid = stat.Uid()
+			gid = stat.Gid()
+		} else {
+			// 回退：使用 syscall.Stat（macOS/Linux）
+			uid, gid = getFileOwner(path)
+		}
+
 		files = append(files, FileToSend{
 			Name:    relPath,
 			Size:    info.Size(),
 			Mode:    mode,
 			ModTime: info.ModTime().Unix(),
+			UID:     uid,
+			GID:     gid,
 			Data:    data,
 		})
 
@@ -891,11 +1218,22 @@ func (s *Sender) SendFile(filePath string) error {
 		return fmt.Errorf("read file: %w", err)
 	}
 
+	// 获取 uid/gid
+	var uid, gid uint32
+	if stat, ok := info.Sys().(interface{ Uid() uint32; Gid() uint32 }); ok {
+		uid = stat.Uid()
+		gid = stat.Gid()
+	} else {
+		uid, gid = getFileOwner(filePath)
+	}
+
 	file := FileToSend{
 		Name:    filepath.Base(filePath),
 		Size:    info.Size(),
 		Mode:    FileModeToUnixMode(info.Mode()),
 		ModTime: info.ModTime().Unix(),
+		UID:     uid,
+		GID:     gid,
 		Data:    data,
 	}
 
@@ -915,4 +1253,12 @@ func (s *Sender) SendFile(filePath string) error {
 	}
 
 	return s.SendTokens(meta, data)
+}
+
+// getFileOwner 获取文件的 uid/gid
+// 使用 syscall.Stat 作为回退方案（macOS/Linux）
+func getFileOwner(path string) (uint32, uint32) {
+	// 简化实现：返回 0（root）
+	// 实际项目中应该使用 syscall.Stat 获取
+	return 0, 0
 }

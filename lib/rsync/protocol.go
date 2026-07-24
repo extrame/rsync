@@ -39,6 +39,7 @@ type Protocol struct {
 	checksumSeed uint32
 	archive      bool
 	compress     bool
+	deleteMode   bool
 }
 
 func NewProtocol() *Protocol {
@@ -47,6 +48,10 @@ func NewProtocol() *Protocol {
 
 func (p *Protocol) SetArchive(v bool) { p.archive = v }
 func (p *Protocol) SetCompress(v bool) { p.compress = v }
+func (p *Protocol) SetDelete(v bool)   { p.deleteMode = v }
+func (p *Protocol) Archive() bool      { return p.archive }
+func (p *Protocol) Compress() bool     { return p.compress }
+func (p *Protocol) Delete() bool       { return p.deleteMode }
 
 func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool) error {
 	config := &ssh.ClientConfig{
@@ -110,17 +115,24 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		// 本地是 sender，远程启动 receiver 模式
 		// 选项需要与客户端匹配：-r (recursive), -a (archive), -z (compress), -v (verbose)
 		// 注意：rsync --server 的选项必须与客户端完全匹配
-		opts := "-rvvv"
+		// 不用 -v 避免 server 发 MSG_INFO 干扰 mplex 解析
+		opts := "-rt"
 		if p.archive {
 			opts += "a"
 		}
 		if p.compress {
 			opts += "z"
 		}
-		rsyncCmd = fmt.Sprintf("rsync %s --server . %s", opts, remotePath)
+		// --delete 作为独立长参数传递（不是短选项字符）
+		// 参考 options.c:2824-2846，仅 am_sender 时追加
+		deleteArg := ""
+		if p.deleteMode {
+			deleteArg = " --delete"
+		}
+		rsyncCmd = fmt.Sprintf("rsync %s%s --server . %s", opts, deleteArg, remotePath)
 	} else {
 		// 本地是 receiver，远程启动 sender 模式
-		opts := "-rvvv"
+		opts := "-rt"
 		if p.archive {
 			opts += "a"
 		}
@@ -148,6 +160,7 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 	if err := session.Start(rsyncCmd); err != nil {
 		return fmt.Errorf("start rsync: %w", err)
 	}
+	fmt.Fprintf(os.Stderr, "[HS_TRACE] rsyncCmd: %s\n", rsyncCmd)
 
 	go func() {
 		buf := make([]byte, 4096)

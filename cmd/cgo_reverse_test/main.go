@@ -1,8 +1,12 @@
 // 反向测试：Go 作为 receiver，C rsync 作为 sender
 // 用于验证 Go receiver 实现的正确性
+// 用法：
+//   不带参数  — 非压缩模式
+//   -z        — 压缩模式（level 6）
 package main
 
 import (
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,6 +21,14 @@ const (
 )
 
 func main() {
+	compress := flag.Bool("z", false, "enable compression")
+	flag.Parse()
+
+	compressLevel := 0
+	if *compress {
+		compressLevel = 6
+	}
+
 	// 准备源目录
 	if err := os.RemoveAll(destDir); err != nil {
 		fmt.Fprintf(os.Stderr, "remove dest dir: %v\n", err)
@@ -34,7 +46,7 @@ func main() {
 	}
 
 	srv := cgo_rsync.NewRsyncServer()
-	if err := srv.StartNative(sourceDir, true /* sender */); err != nil {
+	if err := srv.StartNative(sourceDir, true /* sender */, compressLevel); err != nil {
 		fmt.Fprintf(os.Stderr, "start native sender: %v\n", err)
 		os.Exit(1)
 	}
@@ -56,11 +68,14 @@ func main() {
 
 	// Go receiver
 	recv := rsync.NewReceiver(srv, srv, destDir)
+	if compressLevel > 0 {
+		recv.SetCompressLevel(compressLevel)
+	}
 	if err := recv.Handshake(); err != nil {
 		fmt.Fprintf(os.Stderr, "handshake: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Printf("[test] handshake done, proto=%d\n", recv.Proto())
+	fmt.Printf("[test] handshake done, proto=%d compress=%v\n", recv.Proto(), compressLevel > 0)
 
 	// 发送 filter rules（receiver 发送给 sender）
 	if err := recv.SendFilterRules(); err != nil {

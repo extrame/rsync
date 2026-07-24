@@ -21,6 +21,13 @@ import (
 	"github.com/gosync/gosync/lib/rsync/cgo_rsync"
 )
 
+func init() {
+	// 调试：把 stderr 重定向到文件，方便 SSH 模式下查看
+	if f, err := os.OpenFile("/tmp/gosync_ssh.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); err == nil {
+		os.Stderr = f
+	}
+}
+
 const (
 	sourceDir = "/tmp/gosync_test"
 
@@ -37,16 +44,17 @@ const (
 func main() {
 	mode := flag.String("mode", "cgo", "cgo or ssh")
 	compress := flag.Bool("z", false, "enable compression")
+	deleteFlag := flag.Bool("delete", false, "enable --delete")
 	flag.Parse()
 
-	if err := run(*mode, *compress); err != nil {
+	if err := run(*mode, *compress, *deleteFlag); err != nil {
 		fmt.Fprintf(os.Stderr, "FATAL: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(mode string, compress bool) error {
-	fmt.Printf("[test] mode=%s compress=%v\n", mode, compress)
+func run(mode string, compress bool, deleteMode bool) error {
+	fmt.Fprintf(os.Stderr, "[test] mode=%s compress=%v delete=%v\n", mode, compress, deleteMode)
 
 	var (
 		reader    io.Reader
@@ -67,7 +75,7 @@ func run(mode string, compress bool) error {
 		if !cgo_rsync.IsNativeAvailable() {
 			return fmt.Errorf("cgo native not available")
 		}
-		if err := srv.StartNative(cgoDestDir, false /* receiver */); err != nil {
+		if err := srv.StartNative(cgoDestDir, false /* receiver */, 0 /* compress */); err != nil {
 			return fmt.Errorf("start server: %w", err)
 		}
 		// 后台把 cgo server stderr 转发到我们 stderr
@@ -93,8 +101,10 @@ func run(mode string, compress bool) error {
 			Port: remotePort,
 		}
 		protocolP = rsync.NewProtocol()
+		// 启用 archive 模式，验证 uid/gid 和 id list 功能
 		protocolP.SetArchive(true)
 		protocolP.SetCompress(compress)
+		protocolP.SetDelete(deleteMode)
 		if err := protocolP.Connect(sshCfg, remotePath, true); err != nil {
 			return fmt.Errorf("protocol connect: %w", err)
 		}
@@ -115,13 +125,16 @@ func run(mode string, compress bool) error {
 		s.SetProto(protocolP.Proto())
 		s.SetCompatFlags(protocolP.CompatFlags())
 		s.SetChecksumSeed(protocolP.ChecksumSeed())
+		// SSH 模式：使用与 server 端相同的 archive 设置
+		s.SetArchive(protocolP.Archive())
+		s.SetDelete(protocolP.Delete())
 	} else {
 		// cgo 模式：sender 自己 handshake
 		if err := s.Handshake(); err != nil {
 			return fmt.Errorf("handshake: %w", err)
 		}
 	}
-	fmt.Printf("[test] handshake done, proto=%d compatFlags=0x%X seed=%d\n",
+	fmt.Fprintf(os.Stderr, "[test] handshake done, proto=%d compatFlags=0x%X seed=%d\n",
 		s.Protocol(), s.CompatFlags(), s.ChecksumSeed())
 
 	if compress {
@@ -133,26 +146,26 @@ func run(mode string, compress bool) error {
 	if err != nil {
 		return fmt.Errorf("collect files: %w", err)
 	}
-	fmt.Printf("[test] collected %d files\n", len(files))
+	fmt.Fprintf(os.Stderr, "[test] collected %d files\n", len(files))
 
-	fmt.Println("[test] sending filter rules...")
+	fmt.Fprintln(os.Stderr, "[test] sending filter rules...")
 	if err := s.SendFilterRules(); err != nil {
 		return fmt.Errorf("send filter rules: %w", err)
 	}
 
-	fmt.Printf("[test] sending file list (%d files)...\n", len(files))
+	fmt.Fprintf(os.Stderr, "[test] sending file list (%d files)...\n", len(files))
 	if err := s.SendFileList(files); err != nil {
 		return fmt.Errorf("send file list: %w", err)
 	}
 	if err := s.Flush(); err != nil {
 		return fmt.Errorf("flush file list: %w", err)
 	}
-	fmt.Println("[test] file list sent")
+	fmt.Fprintln(os.Stderr, "[test] file list sent")
 
 	if err := s.WaitCompression(); err != nil {
 		return fmt.Errorf("wait compression: %w", err)
 	}
-	fmt.Println("[test] compression done (or skipped)")
+	fmt.Fprintln(os.Stderr, "[test] compression done (or skipped)")
 
 	s.EnableRawLog()
 	// SSH 模式和 cgo 模式的 server 端架构相同：
@@ -172,11 +185,11 @@ func cgoModeRun(s *rsync.Sender, files []rsync.FileToSend, mode string) error {
 		if err != nil {
 			return fmt.Errorf("read ndx: %w", err)
 		}
-		fmt.Printf("[test] got ndx=%d mplex_remaining=%d rawlog=%x\n",
+		fmt.Fprintf(os.Stderr, "[test] got ndx=%d mplex_remaining=%d rawlog=%x\n",
 			ndx, s.MplexBufRemaining(), s.GetRawLog())
 
 		if ndx == rsync.NDX_DONE {
-			fmt.Println("[test] NDX_DONE")
+			fmt.Fprintln(os.Stderr, "[test] NDX_DONE")
 			if _, err := rsync.WriteMultiplexed(s.Writer(), []byte{0x00}); err != nil {
 				return fmt.Errorf("forward NDX_DONE: %w", err)
 			}
@@ -188,8 +201,19 @@ func cgoModeRun(s *rsync.Sender, files []rsync.FileToSend, mode string) error {
 		if ndx < 0 {
 			return fmt.Errorf("unexpected ndx=%d", ndx)
 		}
-		if int(ndx) >= len(files) {
-			return fmt.Errorf("ndx %d out of range (max %d)", ndx, len(files)-1)
+		// NDX=0 对应 "." 目录条目（在 SendFileList 中自动添加）
+		// NDX>0 对应 files[ndx-1]
+		var fileData []byte
+		var fileName string
+		if ndx == 0 {
+			fileName = "."
+		} else {
+			idx := int(ndx) - 1
+			if idx >= len(files) {
+				return fmt.Errorf("ndx %d out of range (max %d)", ndx, len(files))
+			}
+			fileData = files[idx].Data
+			fileName = files[idx].Name
 		}
 
 		var iflags uint16
@@ -198,15 +222,30 @@ func cgoModeRun(s *rsync.Sender, files []rsync.FileToSend, mode string) error {
 			if err != nil {
 				return fmt.Errorf("read iflags: %w", err)
 			}
-			fmt.Printf("[test] got iflags=0x%04X mplex_remaining=%d\n",
+			fmt.Fprintf(os.Stderr, "[test] got iflags=0x%04X mplex_remaining=%d\n",
 				iflags, s.MplexBufRemaining())
+		}
+
+		// 目录条目（iflags 不含 ITEM_TRANSFER）：
+		// 只转发 NDX+iflags，不读 sum_head，不发 token
+		// 参考 sender.c:292-311
+		if iflags&rsync.ITEM_TRANSFER == 0 {
+			if err := s.ForwardToReceiver(ndx, iflags, nil); err != nil {
+				return fmt.Errorf("forward to receiver: %w", err)
+			}
+			if err := s.Flush(); err != nil {
+				return fmt.Errorf("flush after forward: %w", err)
+			}
+			fmt.Fprintf(os.Stderr, "[test] skipped transfer for %s (iflags=0x%04X)\n",
+				fileName, iflags)
+			continue
 		}
 
 		meta, err := s.ReadBlockMetadata()
 		if err != nil {
 			return fmt.Errorf("read block metadata: %w", err)
 		}
-		fmt.Printf("[test] got meta: count=%d blength=%d s2length=%d remainder=%d\n",
+		fmt.Fprintf(os.Stderr, "[test] got meta: count=%d blength=%d s2length=%d remainder=%d\n",
 			meta.Count, meta.BlockLength, meta.S2Length, meta.Remainder)
 
 		if err := s.ForwardToReceiver(ndx, iflags, meta); err != nil {
@@ -216,14 +255,14 @@ func cgoModeRun(s *rsync.Sender, files []rsync.FileToSend, mode string) error {
 			return fmt.Errorf("flush after forward: %w", err)
 		}
 
-		if err := s.SendTokens(meta, files[ndx].Data); err != nil {
+		if err := s.SendTokens(meta, fileData); err != nil {
 			return fmt.Errorf("send tokens: %w", err)
 		}
 		if err := s.Flush(); err != nil {
 			return fmt.Errorf("flush: %w", err)
 		}
-		fmt.Printf("[test] sent tokens for %s (%d bytes)\n",
-			files[ndx].Name, len(files[ndx].Data))
+		fmt.Fprintf(os.Stderr, "[test] sent tokens for %s (%d bytes)\n",
+			fileName, len(fileData))
 	}
 
 	if err := s.FinishCompression(); err != nil {
@@ -243,10 +282,10 @@ func cgoModeRun(s *rsync.Sender, files []rsync.FileToSend, mode string) error {
 				return fmt.Errorf("content mismatch for %s: wrote %d bytes, expected %d",
 					f.Name, len(written), len(f.Data))
 			}
-			fmt.Printf("[test] OK %s (%d bytes)\n", f.Name, len(written))
+			fmt.Fprintf(os.Stderr, "[test] OK %s (%d bytes)\n", f.Name, len(written))
 		}
 	}
 
-	fmt.Printf("[test] SUCCESS: all files synced\n")
+	fmt.Fprintf(os.Stderr, "[test] SUCCESS: all files synced\n")
 	return nil
 }

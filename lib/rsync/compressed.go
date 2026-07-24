@@ -1,232 +1,312 @@
 package rsync
 
 import (
-	"bufio"
 	"bytes"
 	"compress/flate"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 )
 
 // rsync 压缩 token 流的协议常量（对应 token.c）
 const (
-	cEND_FLAG      = 0x00
-	cTOKEN_LONG    = 0x20
-	cTOKENRUN_LONG = 0x21
-	cDEFLATED_DATA = 0x40
-	cTOKEN_REL     = 0x80
-	cTOKENRUN_REL  = 0xC0
-	cMAX_DATA_CNT  = 16383 // (1<<14)-1
+	END_FLAG      = 0x00
+	TOKEN_LONG    = 0x20
+	TOKENRUN_LONG = 0x21
+	DEFLATED_DATA = 0x40
+	TOKEN_REL     = 0x80
+	TOKENRUN_REL  = 0xC0
+	MAX_DATA_CNT  = 16383 // (1<<14)-1
 )
 
-// encodeDeflatedBlockHeader 返回 DEFLATED_DATA 块头：[0x40 + (n>>8), n&0xFF]
-// n 必须在 [0, cMAX_DATA_CNT=16383] 范围
-func encodeDeflatedBlockHeader(n int) []byte {
-	if n < 0 || n > cMAX_DATA_CNT {
-		panic("encodeDeflatedBlockHeader: n out of range")
-	}
-	return []byte{cDEFLATED_DATA + byte(n>>8), byte(n & 0xFF)}
-}
-
-// deflateBlockSize 单个 deflate 块最多承载的明文字节数
-// 确保压缩后字节数 ≤ cMAX_DATA_CNT
+// 单个 deflate 块最多承载的明文字节数
+// 确保压缩后字节数 ≤ MAX_DATA_CNT
 const deflateBlockSize = 8192
 
-// DeflateBlockWriter 写 rsync 压缩 token 流的 deflate 部分
+// CompressedTokenWriter 写 rsync 压缩 token 流
 //
-// 协议（对应 token.c:send_deflated_token 的 DEFLATED_DATA 分支）：
-//   - 明文按 deflateBlockSize 切段
-//   - 每段 deflate 后输出：
-//     [0x40 + (n>>8), n&0xFF, ...n 字节 raw deflate 数据]
-//   - 最后写 END_FLAG (0x00) 标记流结束
-type DeflateBlockWriter struct {
-	inner io.Writer
-	buf   bytes.Buffer
-	level int
+// 协议（对应 token.c:send_deflated_token）：
+//   - literal 数据通过 raw deflate 压缩，以 DEFLATED_DATA 块发送
+//   - deflate 流是持久的（块之间保持历史状态）
+//   - match token 以 TOKEN_LONG 发送
+//   - 最后以 END_FLAG 结束
+//
+// DEFLATED_DATA 块格式：
+//   [0x40 + (n>>8), n&0xFF, ...n 字节 raw deflate 数据]
+// 注意：n 字节的 deflate 数据不包含 sync flush 的最后 4 字节 (00 00 ff ff)
+type CompressedTokenWriter struct {
+	inner      io.Writer
+	deflater   *flate.Writer
+	outBuf     bytes.Buffer
+	literalBuf bytes.Buffer
 }
 
-// NewDeflateBlockWriter 创建一个写 deflate block 流的 writer
-func NewDeflateBlockWriter(w io.Writer, level int) (*DeflateBlockWriter, error) {
+// NewCompressedTokenWriter 创建一个压缩 token 流 writer
+// 使用持久的 raw deflate 流（与 rsync C 端一致）
+func NewCompressedTokenWriter(w io.Writer, level int) (*CompressedTokenWriter, error) {
 	if level <= 0 || level > 9 {
 		level = flate.DefaultCompression
 	}
-	return &DeflateBlockWriter{
-		inner: w,
-		level: level,
-	}, nil
+	ctw := &CompressedTokenWriter{inner: w}
+	fw, err := flate.NewWriter(&ctw.outBuf, level)
+	if err != nil {
+		return nil, err
+	}
+	ctw.deflater = fw
+	return ctw, nil
 }
 
-// Write 把明文送入缓冲，达到 deflateBlockSize 时自动 flush
-func (d *DeflateBlockWriter) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
+// WriteLiteral 写入 literal 数据（会被 deflate 压缩）
+func (cw *CompressedTokenWriter) WriteLiteral(data []byte) error {
+	if len(data) == 0 {
+		return nil
 	}
-	d.buf.Write(p)
-	for d.buf.Len() >= deflateBlockSize {
-		if err := d.flushBlock(d.buf.Next(deflateBlockSize)); err != nil {
-			return 0, err
+	cw.literalBuf.Write(data)
+	for cw.literalBuf.Len() >= deflateBlockSize {
+		if err := cw.flushLiteralBlock(cw.literalBuf.Next(deflateBlockSize)); err != nil {
+			return err
 		}
 	}
-	return len(p), nil
+	return nil
 }
 
-// flushBlock 对一段明文做 deflate，输出 [header][deflate 字节]
-// 注：rsync C 端用 raw deflate（windowBits=-15），但 Go 标准库 flate
-// 不直接支持 raw deflate。简化方案：每段都 Close 输出完整 zlib 流（含
-// header/trailer），接收方按 zlib 流解。这与 C 端有差异但功能等价。
-// （TODO: 实现 raw deflate 以匹配 C 端输出）
-func (d *DeflateBlockWriter) flushBlock(plain []byte) error {
-	var out bytes.Buffer
-	fw, err := flate.NewWriter(&out, d.level)
-	if err != nil {
+// WriteMatchToken 写入一个 match token（TOKEN_LONG 格式）
+// token: 0-based block index
+func (cw *CompressedTokenWriter) WriteMatchToken(token int) error {
+	// 先 flush 所有 pending literal 数据
+	if err := cw.flushAllLiterals(); err != nil {
 		return err
 	}
-	if _, err := fw.Write(plain); err != nil {
+	// 写 TOKEN_LONG flag
+	if _, err := cw.inner.Write([]byte{TOKEN_LONG}); err != nil {
 		return err
 	}
-	if err := fw.Close(); err != nil {
+	// 写 4 字节 LE int32 token 值
+	tokenBuf := make([]byte, 4)
+	binary.LittleEndian.PutUint32(tokenBuf, uint32(token))
+	_, err := cw.inner.Write(tokenBuf)
+	return err
+}
+
+// WriteEnd 写入结束标记（END_FLAG）
+func (cw *CompressedTokenWriter) WriteEnd() error {
+	// 先 flush 所有 pending literal 数据
+	if err := cw.flushAllLiterals(); err != nil {
 		return err
 	}
-	compressed := out.Bytes()
+	// 写 END_FLAG
+	_, err := cw.inner.Write([]byte{END_FLAG})
+	return err
+}
+
+// flushLiteralBlock 压缩一段 literal 数据并输出 DEFLATED_DATA 块
+// 使用持久 deflate 流，通过 Flush (Z_SYNC_FLUSH) 截断当前块
+func (cw *CompressedTokenWriter) flushLiteralBlock(plain []byte) error {
+	// 写入数据到 deflater
+	if _, err := cw.deflater.Write(plain); err != nil {
+		return err
+	}
+	// Flush (Z_SYNC_FLUSH) 确保所有数据都输出
+	if err := cw.deflater.Flush(); err != nil {
+		return err
+	}
+
+	compressed := cw.outBuf.Bytes()
 	if len(compressed) == 0 {
 		return nil
 	}
-	if len(compressed) > cMAX_DATA_CNT {
-		return errors.New("flushBlock: compressed size exceeds cMAX_DATA_CNT")
+
+	// 去掉 sync flush 的最后 4 字节 (00 00 ff ff)
+	// 参考 token.c:send_deflated_token 中的 n -= 4
+	if len(compressed) < 4 {
+		return errors.New("compressed block too short")
 	}
-	hdr := encodeDeflatedBlockHeader(len(compressed))
-	if _, err := d.inner.Write(hdr); err != nil {
+	compressed = compressed[:len(compressed)-4]
+
+	if len(compressed) > MAX_DATA_CNT {
+		return errors.New("compressed block exceeds MAX_DATA_CNT")
+	}
+	if len(compressed) == 0 {
+		cw.outBuf.Reset()
+		return nil
+	}
+
+	// 写 DEFLATED_DATA 块头
+	hdr := []byte{DEFLATED_DATA + byte(len(compressed)>>8), byte(len(compressed) & 0xFF)}
+	if _, err := cw.inner.Write(hdr); err != nil {
 		return err
 	}
-	if _, err := d.inner.Write(compressed); err != nil {
+	// 写压缩数据
+	if _, err := cw.inner.Write(compressed); err != nil {
 		return err
 	}
+
+	cw.outBuf.Reset()
 	return nil
 }
 
-// WriteEndFlag 写 END_FLAG (0x00) 标记压缩流结束
-func (d *DeflateBlockWriter) WriteEndFlag() error {
-	if d.buf.Len() > 0 {
-		if err := d.flushBlock(d.buf.Bytes()); err != nil {
+// flushAllLiterals flush 所有剩余的 literal 数据
+func (cw *CompressedTokenWriter) flushAllLiterals() error {
+	for cw.literalBuf.Len() > 0 {
+		chunk := cw.literalBuf.Next(deflateBlockSize)
+		if err := cw.flushLiteralBlock(chunk); err != nil {
 			return err
 		}
-		d.buf.Reset()
-	}
-	if _, err := d.inner.Write([]byte{cEND_FLAG}); err != nil {
-		return err
 	}
 	return nil
 }
 
-// DeflateBlockReader 读 rsync 压缩 token 流的 deflate 部分
-type DeflateBlockReader struct {
-	raw      *bufio.Reader
-	inflateR io.ReadCloser
-	eof      bool
+// Close 关闭压缩流
+func (cw *CompressedTokenWriter) Close() error {
+	return cw.deflater.Close()
 }
 
-// NewDeflateBlockReader 创建一个从 raw 流读 deflate block 的 reader
-// 空流（直接 END_FLAG）时返回 reader 和 nil，调用方 Read 立即得到 io.EOF
-func NewDeflateBlockReader(r io.Reader) (*DeflateBlockReader, error) {
-	br := bufio.NewReader(r)
-	fr, err := startNextInflate(br)
-	if err == io.EOF {
-		// 空流：返回 reader，eof=true
-		return &DeflateBlockReader{raw: br, eof: true}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &DeflateBlockReader{
-		raw:      br,
-		inflateR: fr,
+// CompressedTokenReader 读 rsync 压缩 token 流
+//
+// 实现策略（对应 token.c:recv_deflated_token）：
+//   - 使用持久 raw deflate inflater（flate.NewReader 即 raw deflate）
+//   - 每个文件开始时 Reset inflater（对应 C 的 inflateReset）
+//   - 预读所有 DEFLATED_DATA 块直到 END_FLAG，每个块后补回 sender 去掉的
+//     sync flush 4 字节 (00 00 ff ff)，末尾追加 final empty stored block
+//     (01 00 00 ff ff) 让 inflater 正确结束
+//   - 跨块历史字典由持久 inflater 自然保持
+//
+// 限制：当前不支持 TOKEN_LONG / TOKENRUN_LONG（match token），
+//      因为预读 DEFLATED_DATA 块会跳过 token 之间的位置信息。
+//      whole-file literal 传输（count=0）场景下不会出现 match token。
+type CompressedTokenReader struct {
+	raw         io.Reader
+	inflater    io.ReadCloser // 持久 raw deflate inflater
+	pending     bytes.Buffer  // 解压后待返回的 literal 数据
+	decompressed bool         // 当前文件是否已解压完所有块
+	done        bool          // 已返回 END_FLAG，后续调用返回 io.EOF
+}
+
+// NewCompressedTokenReader 创建压缩 token 流 reader
+func NewCompressedTokenReader(r io.Reader) (*CompressedTokenReader, error) {
+	// flate.NewReader 返回 raw deflate reader（无 zlib header），与 C sender 一致
+	return &CompressedTokenReader{
+		raw:      r,
+		inflater: flate.NewReader(bytes.NewReader(nil)),
 	}, nil
 }
 
-// startNextInflate 从 bufio.Reader 读 DEFLATED_DATA 头，构造 inflate 流
-// 返回 io.EOF 表示 END_FLAG
-func startNextInflate(br *bufio.Reader) (io.ReadCloser, error) {
-	flag, err := br.ReadByte()
-	if err != nil {
-		return nil, err
-	}
-	if flag == cEND_FLAG {
-		return nil, io.EOF
-	}
-	if (flag & 0xC0) != cDEFLATED_DATA {
-		return nil, errors.New("startNextInflate: unexpected flag byte")
-	}
-	low, err := br.ReadByte()
-	if err != nil {
-		return nil, err
-	}
-	n := int(flag&0x3F)<<8 | int(low)
-	if n < 0 || n > cMAX_DATA_CNT {
-		return nil, errors.New("startNextInflate: bad block size")
-	}
-	compressed := make([]byte, n)
-	if _, err := io.ReadFull(br, compressed); err != nil {
-		return nil, err
-	}
-	return flate.NewReader(bytes.NewReader(compressed)), nil
+// ResetFile 每个文件开始时调用，重置 inflater 和内部状态
+// 对应 C 代码 recv_deflated_token 中 r_init 状态的 inflateReset
+func (cr *CompressedTokenReader) ResetFile(r io.Reader) {
+	cr.raw = r
+	cr.pending.Reset()
+	cr.decompressed = false
+	cr.done = false
 }
 
-// Read 消费当前 inflate，结束时切换到下一个块
-func (d *DeflateBlockReader) Read(p []byte) (int, error) {
-	if d.eof {
-		return 0, io.EOF
-	}
+// readAllDeflatedBlocks 预读所有 DEFLATED_DATA 块直到 END_FLAG
+// 返回拼接后的压缩数据 buffer（每块后已补回 sync flush 4 字节）
+func (cr *CompressedTokenReader) readAllDeflatedBlocks() (bytes.Buffer, error) {
+	var compressedBuf bytes.Buffer
+	flagBuf := make([]byte, 1)
 	for {
-		if d.inflateR == nil {
-			fr, err := startNextInflate(d.raw)
-			if err == io.EOF {
-				d.eof = true
-				return 0, io.EOF
-			}
-			if err != nil {
-				d.eof = true
-				return 0, err
-			}
-			d.inflateR = fr
+		if _, err := io.ReadFull(cr.raw, flagBuf); err != nil {
+			return compressedBuf, fmt.Errorf("read deflated flag: %w", err)
 		}
-		n, err := d.inflateR.Read(p)
-		if n > 0 {
-			return n, nil
+		flag := flagBuf[0]
+
+		if flag == END_FLAG {
+			return compressedBuf, nil
 		}
-		if err == io.EOF {
-			d.inflateR.Close()
-			d.inflateR = nil
+
+		if (flag & 0xC0) == DEFLATED_DATA {
+			// 读取低 8 位长度
+			lowByte := make([]byte, 1)
+			if _, err := io.ReadFull(cr.raw, lowByte); err != nil {
+				return compressedBuf, fmt.Errorf("read deflated length: %w", err)
+			}
+			n := int(flag&0x3F)<<8 | int(lowByte[0])
+			if n < 0 || n > MAX_DATA_CNT {
+				return compressedBuf, fmt.Errorf("bad deflated block size: %d", n)
+			}
+			// 读取压缩数据
+			compressed := make([]byte, n)
+			if _, err := io.ReadFull(cr.raw, compressed); err != nil {
+				return compressedBuf, fmt.Errorf("read deflated data: %w", err)
+			}
+			compressedBuf.Write(compressed)
+			// 补回 sender 去掉的 sync flush 4 字节 (00 00 ff ff)
+			// 对应 token.c:send_deflated_token 中的 n -= 4（sender 端去掉）
+			// receiver 端必须补回才能让 inflater 正确处理 sync flush
+			compressedBuf.Write([]byte{0x00, 0x00, 0xff, 0xff})
 			continue
 		}
-		if err != nil {
-			d.eof = true
-			return 0, err
+
+		if flag == TOKEN_LONG || flag == TOKENRUN_LONG {
+			return compressedBuf, fmt.Errorf("match token (flag=0x%02x) not supported in batch decompress mode", flag)
 		}
+		return compressedBuf, fmt.Errorf("unknown flag byte: 0x%02x", flag)
 	}
 }
 
-// Close 关闭底层 inflate
-func (d *DeflateBlockReader) Close() error {
-	if d.inflateR != nil {
-		return d.inflateR.Close()
+// decompressAll 预读并解压所有 DEFLATED_DATA 块到 pending
+func (cr *CompressedTokenReader) decompressAll() error {
+	compressedBuf, err := cr.readAllDeflatedBlocks()
+	if err != nil {
+		return err
 	}
+
+	// 追加 final empty stored block，让 inflater 正确识别流结束
+	// 格式: BFINAL=1, BTYPE=00 (stored), LEN=0, NLEN=0xffff
+	// 这样 inflater 消费完后返回 Z_STREAM_END (io.EOF)，不会报 ErrUnexpectedEOF
+	compressedBuf.Write([]byte{0x01, 0x00, 0x00, 0xff, 0xff})
+
+	// Reset inflater 到新的输入（复用 inflater 对象，避免重复分配）
+	resetter, ok := cr.inflater.(flate.Resetter)
+	if !ok {
+		return errors.New("inflater does not support Reset")
+	}
+	if err := resetter.Reset(bytes.NewReader(compressedBuf.Bytes()), nil); err != nil {
+		return fmt.Errorf("reset inflater: %w", err)
+	}
+
+	// 读取所有解压数据到 pending
+	if _, err := io.Copy(&cr.pending, cr.inflater); err != nil {
+		return fmt.Errorf("decompress: %w", err)
+	}
+
+	cr.decompressed = true
 	return nil
 }
 
-// CompressedReader 持续 zlib 读取（兼容旧 API）
-type CompressedReader struct {
-	zr io.ReadCloser
+// NextToken 读取下一个 token
+// 返回值:
+//   >0: literal 数据长度（data 指向新分配的数据）
+//   <0: match token（-1 - token），当前不支持
+//    0: 结束（END_FLAG）
+//   err: io.EOF 表示已无更多数据（在返回 0 之后再次调用时）
+func (cr *CompressedTokenReader) NextToken() (int, []byte, error) {
+	if cr.done {
+		return 0, nil, io.EOF
+	}
+
+	// 如果尚未解压，预读所有块并解压
+	if !cr.decompressed {
+		if err := cr.decompressAll(); err != nil {
+			return 0, nil, err
+		}
+	}
+
+	// 从 pending 分块返回 literal 数据
+	if cr.pending.Len() > 0 {
+		const chunkSize = 65536
+		n := chunkSize
+		if cr.pending.Len() < n {
+			n = cr.pending.Len()
+		}
+		data := make([]byte, n)
+		read, _ := cr.pending.Read(data)
+		return read, data[:read], nil
+	}
+
+	// pending 为空且已解压完，返回 0 表示 END_FLAG
+	cr.done = true
+	return 0, nil, nil
 }
-
-// NewCompressedReader 兼容旧 API
-func NewCompressedReader(r io.Reader) *CompressedReader {
-	return &CompressedReader{zr: flate.NewReader(r)}
-}
-
-// Read
-func (c *CompressedReader) Read(p []byte) (int, error) { return c.zr.Read(p) }
-
-// Close
-func (c *CompressedReader) Close() error { return c.zr.Close() }
-
-var _ = errors.Is

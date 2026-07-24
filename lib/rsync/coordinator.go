@@ -16,6 +16,7 @@ type SyncCoordinator struct {
 	// 选项
 	archive       bool
 	compressLevel int
+	deleteMode    bool
 }
 
 func NewSyncCoordinator(sshConfig *SSHConfig) *SyncCoordinator {
@@ -29,6 +30,7 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 	sc.protocol = NewProtocol()
 	sc.protocol.archive = sc.archive
 	sc.protocol.compress = sc.compressLevel > 0
+	sc.protocol.deleteMode = sc.deleteMode
 	if err := sc.protocol.Connect(sc.sshConfig, remotePath, isSender); err != nil {
 		return err
 	}
@@ -42,6 +44,7 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 		sc.sender.proto = sc.protocol.Proto()
 		sc.sender.compatFlags = sc.protocol.CompatFlags()
 		sc.sender.checksumSeed = sc.protocol.ChecksumSeed()
+		sc.sender.deleteMode = sc.deleteMode
 		if sc.compressLevel > 0 {
 			sc.sender.SetCompressLevel(sc.compressLevel)
 		}
@@ -56,6 +59,11 @@ func (sc *SyncCoordinator) SetCompressLevel(level int) {
 	if sc.sender != nil {
 		sc.sender.SetCompressLevel(level)
 	}
+}
+
+// SetDelete 启用 --delete 模式
+func (sc *SyncCoordinator) SetDelete(v bool) {
+	sc.deleteMode = v
 }
 
 func (sc *SyncCoordinator) Close() error {
@@ -195,13 +203,23 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 		if ndx < 0 {
 			return fmt.Errorf("unexpected ndx: %d", ndx)
 		}
-		if int(ndx) >= len(files) {
-			return fmt.Errorf("ndx %d out of range (max %d)", ndx, len(files)-1)
+		// NDX=0 对应 "." 目录条目（在 SendFileList 中自动添加）
+		// NDX>0 对应 files[ndx-1]
+		var fileData []byte
+		var fileName string
+		if ndx == 0 {
+			fileName = "."
+		} else {
+			idx := int(ndx) - 1
+			if idx >= len(files) {
+				return fmt.Errorf("ndx %d out of range (max %d)", ndx, len(files))
+			}
+			fileData = files[idx].Data
+			fileName = files[idx].Name
 		}
 
-		file := files[ndx]
 		if sc.verbose {
-			fmt.Printf("  %s: %d bytes\n", file.Name, len(file.Data))
+			fmt.Printf("  %s: %d bytes\n", fileName, len(fileData))
 		}
 
 		// 协议 >= 29 时 generator 在 NDX 之后会发送 iflags（itemize 输出），
@@ -210,13 +228,26 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 		if sc.sender.Protocol() >= 29 {
 			iflags, err = sc.sender.ReadIflags()
 			if err != nil {
-				return fmt.Errorf("read iflags for %s: %w", file.Name, err)
+				return fmt.Errorf("read iflags for %s: %w", fileName, err)
 			}
+		}
+
+		// 目录条目（iflags 不含 ITEM_TRANSFER）：
+		// 只转发 NDX+iflags，不读 sum_head，不发 token
+		// 参考 sender.c:292-311
+		if iflags&ITEM_TRANSFER == 0 {
+			if err := sc.sender.ForwardToReceiver(ndx, iflags, nil); err != nil {
+				return fmt.Errorf("forward to receiver for %s: %w", fileName, err)
+			}
+			if err := sc.sender.Flush(); err != nil {
+				return fmt.Errorf("flush after forward: %w", err)
+			}
+			continue
 		}
 
 		meta, err := sc.sender.ReadBlockMetadata()
 		if err != nil {
-			return fmt.Errorf("read block metadata for %s: %w", file.Name, err)
+			return fmt.Errorf("read block metadata for %s: %w", fileName, err)
 		}
 
 		// 【关键】sender 必须转发 NDX+iflags+sum_head 给 receiver！
@@ -226,24 +257,24 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 		// receiver 的 f_in=socket 是 multiplexed 输入，所以这些数据必须用
 		// multiplexed MSG_DATA 帧包装。
 		if err := sc.sender.ForwardToReceiver(ndx, iflags, meta); err != nil {
-			return fmt.Errorf("forward to receiver for %s: %w", file.Name, err)
+			return fmt.Errorf("forward to receiver for %s: %w", fileName, err)
 		}
 		if err := sc.sender.Flush(); err != nil {
 			return fmt.Errorf("flush after forward: %w", err)
 		}
 
-		if err := sc.sender.SendTokens(meta, file.Data); err != nil {
-			return fmt.Errorf("send tokens for %s: %w", file.Name, err)
+		if err := sc.sender.SendTokens(meta, fileData); err != nil {
+			return fmt.Errorf("send tokens for %s: %w", fileName, err)
 		}
 
 		// Flush 确保 token 数据发送到服务器
 		if err := sc.sender.Flush(); err != nil {
-			return fmt.Errorf("flush after sending tokens for %s: %w", file.Name, err)
+			return fmt.Errorf("flush after sending tokens for %s: %w", fileName, err)
 		}
 
 		sc.stats.FilesCopied++
-		sc.stats.TotalSize += int64(len(file.Data))
-		sc.stats.BytesCopied += int64(len(file.Data))
+		sc.stats.TotalSize += int64(len(fileData))
+		sc.stats.BytesCopied += int64(len(fileData))
 	}
 
 	// 5. 关闭压缩流

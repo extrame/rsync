@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"os"
 )
 
 // Multiplexed 协议常量
@@ -136,6 +137,7 @@ func (m *MultiplexedReader) Read(p []byte) (int, error) {
 		tag := binary.LittleEndian.Uint32(tagBuf)
 		msgBytes := int(tag & 0xFFFFFF)
 		tagType := int(tag>>24) - MPLEX_BASE
+		fmt.Fprintf(os.Stderr, "[DBG_MPLEX] tagBuf=%x len=%d type=%d\n", tagBuf, msgBytes, tagType)
 
 		if m.logging {
 			m.rawLog = append(m.rawLog, tagBuf...)
@@ -159,7 +161,7 @@ func (m *MultiplexedReader) Read(p []byte) (int, error) {
 			// 将 rawMsg 存入缓冲区（追加到现有缓冲区后面）
 			if m.buf != nil && m.bufPos < len(m.buf) {
 				remaining := m.buf[m.bufPos:]
-				m.buf = make([]byte, len(remaining)+msgBytes&0xFFFFFF)
+				m.buf = make([]byte, len(remaining)+msgBytes)
 				copy(m.buf, remaining)
 				copy(m.buf[len(remaining):], rawMsg)
 				m.bufPos = 0
@@ -193,6 +195,7 @@ func (m *MultiplexedReader) Read(p []byte) (int, error) {
 				if m.logging {
 					m.rawLog = append(m.rawLog, msgData...)
 				}
+				fmt.Fprintf(os.Stderr, "[DBG_MPLEX] non-DATA type=%d payload=%s\n", tagType, string(msgData))
 			}
 		}
 	}
@@ -405,6 +408,7 @@ func ReadNdx(r io.Reader, prevPositive, prevNegative *int32, useIncremental bool
 	if _, err := io.ReadFull(r, b[:]); err != nil {
 		return 0, err
 	}
+	fmt.Fprintf(os.Stderr, "[DBG_NDX] byte=0x%02X\n", b[0])
 
 	if b[0] == 0 {
 		return NDX_DONE, nil

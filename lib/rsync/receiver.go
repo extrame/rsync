@@ -23,26 +23,32 @@ type Receiver struct {
 	blockSize     int
 	outputDir     string
 
-	// NDX 增量编码状态（与 Sender 共用一套规则）
+	// NDX 增量编码状态（发送给 sender 时使用）
 	prevNdxPositive int32
 	prevNdxNegative int32
 
+	// NDX 增量解码状态（从 sender 读取响应时使用，独立于发送状态）
+	readPrevPositive int32
+	readPrevNegative int32
+
 	// 压缩相关
-	compressLevel   int
-	compressedReader io.Reader // 压缩后的读取器，懒加载
+	compressLevel    int
+	compressedReader *CompressedTokenReader // 持久压缩 token reader，跨文件复用
 }
 
 func NewReceiver(r io.Reader, w io.Writer, outputDir string) *Receiver {
 	return &Receiver{
-		reader:          r,
-		writer:          w,
-		mplex:           NewMultiplexedReader(r), // 初始化但不立即使用
-		proto:           30,
-		blockSize:       700,
-		checksummer:     checksum.New(),
-		outputDir:       outputDir,
-		prevNdxPositive: -1,
-		prevNdxNegative: 1,
+		reader:           r,
+		writer:           w,
+		mplex:            NewMultiplexedReader(r), // 初始化但不立即使用
+		proto:            30,
+		blockSize:        700,
+		checksummer:      checksum.New(),
+		outputDir:        outputDir,
+		prevNdxPositive:  -1,
+		prevNdxNegative:  1,
+		readPrevPositive: -1,
+		readPrevNegative: 1,
 	}
 }
 
@@ -171,29 +177,6 @@ func (r *Receiver) NotifyCompression() error {
 	return err
 }
 
-// readRaw 在压缩启用时从压缩流读，否则从 multiplexed 读
-// 返回 io.Reader 适配 io.ReadFull
-func (r *Receiver) readRaw(p []byte) (int, error) {
-	if r.compressLevel > 0 {
-		if r.compressedReader == nil {
-			r.compressedReader = NewCompressedReader(r.reader)
-		}
-		return r.compressedReader.Read(p)
-	}
-	return r.mplex.Read(p)
-}
-
-// readerForRead 返回当前阶段用于 io.ReadFull 的 reader
-func (r *Receiver) readerForRead() io.Reader {
-	if r.compressLevel > 0 {
-		if r.compressedReader == nil {
-			r.compressedReader = NewCompressedReader(r.reader)
-		}
-		return r.compressedReader
-	}
-	return r.mplex
-}
-
 func (r *Receiver) SendNdx(ndx int32) error {
 	// C sender 在 main.c:1295 启用 multiplexing 后调用 send_files
 	// send_files 通过 read_ndx_and_attrs → read_ndx 从 multiplexed stream 读取 NDX
@@ -305,7 +288,12 @@ func (r *Receiver) ReceiveTokens(fileSize int64) ([]byte, error) {
 		return result, nil
 	}
 
-	rdr := r.readerForRead()
+	if r.compressLevel > 0 {
+		return r.receiveCompressedTokens()
+	}
+
+	// 非压缩模式：读取 4 字节 int32 token（对应 write_int）
+	rdr := r.mplex
 	for {
 		buf := make([]byte, 4)
 		if _, err := io.ReadFull(rdr, buf); err != nil {
@@ -313,7 +301,16 @@ func (r *Receiver) ReceiveTokens(fileSize int64) ([]byte, error) {
 		}
 		token := int32(binary.LittleEndian.Uint32(buf))
 
+		fmt.Fprintf(os.Stderr, "[RT_TRACE] token=%d (bytes=%x)\n", token, buf)
+
 		if token == 0 {
+			// token=0 后 sender 会紧跟发送 xfer_sum_len 字节的文件校验和
+			// (match.c:458 write_buf(f, sender_file_sum, xfer_sum_len))
+			// protocol >= 30 默认 MD5 = 16 字节。必须消费掉，否则后续数据错位。
+			fileSum := make([]byte, 16)
+			if _, err := io.ReadFull(rdr, fileSum); err != nil {
+				return nil, fmt.Errorf("read file checksum: %w", err)
+			}
 			break
 		}
 
@@ -322,10 +319,56 @@ func (r *Receiver) ReceiveTokens(fileSize int64) ([]byte, error) {
 			if _, err := io.ReadFull(rdr, data); err != nil {
 				return nil, fmt.Errorf("read literal data: %w", err)
 			}
+			fmt.Fprintf(os.Stderr, "[RT_TRACE]   literal data (%d bytes): %q\n", token, data)
 			result = append(result, data...)
+		} else {
+			// 负 token：块匹配
+			// 对应 token.c:simple_send_token 的 write_int(f, -(token+1))
+			// receiver 需要从本地文件复制对应块
+			// 简化：不支持 incremental 传输，遇到负 token 直接跳过
+			fmt.Fprintf(os.Stderr, "[RT_TRACE]   negative token %d (block match), skipping\n", token)
+			return nil, fmt.Errorf("negative token not supported: %d", token)
 		}
 	}
 
+	return result, nil
+}
+
+// receiveCompressedTokens 读取压缩 token 流并解压
+// 使用持久的 CompressedTokenReader，每个文件通过 ResetFile 重置状态
+func (r *Receiver) receiveCompressedTokens() ([]byte, error) {
+	if r.compressedReader == nil {
+		cr, err := NewCompressedTokenReader(r.mplex)
+		if err != nil {
+			return nil, fmt.Errorf("create compressed reader: %w", err)
+		}
+		r.compressedReader = cr
+	}
+	// 每个文件重置 reader 状态（对应 C 的 inflateReset）
+	r.compressedReader.ResetFile(r.mplex)
+
+	var result []byte
+	for {
+		n, data, err := r.compressedReader.NextToken()
+		if err != nil {
+			return nil, fmt.Errorf("read compressed token: %w", err)
+		}
+		if n == 0 {
+			// END_FLAG 后 sender 会紧跟发送 xfer_sum_len 字节的文件校验和
+			// (match.c:458 write_buf(f, sender_file_sum, xfer_sum_len))
+			// 这个校验和在压缩流之外，通过 multiplexed 直接发送
+			fileSum := make([]byte, 16)
+			if _, err := io.ReadFull(r.mplex, fileSum); err != nil {
+				return nil, fmt.Errorf("read file checksum: %w", err)
+			}
+			break
+		}
+		if n > 0 {
+			result = append(result, data...)
+		} else {
+			return nil, fmt.Errorf("match token not supported in compressed mode: %d", n)
+		}
+	}
 	return result, nil
 }
 
@@ -356,6 +399,17 @@ func (r *Receiver) ReceiveFiles() error {
 		return fmt.Errorf("receive file list: %w", err)
 	}
 
+	fmt.Fprintf(os.Stderr, "[RF_TRACE] received %d files:\n", len(files))
+	for i, file := range files {
+		fmt.Fprintf(os.Stderr, "[RF_TRACE]   [%d] name=%s mode=0x%X size=%d\n", i, file.Name, file.Mode, file.Size)
+	}
+
+	// 接收完 file list 后，如果启用压缩，发送压缩通知给 sender
+	// 对应 C 端 sender 在 file list 后等待 receiver 的压缩级别消息
+	if err := r.NotifyCompression(); err != nil {
+		return fmt.Errorf("notify compression: %w", err)
+	}
+
 	for i, file := range files {
 		// 跳过目录（C sender 会发送 "." 作为第一个条目）
 		if file.Mode&0xF000 == 0x4000 { // S_IFDIR
@@ -383,8 +437,8 @@ func (r *Receiver) ReceiveFiles() error {
 		}
 
 		// C sender 会写回 NDX+iflags+sum_head（sender.c:442-443）
-		// Go receiver 需要读取这个响应
-		_, err := ReadNdx(r.mplex, &r.prevNdxPositive, &r.prevNdxNegative, r.proto >= 30)
+		// Go receiver 需要读取这个响应（使用独立的解码状态）
+		_, err := ReadNdx(r.mplex, &r.readPrevPositive, &r.readPrevNegative, r.proto >= 30)
 		if err != nil {
 			return fmt.Errorf("read response ndx for %s: %w", file.Name, err)
 		}

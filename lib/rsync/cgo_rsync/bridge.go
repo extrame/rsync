@@ -27,6 +27,8 @@ extern int need_messages_from_generator;
 extern int relative_paths;
 extern void set_allow_inc_recurse(void);
 extern char *shell_cmd;
+extern int do_compression;
+extern int do_compression_level;
 
 // 全局变量存储pipes
 static int to_child[2];
@@ -86,7 +88,8 @@ int rsync_server_start(const char *path, int is_sender) {
 }
 
 // 直接调用rsync C库start_server函数，在子进程中运行
-int rsync_server_start_native(const char *path, int is_sender) {
+// compress_level: 0=不压缩, 1-9=压缩级别
+int rsync_server_start_native(const char *path, int is_sender, int compress_level) {
     if (!native_available) {
         fprintf(stderr, "[C] native rsync library not available\n");
         return -1;
@@ -133,6 +136,11 @@ int rsync_server_start_native(const char *path, int is_sender) {
             // 所需的 NDX 协调，所以我们使用一个不含 'i' 的 shell_cmd 来禁用 inc_recurse，
             // 让 server 走简单分支（一次发送完整 flist，等待 tokens 即可）。
             shell_cmd = "";  // 不含 'i'，allow_inc_recurse=0，避免 NDX 协调复杂性
+            // 启用压缩（对应命令行 -z 选项）
+            if (compress_level > 0) {
+                do_compression = 1;
+                do_compression_level = compress_level;
+            }
             // TRACE: verify values
             fprintf(stderr, "[C] BRIDGE: am_server=%d am_sender=%d recurse=%d shell_cmd=%s\n",
                     am_server, am_sender, recurse, shell_cmd);
@@ -226,10 +234,11 @@ func (s *RsyncServer) Start(path string, sender bool) error {
 
 // StartNative 启动本地rsync server（直接调用C库start_server）
 // sender=true 表示 server 作为 sender，sender=false 表示 server 作为 receiver
-func (s *RsyncServer) StartNative(path string, sender bool) error {
+// compressLevel: 0=不压缩, 1-9=压缩级别
+func (s *RsyncServer) StartNative(path string, sender bool, compressLevel int) error {
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
-	if ret := C.rsync_server_start_native(cPath, cBool(sender)); ret != 0 {
+	if ret := C.rsync_server_start_native(cPath, cBool(sender), C.int(compressLevel)); ret != 0 {
 		return fmt.Errorf("native rsync server not available")
 	}
 	s.started = true
