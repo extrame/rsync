@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/gosync/gosync/lib/checksum"
+	"gitee.com/extrame/rsync/lib/checksum"
 )
 
 type FileType int

@@ -68,8 +68,21 @@ func NewParser(args []string) (*Parser, error) {
 	}
 
 	p.cmd = &cobra.Command{
-		Use:   "gosync [OPTIONS] SOURCE... DESTINATION",
-		Short: "A fast, versatile file copying tool",
+		Use:   "rsync [OPTIONS] SOURCE... DESTINATION",
+		Short: "rsync — a fast, versatile file copying tool (Go implementation)",
+		Long: `rsync is a Go reimplementation of the rsync file synchronization tool.
+
+WARNING: This is NOT a complete implementation of rsync.
+Many features are not yet available. Use with caution.
+
+Quick install:
+  go install gitee.com/extrame/rsync/cmd/rsync@latest
+
+Core features:
+  - Local and remote file synchronization via SSH
+  - Delta transfer with checksum matching
+  - Compressed transmission (-z)
+  - Archive mode (-a)`,
 		SilenceUsage:      true,
 		SilenceErrors:     true,
 		DisableFlagParsing: false,

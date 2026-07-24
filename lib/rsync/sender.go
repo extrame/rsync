@@ -11,7 +11,7 @@ import (
 
 	"crypto/md5"
 
-	"github.com/gosync/gosync/lib/checksum"
+	"gitee.com/extrame/rsync/lib/checksum"
 )
 
 type Sender struct {
@@ -405,7 +405,25 @@ func (s *Sender) SendTokens(meta *BlockMetadata, localData []byte) error {
 		}
 	}
 
-	return s.SendToken(0, nil, 0)
+	if err := s.SendToken(0, nil, 0); err != nil {
+		return err
+	}
+
+	return s.sendFileChecksum(localData)
+}
+
+// sendFileChecksum 发送文件整体校验和（sender_file_sum）
+// 对应 match.c:match_sums 末尾的 write_buf(f, sender_file_sum, xfer_sum_len)
+// file sum 直接通过 multiplexed MSG_DATA 发送，不在 token 流内
+func (s *Sender) sendFileChecksum(data []byte) error {
+	// C 端 protocol_version >= 30 时 parse_checksum_choice 默认选择 MD5
+	// (CSUM_MD5, xfer_sum_len=16)。Go 端必须使用相同的算法和参数。
+	// MD5 的 sum_init 不写入 seed，只调用 md5_begin。
+	md5Hash := md5.New()
+	md5Hash.Write(data)
+	fileSum := md5Hash.Sum(nil)
+	_, err := WriteMultiplexed(s.writer, fileSum)
+	return err
 }
 
 // writeSumTokensAllLiteral 将整个文件作为 literal 块写入
@@ -415,11 +433,6 @@ func (s *Sender) SendTokens(meta *BlockMetadata, localData []byte) error {
 // 不是 write_varint！这是 token 流和 file list 流的关键区别。
 // write_int 在所有 protocol 版本中都是固定 4 字节 SIVAL 格式。
 func (s *Sender) writeSumTokensAllLiteral(data []byte) error {
-	// C 端 protocol_version >= 30 时 parse_checksum_choice 默认选择 MD5
-	// (CSUM_MD5, xfer_sum_len=16)。Go 端必须使用相同的算法和参数。
-	// MD5 的 sum_init 不写入 seed，只调用 md5_begin。
-	md5Hash := md5.New()
-
 	const CHUNK_SIZE = 65536
 	pos := 0
 
@@ -442,7 +455,6 @@ func (s *Sender) writeSumTokensAllLiteral(data []byte) error {
 			if err := s.compressedWriter.WriteLiteral(data[pos : pos+n]); err != nil {
 				return err
 			}
-			md5Hash.Write(data[pos : pos+n])
 			pos += n
 		}
 		// end marker: WriteEnd 写 END_FLAG
@@ -465,8 +477,6 @@ func (s *Sender) writeSumTokensAllLiteral(data []byte) error {
 			if _, err := s.writeRaw(hdrAndData); err != nil {
 				return err
 			}
-			// sum_update: 更新校验和
-			md5Hash.Write(data[pos : pos+n])
 			pos += n
 		}
 		// end marker: write_int(f, 0) — 固定 4 字节 LE 0x00000000
@@ -476,14 +486,7 @@ func (s *Sender) writeSumTokensAllLiteral(data []byte) error {
 		}
 	}
 
-	// match_sums 最后还会写 sender_file_sum (xfer_sum_len bytes = 16 for MD5)
-	// sum_end: 完成校验和计算
-	fileSum := md5Hash.Sum(nil)
-	// file sum 直接通过 multiplexed 发送，不在 token 流内
-	if _, err := WriteMultiplexed(s.writer, fileSum); err != nil {
-		return err
-	}
-	return nil
+	return s.sendFileChecksum(data)
 }
 
 // SendToken 发送单个 token（literal 数据或块匹配）

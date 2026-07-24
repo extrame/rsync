@@ -1,16 +1,16 @@
-.PHONY: all gosync clean test
+.PHONY: all rsync clean test
 
-all: gosync
+all: rsync
 
-gosync:
-	cd gosync && go build -o gosync ./cmd/gosync
+rsync:
+	go build -o rsync ./cmd/rsync
 
 test:
-	cd gosync && go test ./...
+	go test ./...
 
 clean:
-	rm -f gosync/gosync
-	rm -f gosync/cmd/gosync/gosync
+	rm -f rsync
+	rm -f cmd/rsync/rsync
 
-install: gosync
-	install -m 755 gosync/gosync $(DESTDIR)$(bindir)/gosync
+install: rsync
+	install -m 755 rsync $(DESTDIR)$(bindir)/rsync

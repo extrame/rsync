@@ -1,4 +1,4 @@
-module github.com/gosync/gosync/lib/ssh
+module gitee.com/extrame/rsync/lib/ssh
 
 go 1.26.2
 

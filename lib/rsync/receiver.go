@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/gosync/gosync/lib/checksum"
+	"gitee.com/extrame/rsync/lib/checksum"
 )
 
 type Receiver struct {

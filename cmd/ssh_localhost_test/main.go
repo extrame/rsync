@@ -9,7 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 
-	"github.com/gosync/gosync/lib/rsync"
+	"gitee.com/extrame/rsync/lib/rsync"
 )
 
 const (

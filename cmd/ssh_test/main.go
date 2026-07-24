@@ -17,8 +17,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/gosync/gosync/lib/rsync"
-	"github.com/gosync/gosync/lib/rsync/cgo_rsync"
+	"gitee.com/extrame/rsync/lib/rsync"
+	"gitee.com/extrame/rsync/lib/rsync/cgo_rsync"
 )
 
 func init() {

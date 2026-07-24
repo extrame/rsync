@@ -3,18 +3,12 @@
 package main
 
 import (
-	"bufio"
 	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
-	"syscall"
-	"time"
 
-	"github.com/gosync/gosync/lib/rsync"
-	"github.com/gosync/gosync/lib/rsync/cgo_rsync"
+	"gitee.com/extrame/rsync/lib/rsync"
+	"gitee.com/extrame/rsync/lib/rsync/cgo_rsync"
 )
 
 func main() {
@@ -58,7 +52,7 @@ func testGoSenderClient(srcDir, destDir string) {
 
 	// 启动 C rsync server (receiver 模式)
 	server := cgo_rsync.NewRsyncServer()
-	if err := server.StartNative(destDir, false); err != nil {
+	if err := server.StartNative(destDir, false, 6); err != nil {
 		fmt.Fprintf(os.Stderr, "[TEST] Failed to start C server: %v\n", err)
 		os.Exit(1)
 	}
@@ -66,8 +60,8 @@ func testGoSenderClient(srcDir, destDir string) {
 
 	// Go sender 通过 server 的 stdin/stdout 通信
 	// 创建 pipe 连接
-	pr1, pw1, _ := os.Pipe() // Go -> C
-	pr2, pw2, _ := os.Pipe() // C -> Go
+	_, pw1, _ := os.Pipe() // Go -> C
+	pr2, _, _ := os.Pipe() // C -> Go
 
 	// 服务器端已经在 cgo_rsync 中启动，通过 stdin/stdout 通信
 	// 我们需要使用 Go sender 连接到这个 server
@@ -110,7 +104,7 @@ func testGoReceiverClient(srcDir, destDir string) {
 
 	// 启动 C rsync server (sender 模式)
 	server := cgo_rsync.NewRsyncServer()
-	if err := server.StartNative(srcDir, true); err != nil {
+	if err := server.StartNative(srcDir, true, 6); err != nil {
 		fmt.Fprintf(os.Stderr, "[TEST] Failed to start C server: %v\n", err)
 		os.Exit(1)
 	}
@@ -118,10 +112,6 @@ func testGoReceiverClient(srcDir, destDir string) {
 
 	// Go receiver 通过 server 的 stdin/stdout 通信
 	// 这需要直接使用 server 的 Read/Write 方法
-
-	// 创建 Go receiver
-	receiver := rsync.NewReceiver(nil, nil, destDir)
-	// 使用 pipe 连接
 
 	fmt.Fprintf(os.Stderr, "[TEST] This test requires pipe redirection - not yet implemented\n")
 }
@@ -159,10 +149,4 @@ func testGoReceiverServer(srcDir, destDir string) {
 	// 这需要实现 Go receiver 的 server 模式
 
 	fmt.Fprintf(os.Stderr, "[TEST] This test requires Go receiver server implementation - not yet implemented\n")
-}
-
-// waitForServer 等待服务器启动
-func waitForServer(timeout time.Duration) error {
-	time.Sleep(timeout)
-	return nil
 }

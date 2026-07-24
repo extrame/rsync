@@ -288,7 +288,7 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 func (sc *SyncCoordinator) printStats() {
 	duration := sc.stats.EndTime.Sub(sc.stats.StartTime)
 
-	fmt.Printf("\n[gosync] Delta Sync Statistics:\n")
+	fmt.Printf("\n[rsync] Delta Sync Statistics:\n")
 	fmt.Printf("  Duration: %v\n", duration)
 	fmt.Printf("  Files scanned: %d\n", sc.stats.FilesScanned)
 	fmt.Printf("  Files synced: %d\n", sc.stats.FilesCopied)

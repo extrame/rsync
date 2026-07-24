@@ -1,6 +1,6 @@
 package match
 
-import "github.com/gosync/gosync/lib/checksum"
+import "gitee.com/extrame/rsync/lib/checksum"
 
 const BLOCK_LENGTH = 700
 

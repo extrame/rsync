@@ -3,15 +3,12 @@
 package main
 
 import (
-	"bufio"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"time"
 
-	"github.com/gosync/gosync/lib/rsync/cgo_rsync"
+	"gitee.com/extrame/rsync/lib/rsync/cgo_rsync"
 )
 
 func main() {
@@ -44,7 +41,7 @@ func main() {
 		// 启动 C rsync server（sender 模式）
 		fmt.Fprintf(os.Stderr, "[TEST] Starting C rsync server (sender mode)...\n")
 		server := cgo_rsync.NewRsyncServer()
-		if err := server.StartNative(filepath.Join(testDir, "src"), true); err != nil {
+		if err := server.StartNative(filepath.Join(testDir, "src"), true, 6); err != nil {
 			fmt.Fprintf(os.Stderr, "[TEST] Failed to start server: %v\n", err)
 			os.Exit(1)
 		}
@@ -69,7 +66,7 @@ func main() {
 		// 启动 C rsync server（receiver 模式）
 		fmt.Fprintf(os.Stderr, "[TEST] Starting C rsync server (receiver mode)...\n")
 		server := cgo_rsync.NewRsyncServer()
-		if err := server.StartNative(destDir, false); err != nil {
+		if err := server.StartNative(destDir, false, 6); err != nil {
 			fmt.Fprintf(os.Stderr, "[TEST] Failed to start server: %v\n", err)
 			os.Exit(1)
 		}

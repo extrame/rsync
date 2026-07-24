@@ -6,8 +6,8 @@ import (
 	"io"
 	"os"
 
-	"github.com/gosync/gosync/lib/checksum"
-	"github.com/gosync/gosync/lib/match"
+	"gitee.com/extrame/rsync/lib/checksum"
+	"gitee.com/extrame/rsync/lib/match"
 )
 
 type DeltaResult struct {
@@ -75,7 +75,7 @@ func (dt *DeltaTransfer) GetStats() *DeltaResult {
 }
 
 func (dt *DeltaTransfer) PrintStats() {
-	fmt.Println("\n[gosync] Delta Transfer Statistics:")
+	fmt.Println("\n[rsync] Delta Transfer Statistics:")
 	fmt.Printf("  Old file size: %d bytes\n", dt.stats.OldSize)
 	fmt.Printf("  New file size: %d bytes\n", dt.stats.NewSize)
 	fmt.Printf("  Blocks read: %d\n", dt.stats.BlocksRead)

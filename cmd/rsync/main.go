@@ -1,0 +1,100 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"gitee.com/extrame/rsync/lib/cli"
+	"gitee.com/extrame/rsync/lib/rsync"
+)
+
+const (
+	version         = "0.1.0"
+	protocolVersion = 32
+)
+
+func main() {
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+
+	errChan := make(chan error, 1)
+	go func() {
+		errChan <- run(os.Args)
+	}()
+
+	select {
+	case err := <-errChan:
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+	case sig := <-sigChan:
+		fmt.Fprintf(os.Stderr, "\nReceived signal %v, shutting down...\n", sig)
+		os.Exit(0)
+	}
+}
+
+func run(args []string) error {
+	if len(args) > 1 && args[1] == "--version" {
+		return printVersion()
+	}
+
+	parser, err := cli.NewParser(args)
+	if err != nil {
+		return fmt.Errorf("failed to create parser: %w", err)
+	}
+
+	options, err := parser.Parse()
+	if err != nil {
+		return fmt.Errorf("failed to parse arguments: %w", err)
+	}
+
+	if options.ShowVersion {
+		return printVersion()
+	}
+
+	if options.ShowHelp {
+		return parser.PrintHelp()
+	}
+
+	opts := &rsync.RsyncOptions{
+		Verbose:     options.Verbose > 0,
+		Quiet:       options.Quiet,
+		Archive:     options.Archive,
+		Recursive:   options.Recursive,
+		Compress:    options.Compress,
+		CompressLevel: 6,
+		DryRun:      options.DryRun,
+		Delete:      options.Delete,
+		Update:      options.Update,
+		Progress:    options.Progress,
+		Checksum:    options.Checksum,
+		Stats:      options.Stats,
+		Source:      options.Source,
+		Destination: options.Destination,
+	}
+
+	sync := rsync.NewRsync(opts)
+	return sync.Sync()
+}
+
+func printVersion() error {
+	fmt.Printf("rsync version %s\n", version)
+	fmt.Printf("protocol version %d\n", protocolVersion)
+	fmt.Println()
+	fmt.Println("⚠️  WARNING: This is a Go reimplementation of rsync.")
+	fmt.Println("    Not all features are fully implemented.")
+	fmt.Println("    Use with caution in production environments.")
+	fmt.Println()
+	fmt.Println("Quick install:")
+	fmt.Println("  go install gitee.com/extrame/rsync/cmd/rsync@latest")
+	fmt.Println()
+	fmt.Println("Core modules:")
+	fmt.Println("  - checksum: Pure Go MD4/MD5 checksum implementation")
+	fmt.Println("  - flist: File list generation and comparison")
+	fmt.Println("  - match: Delta synchronization")
+	fmt.Println("  - remote: SSH remote synchronization")
+	return nil
+}

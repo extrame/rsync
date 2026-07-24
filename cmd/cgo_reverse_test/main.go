@@ -11,8 +11,8 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/gosync/gosync/lib/rsync"
-	"github.com/gosync/gosync/lib/rsync/cgo_rsync"
+	"gitee.com/extrame/rsync/lib/rsync"
+	"gitee.com/extrame/rsync/lib/rsync/cgo_rsync"
 )
 
 const (

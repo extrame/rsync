@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gosync/gosync/lib/remote"
+	"gitee.com/extrame/rsync/lib/remote"
 )
 
 func (r *Rsync) syncRemote(source, dest string) error {

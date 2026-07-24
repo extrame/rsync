@@ -10,11 +10,13 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
-	"github.com/gosync/gosync/lib/rsync"
-	"github.com/gosync/gosync/lib/rsync/cgo_rsync"
+	"gitee.com/extrame/rsync/lib/rsync"
+	"gitee.com/extrame/rsync/lib/rsync/cgo_rsync"
 )
 
 const (
@@ -23,9 +25,23 @@ const (
 )
 
 func main() {
-	if err := run(); err != nil {
-		fmt.Fprintf(os.Stderr, "FATAL: %v\n", err)
-		os.Exit(1)
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+
+	errChan := make(chan error, 1)
+	go func() {
+		errChan <- run()
+	}()
+
+	select {
+	case err := <-errChan:
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "FATAL: %v\n", err)
+			os.Exit(1)
+		}
+	case sig := <-sigChan:
+		fmt.Fprintf(os.Stderr, "\nReceived signal %v, shutting down...\n", sig)
+		os.Exit(0)
 	}
 }
 
@@ -45,7 +61,7 @@ func run() error {
 	if !cgo_rsync.IsNativeAvailable() {
 		return fmt.Errorf("cgo native not available")
 	}
-	if err := srv.StartNative(destDir, false /* receiver */); err != nil {
+	if err := srv.StartNative(destDir, false /* receiver */, 6); err != nil {
 		return fmt.Errorf("start server: %w", err)
 	}
 	defer srv.Close()

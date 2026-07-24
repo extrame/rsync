@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/gosync/gosync/lib/flist"
-	"github.com/gosync/gosync/lib/remote"
+	"gitee.com/extrame/rsync/lib/flist"
+	"gitee.com/extrame/rsync/lib/remote"
 )
 
 type RsyncOptions struct {
@@ -59,7 +59,7 @@ func NewRsync(opts *RsyncOptions) *Rsync {
 
 func (r *Rsync) Printf(format string, args ...interface{}) {
 	if r.options.Verbose && !r.options.Quiet {
-		fmt.Printf("[gosync] "+format+"\n", args...)
+		fmt.Printf("[rsync] "+format+"\n", args...)
 	}
 }
 
@@ -298,7 +298,7 @@ func (r *Rsync) compareFiles(file1, file2 string) bool {
 func (r *Rsync) printStats() {
 	duration := r.stats.EndTime.Sub(r.stats.StartTime)
 
-	fmt.Printf("\n[gosync] Transfer Statistics:\n")
+	fmt.Printf("\n[rsync] Transfer Statistics:\n")
 	fmt.Printf("  Duration: %v\n", duration)
 	fmt.Printf("  Files scanned: %d\n", r.stats.FilesScanned)
 	fmt.Printf("  Files copied: %d\n", r.stats.FilesCopied)

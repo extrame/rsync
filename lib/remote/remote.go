@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gosync/gosync/lib/flist"
-	gossh "github.com/gosync/gosync/lib/ssh"
+	"gitee.com/extrame/rsync/lib/flist"
+	gossh "gitee.com/extrame/rsync/lib/ssh"
 )
 
 type SSHConfig struct {
