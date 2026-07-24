@@ -298,19 +298,11 @@ func (r *FileListReader) readOneFileEntry(xflags uint16) (*FileEntry, error) {
 	entry.IsSpecial = (entry.Mode&0170000) == 0010000 || (entry.Mode&0170000) == 0140000
 
 	// ==========================================
-	// 读取 atime (如果启用，默认不启用)
-	// ==========================================
-	if r.preserveAtime && !entry.IsDir && xflags&XMIT_SAME_ATIME == 0 {
-		_, err := r.mplex.ReadVarlong(4)
-		if err != nil {
-			return nil, fmt.Errorf("reading atime: %w", err)
-		}
-	}
-
-	// ==========================================
 	// 读取 UID (protocol >= 30: varint)
+	// 注意：无论是否 preserve UID，都必须读取字段，否则会导致数据错位。
+	// preserve 选项只影响是否在本地应用，不影响是否从流中读取。
 	// ==========================================
-	if r.preserveUID && xflags&XMIT_SAME_UID == 0 {
+	if xflags&XMIT_SAME_UID == 0 {
 		uid, err := r.mplex.ReadVarint()
 		if err != nil {
 			return nil, fmt.Errorf("reading uid: %w", err)
@@ -335,8 +327,9 @@ func (r *FileListReader) readOneFileEntry(xflags uint16) (*FileEntry, error) {
 
 	// ==========================================
 	// 读取 GID (protocol >= 30: varint)
+	// 注意：无论是否 preserve GID，都必须读取字段。
 	// ==========================================
-	if r.preserveGID && xflags&XMIT_SAME_GID == 0 {
+	if xflags&XMIT_SAME_GID == 0 {
 		gid, err := r.mplex.ReadVarint()
 		if err != nil {
 			return nil, fmt.Errorf("reading gid: %w", err)
@@ -360,9 +353,10 @@ func (r *FileListReader) readOneFileEntry(xflags uint16) (*FileEntry, error) {
 	entry.GID = r.prevGID
 
 	// ==========================================
-	// 读取 rdev (设备文件)
+	// 读取 rdev (设备文件或特殊文件)
+	// 注意：只要是设备/特殊文件就必须读取，不取决于 preserve 选项。
 	// ==========================================
-	if (r.preserveDevs && entry.IsDevice) || (r.preserveSpecs && entry.IsSpecial) {
+	if entry.IsDevice || entry.IsSpecial {
 		if xflags&XMIT_SAME_RDEV_MAJOR == 0 {
 			rdevMajor, err := r.mplex.ReadVarint30()
 			if err != nil {
@@ -380,9 +374,10 @@ func (r *FileListReader) readOneFileEntry(xflags uint16) (*FileEntry, error) {
 	}
 
 	// ==========================================
-	// 读取 symlink 目标 (如果是符号链接)
+	// 读取 symlink 目标 (符号链接)
+	// 注意：只要是符号链接就必须读取，不取决于 preserve 选项。
 	// ==========================================
-	if r.preserveLinks && entry.IsSymlink {
+	if entry.IsSymlink {
 		linkLen, err := r.mplex.ReadVarint30()
 		if err != nil {
 			return nil, fmt.Errorf("reading symlink len: %w", err)
