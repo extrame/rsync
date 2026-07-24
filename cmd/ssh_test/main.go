@@ -75,7 +75,11 @@ func run(mode string, compress bool, deleteMode bool) error {
 		if !cgo_rsync.IsNativeAvailable() {
 			return fmt.Errorf("cgo native not available")
 		}
-		if err := srv.StartNative(cgoDestDir, false /* receiver */, 0 /* compress */); err != nil {
+		compressLevel := 0
+		if compress {
+			compressLevel = 6
+		}
+		if err := srv.StartNative(cgoDestDir, false /* receiver */, compressLevel); err != nil {
 			return fmt.Errorf("start server: %w", err)
 		}
 		// 后台把 cgo server stderr 转发到我们 stderr
