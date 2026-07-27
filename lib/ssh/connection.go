@@ -11,9 +11,9 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/crypto/ssh"
-	"golang.org/x/crypto/ssh/agent"
 )
 
 type SSHConfig struct {
@@ -133,11 +133,10 @@ func (c *SSHConfig) Connect() (*Connection, error) {
 		}
 	}
 
-	if sock := os.Getenv("SSH_AUTH_SOCK"); sock != "" {
-		if agentClient, err := connectAgent(sock); err == nil {
-			if keys, err := agentClient.List(); err == nil && len(keys) > 0 {
-				authMethods = append(authMethods, ssh.PublicKeysCallback(agentClient.Signers))
-			}
+	if agentClient, err := getSSHAgent(); err == nil && agentClient != nil {
+		signers, sErr := agentClient.Signers()
+		if sErr == nil && len(signers) > 0 {
+			authMethods = append(authMethods, ssh.PublicKeys(signers...))
 		}
 	}
 
@@ -159,14 +158,19 @@ func (c *SSHConfig) Connect() (*Connection, error) {
 		return nil, fmt.Errorf("no authentication method available")
 	}
 
+	timeout := 30 * time.Second
+	if c.Timeout > 0 {
+		timeout = time.Duration(c.Timeout) * time.Second
+	}
+
 	config := &ssh.ClientConfig{
 		User:            c.User,
 		Auth:            authMethods,
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         timeout,
 	}
 
 	addr := net.JoinHostPort(c.Host, strconv.Itoa(c.Port))
-
 	client, err := ssh.Dial("tcp", addr, config)
 	if err != nil {
 		return nil, fmt.Errorf("SSH dial failed: %w", err)
@@ -176,15 +180,6 @@ func (c *SSHConfig) Connect() (*Connection, error) {
 		client: client,
 		config: c,
 	}, nil
-}
-
-func connectAgent(sockPath string) (agent.Agent, error) {
-	conn, err := net.Dial("unix", sockPath)
-	if err != nil {
-		return nil, err
-	}
-
-	return agent.NewClient(conn), nil
 }
 
 func loadKeyFile(keyFile string) (ssh.Signer, error) {
