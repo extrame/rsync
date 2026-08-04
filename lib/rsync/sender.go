@@ -51,6 +51,10 @@ type Sender struct {
 	fwdPrevPositive int32
 	fwdPrevNegative int32
 
+	// Generator 端的 NDX 编码状态（独立：模拟 C 代码中 generator 进程维护的状态）
+	genPrevPositive int32
+	genPrevNegative int32
+
 	// 压缩相关
 	compressLevel    int                     // 0 表示不压缩；>0 表示 flate 压缩级别
 	compressedWriter *CompressedTokenWriter // 压缩 token 流 writer，懒加载
@@ -71,6 +75,8 @@ func NewSender(r io.Reader, w io.Writer) *Sender {
 		prevNdxNegative:  1,
 		fwdPrevPositive:  -1,
 		fwdPrevNegative:  1,
+		genPrevPositive:  -1,
+		genPrevNegative:  1,
 		uidList:          make(map[uint32]string),
 		gidList:          make(map[uint32]string),
 	}
@@ -79,6 +85,28 @@ func NewSender(r io.Reader, w io.Writer) *Sender {
 func (s *Sender) Protocol() int { return s.proto }
 func (s *Sender) CompatFlags() int32 { return s.compatFlags }
 func (s *Sender) ChecksumSeed() uint32 { return s.checksumSeed }
+
+// SetMplex 替换 sender 的 multiplexed reader（用于内部 generator→sender pipe）
+func (s *Sender) SetMplex(m *MultiplexedReader) {
+	s.mplex = m
+}
+
+// PrevNdxPositive 返回 NDX 增量编码的 prev 状态（用于 generator）
+func (s *Sender) PrevNdxPositive() *int32 { return &s.genPrevPositive }
+
+// PrevNdxNegative 返回 NDX 增量编码的 prev 状态（用于 generator）
+func (s *Sender) PrevNdxNegative() *int32 { return &s.genPrevNegative }
+
+// ForwardSumHead 把 sum_head 转发给 receiver（multiplexed 包装）
+// 注意：receiver 端的 read_sum_head 只读 16 字节 sum_head，**不读** checksums。
+// checksums 是 generator→sender 的内部数据，receiver 不需要。
+// 参考 io.c:write_sum_head (line 2054) — 只写 4 个 int32。
+func (s *Sender) ForwardSumHead(meta *BlockMetadata) error {
+	var buf bytes.Buffer
+	WriteSumHead(&buf, meta.Count, meta.BlockLength, meta.S2Length, meta.Remainder)
+	_, err := WriteMultiplexed(s.writer, buf.Bytes())
+	return err
+}
 
 // BlockSize 返回 block size（每个块字节数）
 func (s *Sender) BlockSize() int { return s.blockSize }
@@ -397,7 +425,7 @@ func (s *Sender) SendTokens(meta *BlockMetadata, localData []byte) error {
 						}
 						literalBuffer = nil
 					}
-					if err := s.SendToken(-(idx + 1), nil, idx); err != nil {
+					if err := s.SendToken(-(idx + 1), blockData, idx); err != nil {
 						return err
 					}
 					found = true
@@ -531,9 +559,12 @@ func (s *Sender) SendToken(token int, data []byte, blockIdx int) error {
 			buf = append(buf, data...)
 		}
 	} else {
-		// match token: write_int(f, -(token+1))
-		// 对应 simple_send_token: write_int(f, -(token+1))
-		encodedVal := int32(-(token + 1))
+		// match token: caller passes token = -(blockIdx+1), which is the
+		// wire value (negative int = match). Write it directly.
+		// Corresponds to C simple_send_token: write_int(f, -(token+1))
+		// where token is the block index (>= 0). Since our caller already
+		// negated it to -(idx+1), we just write it as-is.
+		encodedVal := int32(token)
 		encodedToken := make([]byte, 4)
 		binary.LittleEndian.PutUint32(encodedToken, uint32(encodedVal))
 		buf = append(buf, encodedToken...)
@@ -565,7 +596,7 @@ func (s *Sender) sendTokenCompressed(token int, data []byte, blockIdx int) error
 	}
 
 	// match token
-	return s.compressedWriter.WriteMatchToken(blockIdx)
+	return s.compressedWriter.WriteMatchToken(blockIdx, data)
 }
 
 // Flush 将缓冲区中的数据发送到底层 writer
@@ -663,6 +694,27 @@ func (s *Sender) ForwardToReceiver(ndx int32, iflags uint16, meta *BlockMetadata
 
 	// 通过 multiplexed MSG_DATA 帧发送
 	_, err := WriteMultiplexed(s.writer, buf.Bytes())
+	return err
+}
+
+// ForwardNdx 只转发 NDX 给 receiver（不含 iflags、sum_head）。
+// 对应 C 代码 sender.c 中 read_ndx(f_in, NDX_DONE, f_out) 自动把 NDX 转发给 f_out。
+// 用于 NDX_DONE（不带 iflags）以及 NDX+iflags 分两次转发的场景。
+func (s *Sender) ForwardNdx(ndx int32) error {
+	ndxBytes := EncodeNdx(ndx, &s.fwdPrevPositive, &s.fwdPrevNegative, s.proto >= 30)
+	_, err := WriteMultiplexed(s.writer, ndxBytes)
+	return err
+}
+
+// ForwardIflags 只转发 iflags 给 receiver（不含 NDX、sum_head）。
+// 对应 C 代码 sender.c: write_shortint(f_out, iflags)。
+func (s *Sender) ForwardIflags(iflags uint16) error {
+	if s.proto < 29 {
+		return nil
+	}
+	buf := make([]byte, 2)
+	binary.LittleEndian.PutUint16(buf, iflags)
+	_, err := WriteMultiplexed(s.writer, buf)
 	return err
 }
 

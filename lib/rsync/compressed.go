@@ -73,11 +73,32 @@ func (cw *CompressedTokenWriter) WriteLiteral(data []byte) error {
 
 // WriteMatchToken 写入一个 match token（TOKEN_LONG 格式）
 // token: 0-based block index
-func (cw *CompressedTokenWriter) WriteMatchToken(token int) error {
+// matchedData: the matched block's data, fed to the deflater to update its
+// dictionary (equivalent to C's Z_INSERT_ONLY in send_deflated_token).
+// This is essential: the receiver copies the same data into its inflater's
+// dictionary, so both sides stay in sync for decompressing subsequent literals.
+func (cw *CompressedTokenWriter) WriteMatchToken(token int, matchedData []byte) error {
 	// 先 flush 所有 pending literal 数据
 	if err := cw.flushAllLiterals(); err != nil {
 		return err
 	}
+
+	// Feed matched data to deflater to update dictionary (Z_INSERT_ONLY equivalent).
+	// The C code uses Z_INSERT_ONLY which produces no output (or discarded output
+	// with system zlib). In Go we write + Flush, then discard all output.
+	// Both sender and receiver update their dictionaries with the same data,
+	// so subsequent literal compression/decompression stays consistent.
+	if len(matchedData) > 0 {
+		if _, err := cw.deflater.Write(matchedData); err != nil {
+			return err
+		}
+		if err := cw.deflater.Flush(); err != nil {
+			return err
+		}
+		// Discard all output — dictionary update only, no wire data
+		cw.outBuf.Reset()
+	}
+
 	// 写 TOKEN_LONG flag
 	if _, err := cw.inner.Write([]byte{TOKEN_LONG}); err != nil {
 		return err

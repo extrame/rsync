@@ -1,6 +1,8 @@
 package rsync
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -179,116 +181,113 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 	}
 	fmt.Fprintf(os.Stderr, "[COORD] file list sent\n")
 
-	// 3. 进入 NDX 循环（压缩已在握手阶段协商）
+	// 3. 设置内部 generator→sender 通道。
+	// Go 端同时作为 generator 和 sender。简化设计：
+	// - generator 端只把 NDX 写到内部通道（不包括 iflags/sum_head）
+	// - sender 从通道读 NDX，知道处理哪个文件
+	// - sender 不读 sum_head（直接用 BuildBlockMetadata 已经算好的 checksums）
+	// - sender 不读 iflags（直接用 ITEM_TRANSFER）
+	//
+	// 使用 bytes.Buffer 而不是 io.Pipe，避免 Write 阻塞的同步问题。
+	var genBuf bytes.Buffer
+	genMplexR := NewMultiplexedReader(&genBuf)
+	sc.sender.SetMplex(genMplexR)
+
 	sc.sender.EnableRawLog()
 
-	// 4. 循环读取 NDX，发送 tokens
-	firstNdx := true
-	for {
-		fmt.Fprintf(os.Stderr, "[COORD] waiting for NDX...\n")
-		if sc.sender.MplexBufRemaining() > 0 {
-			fmt.Fprintf(os.Stderr, "[COORD] mplex has %d bytes buffered\n", sc.sender.MplexBufRemaining())
+	// 辅助函数：把 NDX 写入 generator 缓冲区（mplex 包装）
+	genWriteNdx := func(ndx int32) error {
+		ndxBytes := EncodeNdx(ndx, sc.sender.PrevNdxPositive(), sc.sender.PrevNdxNegative(), sc.sender.Protocol() >= 30)
+		return WriteMultiplexedToBuffer(&genBuf, ndxBytes)
+	}
+
+	for ndxIdx, file := range files {
+		ndx := int32(ndxIdx + 1) // NDX 从 1 开始（0 是 "."）
+		meta := sc.sender.BuildBlockMetadata(file.Data)
+
+		// 1. generator 写入 NDX
+		if err := genWriteNdx(ndx); err != nil {
+			return fmt.Errorf("generator write for %s: %w", file.Name, err)
 		}
 
-		var ndx int32
-		var err error
-		if firstNdx {
-			ndxChan := make(chan struct{ ndx int32; err error }, 1)
-			go func() {
-				n, e := sc.sender.ReadNdx()
-				ndxChan <- struct{ ndx int32; err error }{n, e}
-			}()
-			select {
-			case res := <-ndxChan:
-				ndx, err = res.ndx, res.err
-			case <-time.After(10 * time.Second):
-				raw := sc.sender.GetRawLog()
-				fmt.Fprintf(os.Stderr, "[COORD] TIMEOUT waiting for first NDX. Raw received (%d bytes):\n% x\n", len(raw), raw)
-				return fmt.Errorf("timeout waiting for first NDX after 10s (%d bytes received)", len(raw))
-			}
-			firstNdx = false
-		} else {
-			ndx, err = sc.sender.ReadNdx()
-		}
+		// 2. sender 从 generator buffer 读 NDX
+		readNdx, err := sc.sender.ReadNdx()
 		if err != nil {
-			return fmt.Errorf("read ndx: %w", err)
+			return fmt.Errorf("read ndx for %s: %w", file.Name, err)
 		}
-		fmt.Fprintf(os.Stderr, "[COORD] got ndx=%d\n", ndx)
-		if ndx == NDX_DONE {
-			fmt.Fprintf(os.Stderr, "[COORD] NDX_DONE received, finishing...\n")
-			break
+		if readNdx != ndx {
+			return fmt.Errorf("ndx mismatch: generated=%d read=%d", ndx, readNdx)
 		}
-		if ndx < 0 {
-			return fmt.Errorf("unexpected ndx: %d", ndx)
-		}
-		// NDX=0 对应 "." 目录条目（在 SendFileList 中自动添加）
-		// NDX>0 对应 files[ndx-1]
-		var fileData []byte
-		var fileName string
-		if ndx == 0 {
-			fileName = "."
-		} else {
-			idx := int(ndx) - 1
-			if idx >= len(files) {
-				return fmt.Errorf("ndx %d out of range (max %d)", ndx, len(files))
-			}
-			fileData = files[idx].Data
-			fileName = files[idx].Name
+		fmt.Fprintf(os.Stderr, "[COORD] ndx=%d file=%s size=%d\n", ndx, file.Name, len(file.Data))
+
+		// 3. 转发 NDX 给 receiver
+		if err := sc.sender.ForwardNdx(readNdx); err != nil {
+			return fmt.Errorf("forward ndx for %s: %w", file.Name, err)
 		}
 
-		fmt.Fprintf(os.Stderr, "[COORD] ndx=%d file=%s size=%d\n", ndx, fileName, len(fileData))
-
-		if sc.verbose {
-			fmt.Printf("  %s: %d bytes\n", fileName, len(fileData))
-		}
-
-		// 协议 >= 29 时 generator 在 NDX 之后会发送 iflags（itemize 输出），
-		// 必须消费掉这些字节，否则 ReadBlockMetadata 会读到错误的 iflags 数据。
-		var iflags uint16
+		// 4. 转发 iflags 给 receiver（不需要从 generator 读）
 		if sc.sender.Protocol() >= 29 {
-			iflags, err = sc.sender.ReadIflags()
-			if err != nil {
-				return fmt.Errorf("read iflags for %s: %w", fileName, err)
+			iflags := uint16(ITEM_TRANSFER | ITEM_LOCAL_CHANGE)
+			if err := sc.sender.ForwardIflags(iflags); err != nil {
+				return fmt.Errorf("forward iflags for %s: %w", file.Name, err)
 			}
-			fmt.Fprintf(os.Stderr, "[COORD] iflags=0x%04X (ITEM_TRANSFER=%v)\n", iflags, iflags&ITEM_TRANSFER != 0)
 		}
 
-		// 目录条目（iflags 不含 ITEM_TRANSFER）：
-		// 不读 sum_head，不发 token，直接跳过
-		// 参考 sender.c:292-311
-		if iflags&ITEM_TRANSFER == 0 {
-			fmt.Fprintf(os.Stderr, "[COORD] skip dir (no transfer): %s\n", fileName)
-			continue
+		// 5. 转发 sum_head 给 receiver（不包含 checksums）
+		if err := sc.sender.ForwardSumHead(meta); err != nil {
+			return fmt.Errorf("forward sum_head for %s: %w", file.Name, err)
 		}
 
-		meta, err := sc.sender.ReadBlockMetadata()
-		if err != nil {
-			return fmt.Errorf("read block metadata for %s: %w", fileName, err)
+		// 6. 计算并发送 tokens（sender 用 meta 计算 match tokens）
+		fmt.Fprintf(os.Stderr, "[COORD] sending tokens for %s (size=%d)...\n", file.Name, len(file.Data))
+		if err := sc.sender.SendTokens(meta, file.Data); err != nil {
+			return fmt.Errorf("send tokens for %s: %w", file.Name, err)
 		}
-		fmt.Fprintf(os.Stderr, "[COORD] sum_head: count=%d blength=%d s2length=%d remainder=%d\n",
-			meta.Count, meta.BlockLength, meta.S2Length, meta.Remainder)
 
-		fmt.Fprintf(os.Stderr, "[COORD] sending tokens for %s...\n", fileName)
-		if err := sc.sender.SendTokens(meta, fileData); err != nil {
-			return fmt.Errorf("send tokens for %s: %w", fileName, err)
-		}
-		fmt.Fprintf(os.Stderr, "[COORD] tokens sent for %s\n", fileName)
-
-		// Flush 确保 token 数据发送到服务器
+		// 7. Flush
 		if err := sc.sender.Flush(); err != nil {
-			return fmt.Errorf("flush after sending tokens for %s: %w", fileName, err)
+			time.Sleep(500 * time.Millisecond)
+			return fmt.Errorf("flush after tokens for %s: %w", file.Name, err)
 		}
 
 		sc.stats.FilesCopied++
-		sc.stats.TotalSize += int64(len(fileData))
-		sc.stats.BytesCopied += int64(len(fileData))
+		sc.stats.TotalSize += int64(len(file.Data))
+		sc.stats.BytesCopied += int64(len(file.Data))
 	}
 
-	// 5. 关闭压缩流
+	// 8. 发送 NDX_DONE
+	if err := WriteMultiplexedToBuffer(&genBuf, []byte{0}); err != nil {
+		return fmt.Errorf("write NDX_DONE: %w", err)
+	}
+	ndxDone, err := sc.sender.ReadNdx()
+	if err != nil {
+		return fmt.Errorf("read NDX_DONE: %w", err)
+	}
+	if ndxDone != NDX_DONE {
+		return fmt.Errorf("expected NDX_DONE, got %d", ndxDone)
+	}
+	if err := sc.sender.ForwardNdx(ndxDone); err != nil {
+		return fmt.Errorf("forward NDX_DONE: %w", err)
+	}
+	if err := sc.sender.Flush(); err != nil {
+		return fmt.Errorf("flush NDX_DONE: %w", err)
+	}
+
+	// 9. 关闭压缩流
 	if err := sc.sender.FinishCompression(); err != nil {
 		return fmt.Errorf("finish compression: %w", err)
 	}
 
+	return nil
+}
+
+// WriteMultiplexedToBuffer 把 mplex 帧写入 bytes.Buffer（不阻塞）
+func WriteMultiplexedToBuffer(buf *bytes.Buffer, data []byte) error {
+	tag := uint32(len(data)&0xFFFFFF) | uint32((MPLEX_BASE+MSG_DATA)<<24)
+	var tagBytes [4]byte
+	binary.LittleEndian.PutUint32(tagBytes[:], tag)
+	buf.Write(tagBytes[:])
+	buf.Write(data)
 	return nil
 }
 
