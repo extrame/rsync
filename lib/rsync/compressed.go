@@ -121,61 +121,78 @@ func (cw *CompressedTokenWriter) WriteEnd() error {
 	return err
 }
 
-// flushLiteralBlock 压缩一段 literal 数据并输出 DEFLATED_DATA 块
-// 使用持久 deflate 流，通过 Flush (Z_SYNC_FLUSH) 截断当前块
-func (cw *CompressedTokenWriter) flushLiteralBlock(plain []byte) error {
-	// 写入数据到 deflater
-	if _, err := cw.deflater.Write(plain); err != nil {
-		return err
-	}
-	// Flush (Z_SYNC_FLUSH) 确保所有数据都输出
-	if err := cw.deflater.Flush(); err != nil {
-		return err
-	}
-
+// drainOutputBlocks 从 outBuf 中按 MAX_DATA_CNT 切出多个 DEFLATED_DATA 块并写出。
+// isFinal=true 时，最后（或唯一）一块末尾减掉 Z_SYNC_FLUSH 的 4 个尾字节。
+func (cw *CompressedTokenWriter) drainOutputBlocks(isFinal bool) error {
 	compressed := cw.outBuf.Bytes()
 	if len(compressed) == 0 {
 		return nil
 	}
-
-	// 去掉 sync flush 的最后 4 字节 (00 00 ff ff)
-	// 参考 token.c:send_deflated_token 中的 n -= 4
-	if len(compressed) < 4 {
-		return errors.New("compressed block too short")
-	}
-	compressed = compressed[:len(compressed)-4]
-
-	if len(compressed) > MAX_DATA_CNT {
-		return errors.New("compressed block exceeds MAX_DATA_CNT")
-	}
-	if len(compressed) == 0 {
-		cw.outBuf.Reset()
-		return nil
+	if isFinal {
+		if len(compressed) < 4 {
+			return errors.New("compressed block too short to strip sync flush tail")
+		}
+		compressed = compressed[:len(compressed)-4]
 	}
 
-	// 写 DEFLATED_DATA 块头
-	hdr := []byte{DEFLATED_DATA + byte(len(compressed)>>8), byte(len(compressed) & 0xFF)}
-	if _, err := cw.inner.Write(hdr); err != nil {
-		return err
+	for len(compressed) > 0 {
+		n := len(compressed)
+		if n > MAX_DATA_CNT {
+			n = MAX_DATA_CNT
+		}
+		// 注意：C 端中间块（Z_NO_FLUSH）不剥 4 字节，最后块（Z_SYNC_FLUSH）剥 4 字节
+		// 我们在 isFinal 时才剥 4 字节，符合 C 行为
+		hdr := []byte{DEFLATED_DATA + byte(n>>8), byte(n & 0xFF)}
+		buf := make([]byte, 2+n)
+		copy(buf[0:2], hdr)
+		copy(buf[2:], compressed[:n])
+		if _, err := cw.inner.Write(buf); err != nil {
+			return err
+		}
+		compressed = compressed[n:]
 	}
-	// 写压缩数据
-	if _, err := cw.inner.Write(compressed); err != nil {
-		return err
-	}
-
 	cw.outBuf.Reset()
 	return nil
 }
 
-// flushAllLiterals flush 所有剩余的 literal 数据
+// flushLiteralBlock 压缩一段 literal 数据（中间块）并输出所有当前可用的 DEFLATED_DATA 块。
+// 注意：中间块不做 Z_SYNC_FLUSH，也不剥 4 字节 sync flush 尾，
+// 与 C send_deflated_token 循环中 flush=Z_NO_FLUSH 的行为一致。
+func (cw *CompressedTokenWriter) flushLiteralBlock(plain []byte) error {
+	if _, err := cw.deflater.Write(plain); err != nil {
+		return err
+	}
+	// Write 之后 flate 内部可能已产生压缩字节；不 Flush，保持 C 的 Z_NO_FLUSH 语义
+	return cw.drainOutputBlocks(false)
+}
+
+// flushAllLiterals flush 所有剩余的 literal 数据。
+// 最后一段输出完后做 Z_SYNC_FLUSH，并在最终块上剥掉 4 字节 sync flush 尾，
+// 与 C send_deflated_token 中 nb==0 && token!=-2 时 flush=Z_SYNC_FLUSH n-=4 一致。
 func (cw *CompressedTokenWriter) flushAllLiterals() error {
 	for cw.literalBuf.Len() > 0 {
 		chunk := cw.literalBuf.Next(deflateBlockSize)
+		// 最后一个 chunk 在循环结束后再 Flush
+		if cw.literalBuf.Len() == 0 {
+			// 最后一块：先 Write，再 Flush，再剥 4 字节
+			if _, err := cw.deflater.Write(chunk); err != nil {
+				return err
+			}
+			if err := cw.deflater.Flush(); err != nil {
+				return err
+			}
+			return cw.drainOutputBlocks(true)
+		}
+		// 非最后 chunk：Z_NO_FLUSH 语义
 		if err := cw.flushLiteralBlock(chunk); err != nil {
 			return err
 		}
 	}
-	return nil
+	// literalBuf 为空：说明之前已经 flush 完了，但仍需要对之前 pending 的输出做最终 Flush+剥尾
+	if err := cw.deflater.Flush(); err != nil {
+		return err
+	}
+	return cw.drainOutputBlocks(true)
 }
 
 // Close 关闭压缩流

@@ -86,7 +86,17 @@ func (s *Sender) Protocol() int { return s.proto }
 func (s *Sender) CompatFlags() int32 { return s.compatFlags }
 func (s *Sender) ChecksumSeed() uint32 { return s.checksumSeed }
 
-// SetMplex 替换 sender 的 multiplexed reader（用于内部 generator→sender pipe）
+// ReplaceMplex 替换 sender 的 multiplexed reader（用于内部 generator→sender pipe），
+// 返回之前的底层 reader（server SSH stdout）。调用方可用该返回值启动 drain goroutine
+// 消费 server→client 方向的 mplex 消息（MSG_INFO、MSG_STATS、校验和确认等），
+// 避免 SSH 双向流控死锁。
+func (s *Sender) ReplaceMplex(m *MultiplexedReader) io.Reader {
+	old := s.mplex.src
+	s.mplex = m
+	return old
+}
+
+// Deprecated: use ReplaceMplex instead (it returns the old src for draining).
 func (s *Sender) SetMplex(m *MultiplexedReader) {
 	s.mplex = m
 }
@@ -475,7 +485,7 @@ func (s *Sender) sendFileChecksum(data []byte) error {
 // 不是 write_varint！这是 token 流和 file list 流的关键区别。
 // write_int 在所有 protocol 版本中都是固定 4 字节 SIVAL 格式。
 func (s *Sender) writeSumTokensAllLiteral(data []byte) error {
-	const CHUNK_SIZE = 65536
+	const CHUNK_SIZE = 32 * 1024 // 32768, must match C rsync's CHUNK_SIZE
 	pos := 0
 
 	if s.compressLevel > 0 {

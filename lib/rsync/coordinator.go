@@ -181,19 +181,43 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 	}
 	fmt.Fprintf(os.Stderr, "[COORD] file list sent\n")
 
-	// 3. 设置内部 generator→sender 通道。
-	// Go 端同时作为 generator 和 sender。简化设计：
-	// - generator 端只把 NDX 写到内部通道（不包括 iflags/sum_head）
-	// - sender 从通道读 NDX，知道处理哪个文件
-	// - sender 不读 sum_head（直接用 BuildBlockMetadata 已经算好的 checksums）
-	// - sender 不读 iflags（直接用 ITEM_TRANSFER）
+	// 3. 设置内部 generator→sender 通道 + 启动 drain goroutine。
 	//
-	// 使用 bytes.Buffer 而不是 io.Pipe，避免 Write 阻塞的同步问题。
+	// 数据流方向（client sender push → server receiver）：
+	//   client genBuf(NDX/iflags/sum_head) → client sender → SSH stdin → server receiver
+	//   server receiver (MSG_INFO/STATS/校验和等 mplex) → SSH stdout → drain goroutine (丢弃)
+	//
+	// 关键：sender 的 mplex 用于读取内部 genBuf（模拟 generator→sender pipe），
+	// server SSH stdout 必须由独立的 drain goroutine 持续消费，否则当 server 往 client
+	// 回传消息填满 SSH 窗口时，client→server 方向的 token 写入也会阻塞（双向死锁）。
 	var genBuf bytes.Buffer
 	genMplexR := NewMultiplexedReader(&genBuf)
-	sc.sender.SetMplex(genMplexR)
-
+	serverReader := sc.sender.ReplaceMplex(genMplexR) // 返回旧的 SSH stdout reader
 	sc.sender.EnableRawLog()
+
+	// 启动 drain goroutine：持续消费 server→client 的所有 mplex 消息直到 EOF。
+	//
+	// 关键：MultiplexedReader 不是并发安全的，只能有一个 goroutine 调用 Read。
+	// 所以 drain goroutine 独占 serverMplex，主协程不直接读它。
+	// drain goroutine 读到 EOF（server 关闭连接）或错误时退出。
+	// 主协程通过 drainExited channel 等待 drain 完成（带超时兜底）。
+	drainExited := make(chan struct{})
+	serverMplex := NewMultiplexedReader(serverReader)
+	go func() {
+		defer close(drainExited)
+		buf := make([]byte, 32768)
+		for {
+			n, err := serverMplex.Read(buf)
+			if n > 0 {
+				fmt.Fprintf(os.Stderr, "[COORD_DRAIN] %d bytes from server\n", n)
+			}
+			if err != nil {
+				// EOF 或错误，安静退出
+				fmt.Fprintf(os.Stderr, "[COORD_DRAIN] exit: %v\n", err)
+				return
+			}
+		}
+	}()
 
 	// 辅助函数：把 NDX 写入 generator 缓冲区（mplex 包装）
 	genWriteNdx := func(ndx int32) error {
@@ -203,7 +227,38 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 
 	for ndxIdx, file := range files {
 		ndx := int32(ndxIdx + 1) // NDX 从 1 开始（0 是 "."）
-		meta := sc.sender.BuildBlockMetadata(file.Data)
+
+		// generator 端的 whole-file 模式：count=0 表示不要做增量同步，
+		// 整个文件作为 literal 发送给 receiver。
+		// 目录或空文件：sum_head 全部为 0（和 C generator 一致）
+		// 普通文件：count=0, blength=blockSize, s2len=16
+		var meta *BlockMetadata
+		if file.Mode&0170000 == 0040000 || file.Size == 0 { // directory or empty file
+			meta = &BlockMetadata{
+				Count:       0,
+				BlockLength: 0,
+				S2Length:    0,
+				Remainder:   0,
+			}
+		} else {
+			meta = &BlockMetadata{
+				Count:       0,
+				BlockLength: int32(sc.sender.BlockSize()),
+				S2Length:    16,
+				Remainder:   0,
+			}
+		}
+
+		// iflags 计算（与 C generator itemize 输出一致）：
+		//   本地 push 模式下文件都是 "新" 的（目标端不存在），所以：
+		//     目录:          0x2000  ITEM_IS_NEW (不需要 transfer)
+		//     普通文件/链接: 0xA000  ITEM_IS_NEW | ITEM_TRANSFER
+		var iflags uint16
+		if file.Mode&0170000 == 0040000 { // directory (S_IFDIR)
+			iflags = ITEM_IS_NEW
+		} else {
+			iflags = ITEM_IS_NEW | ITEM_TRANSFER
+		}
 
 		// 1. generator 写入 NDX
 		if err := genWriteNdx(ndx); err != nil {
@@ -218,35 +273,39 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 		if readNdx != ndx {
 			return fmt.Errorf("ndx mismatch: generated=%d read=%d", ndx, readNdx)
 		}
-		fmt.Fprintf(os.Stderr, "[COORD] ndx=%d file=%s size=%d\n", ndx, file.Name, len(file.Data))
+		fmt.Fprintf(os.Stderr, "[COORD] ndx=%d file=%s size=%d iflags=0x%04X\n",
+			ndx, file.Name, len(file.Data), iflags)
 
 		// 3. 转发 NDX 给 receiver
 		if err := sc.sender.ForwardNdx(readNdx); err != nil {
 			return fmt.Errorf("forward ndx for %s: %w", file.Name, err)
 		}
 
-		// 4. 转发 iflags 给 receiver（不需要从 generator 读）
+		// 4. 转发 iflags 给 receiver（protocol >= 29）
 		if sc.sender.Protocol() >= 29 {
-			iflags := uint16(ITEM_TRANSFER | ITEM_LOCAL_CHANGE)
 			if err := sc.sender.ForwardIflags(iflags); err != nil {
 				return fmt.Errorf("forward iflags for %s: %w", file.Name, err)
 			}
 		}
 
-		// 5. 转发 sum_head 给 receiver（不包含 checksums）
+		// 5. 转发 sum_head 给 receiver（count=0 表示整个文件作为 literal）
 		if err := sc.sender.ForwardSumHead(meta); err != nil {
 			return fmt.Errorf("forward sum_head for %s: %w", file.Name, err)
 		}
 
-		// 6. 计算并发送 tokens（sender 用 meta 计算 match tokens）
-		fmt.Fprintf(os.Stderr, "[COORD] sending tokens for %s (size=%d)...\n", file.Name, len(file.Data))
-		if err := sc.sender.SendTokens(meta, file.Data); err != nil {
-			return fmt.Errorf("send tokens for %s: %w", file.Name, err)
+		// 6. 发送 token
+		needTransfer := iflags&ITEM_TRANSFER != 0
+		if needTransfer {
+			fmt.Fprintf(os.Stderr, "[COORD] sending tokens for %s (size=%d)...\n", file.Name, len(file.Data))
+			if err := sc.sender.SendTokens(meta, file.Data); err != nil {
+				return fmt.Errorf("send tokens for %s: %w", file.Name, err)
+			}
+		} else {
+			fmt.Fprintf(os.Stderr, "[COORD] skip transfer for %s (no ITEM_TRANSFER)\n", file.Name)
 		}
 
-		// 7. Flush
+		// 7. Flush 确保数据真正发送到 server
 		if err := sc.sender.Flush(); err != nil {
-			time.Sleep(500 * time.Millisecond)
 			return fmt.Errorf("flush after tokens for %s: %w", file.Name, err)
 		}
 
@@ -255,7 +314,7 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 		sc.stats.BytesCopied += int64(len(file.Data))
 	}
 
-	// 8. 发送 NDX_DONE
+	// 8. 发送 NDX_DONE（内部 genBuf + 转发给 receiver）
 	if err := WriteMultiplexedToBuffer(&genBuf, []byte{0}); err != nil {
 		return fmt.Errorf("write NDX_DONE: %w", err)
 	}
@@ -272,11 +331,25 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 	if err := sc.sender.Flush(); err != nil {
 		return fmt.Errorf("flush NDX_DONE: %w", err)
 	}
+	fmt.Fprintf(os.Stderr, "[COORD] NDX_DONE forwarded\n")
 
 	// 9. 关闭压缩流
 	if err := sc.sender.FinishCompression(); err != nil {
 		return fmt.Errorf("finish compression: %w", err)
 	}
+
+	// 10. 等 drain goroutine 读到 EOF 退出（server 关闭连接）。
+	// drain goroutine 独占 serverMplex，主协程不直接读，避免并发不安全。
+	// 超时 30s 兜底，防止 server 不关闭连接时永久卡住。
+	fmt.Fprintf(os.Stderr, "[COORD] waiting for server to close connection...\n")
+	select {
+	case <-drainExited:
+		fmt.Fprintf(os.Stderr, "[COORD] drain exited, server connection closed\n")
+	case <-time.After(30 * time.Second):
+		fmt.Fprintf(os.Stderr, "[COORD] WARNING: drain timeout 30s, server may not have closed cleanly\n")
+	}
+
+	fmt.Fprintf(os.Stderr, "[COORD] all done\n")
 
 	return nil
 }

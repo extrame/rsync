@@ -92,11 +92,14 @@ func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.S
 	r.Printf("using rsync protocol for delta synchronization")
 
 	sshConfig := &SSHConfig{
-		User:    config.User,
-		Host:    config.Host,
-		Port:    config.Port,
-		KeyFile: config.KeyFile,
-		Timeout: 30,
+		User:             config.User,
+		Host:             config.Host,
+		Port:             config.Port,
+		KeyFile:          config.KeyFile,
+		Timeout:          60,
+		AgentSignTimeout: 60,
+		DialRetries:      3,
+		DialRetryDelay:   2,
 	}
 
 	coordinator := NewSyncCoordinator(sshConfig)
@@ -137,11 +140,14 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	r.Printf("downloading from remote server...")
 
 	sshConfig := &SSHConfig{
-		User:    config.User,
-		Host:    config.Host,
-		Port:    config.Port,
-		KeyFile: config.KeyFile,
-		Timeout: 30,
+		User:             config.User,
+		Host:             config.Host,
+		Port:             config.Port,
+		KeyFile:          config.KeyFile,
+		Timeout:          60,
+		AgentSignTimeout: 60,
+		DialRetries:      3,
+		DialRetryDelay:   2,
 	}
 
 	coordinator := NewSyncCoordinator(sshConfig)

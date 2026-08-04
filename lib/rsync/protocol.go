@@ -26,6 +26,24 @@ type SSHConfig struct {
 	KeyFile  string
 	Password string
 	Timeout  int
+
+	// DisableAgent 禁用 ssh-agent 认证（默认 false）。
+	// 设置为 true 时，不会尝试从 ssh-agent 获取密钥，避免硬件密钥
+	//（如 YubiKey）签名超时导致连接失败。
+	DisableAgent bool
+
+	// AgentSignTimeout 是 ssh-agent 签名操作的超时时间（秒）。
+	// 默认 60 秒。硬件密钥（如 YubiKey）需要用户输入 PIN 或触摸，
+	// 5 秒默认超时太短。
+	AgentSignTimeout int
+
+	// DialRetries 是 SSH 拨号的重试次数（含首次）。
+	// 默认 1（不重试）。
+	DialRetries int
+
+	// DialRetryDelay 是重试之间的等待时间（秒）。
+	// 默认 2 秒。
+	DialRetryDelay int
 }
 
 type Protocol struct {
@@ -58,6 +76,20 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		timeout = time.Duration(sshConfig.Timeout) * time.Second
 	}
 
+	agentSignTimeout := 60 * time.Second
+	if sshConfig.AgentSignTimeout > 0 {
+		agentSignTimeout = time.Duration(sshConfig.AgentSignTimeout) * time.Second
+	}
+
+	dialRetries := 1
+	if sshConfig.DialRetries > 0 {
+		dialRetries = sshConfig.DialRetries
+	}
+	dialRetryDelay := 2 * time.Second
+	if sshConfig.DialRetryDelay > 0 {
+		dialRetryDelay = time.Duration(sshConfig.DialRetryDelay) * time.Second
+	}
+
 	config := &ssh.ClientConfig{
 		User:            sshConfig.User,
 		Auth:            nil,
@@ -77,14 +109,27 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		}
 	}
 
-	fmt.Fprintf(os.Stderr, "[DEBUG] trying ssh-agent...\n")
-	if agentClient, err := getSSHAgent(); err == nil && agentClient != nil {
-		signers, sErr := agentClient.Signers()
-		if sErr == nil && len(signers) > 0 {
-			fmt.Fprintf(os.Stderr, "[DEBUG] adding %d agent signers\n", len(signers))
-			authMethods = append(authMethods, ssh.PublicKeys(signers...))
-		} else if sErr != nil {
-			fmt.Fprintf(os.Stderr, "[DEBUG] agent.Signers error: %v\n", sErr)
+	// ssh-agent 认证：仅当未禁用时尝试，并给 agent Signer 包装更长的签名超时。
+	// golang.org/x/crypto/ssh/agent 默认签名超时只有 5 秒，硬件密钥（YubiKey 等）
+	// 需要用户输入 PIN/触摸时远远不够。
+	if !sshConfig.DisableAgent {
+		fmt.Fprintf(os.Stderr, "[DEBUG] trying ssh-agent...\n")
+		if agentClient, err := getSSHAgent(); err == nil && agentClient != nil {
+			signers, sErr := agentClient.Signers()
+			if sErr == nil && len(signers) > 0 {
+				fmt.Fprintf(os.Stderr, "[DEBUG] adding %d agent signers (sign timeout=%v)\n",
+					len(signers), agentSignTimeout)
+				wrapped := make([]ssh.Signer, 0, len(signers))
+				for _, s := range signers {
+					wrapped = append(wrapped, &agentSignerWithTimeout{
+						signer:  s,
+						timeout: agentSignTimeout,
+					})
+				}
+				authMethods = append(authMethods, ssh.PublicKeys(wrapped...))
+			} else if sErr != nil {
+				fmt.Fprintf(os.Stderr, "[DEBUG] agent.Signers error: %v\n", sErr)
+			}
 		}
 	}
 
@@ -107,10 +152,29 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 	config.Auth = authMethods
 
 	addr := fmt.Sprintf("%s:%d", sshConfig.Host, sshConfig.Port)
-	fmt.Fprintf(os.Stderr, "[DEBUG] dialing %s (auth=%d)...\n", addr, len(authMethods))
-	client, err := ssh.Dial("tcp", addr, config)
+	fmt.Fprintf(os.Stderr, "[DEBUG] dialing %s (auth=%d, retries=%d)...\n",
+		addr, len(authMethods), dialRetries)
+
+	var (
+		client *ssh.Client
+		err    error
+	)
+	for attempt := 1; attempt <= dialRetries; attempt++ {
+		client, err = ssh.Dial("tcp", addr, config)
+		if err == nil {
+			if attempt > 1 {
+				fmt.Fprintf(os.Stderr, "[DEBUG] ssh dial succeeded on attempt %d\n", attempt)
+			}
+			break
+		}
+		fmt.Fprintf(os.Stderr, "[DEBUG] ssh dial attempt %d/%d failed: %v\n",
+			attempt, dialRetries, err)
+		if attempt < dialRetries {
+			time.Sleep(dialRetryDelay)
+		}
+	}
 	if err != nil {
-		return fmt.Errorf("SSH dial failed: %w", err)
+		return fmt.Errorf("SSH dial failed after %d attempts: %w", dialRetries, err)
 	}
 	fmt.Fprintf(os.Stderr, "[DEBUG] ssh dial OK\n")
 	p.client = client
@@ -502,4 +566,36 @@ func (p *Protocol) ReadData() ([]byte, error) {
 		return nil, fmt.Errorf("expected 'd', got %c", tag)
 	}
 	return data, nil
+}
+
+// agentSignerWithTimeout 包装 ssh.Signer，给 Sign 调用添加超时。
+// golang.org/x/crypto/ssh/agent 默认 Sign 超时只有 5 秒，
+// 硬件密钥（如 YubiKey）需要用户输入 PIN 或触摸时远远不够。
+type agentSignerWithTimeout struct {
+	signer  ssh.Signer
+	timeout time.Duration
+}
+
+func (s *agentSignerWithTimeout) PublicKey() ssh.PublicKey {
+	return s.signer.PublicKey()
+}
+
+func (s *agentSignerWithTimeout) Sign(rand io.Reader, data []byte) (*ssh.Signature, error) {
+	type signResult struct {
+		sig *ssh.Signature
+		err error
+	}
+	ch := make(chan signResult, 1)
+	go func() {
+		sig, err := s.signer.Sign(rand, data)
+		ch <- signResult{sig, err}
+	}()
+	timer := time.NewTimer(s.timeout)
+	defer timer.Stop()
+	select {
+	case res := <-ch:
+		return res.sig, res.err
+	case <-timer.C:
+		return nil, fmt.Errorf("ssh-agent sign timeout after %v", s.timeout)
+	}
 }

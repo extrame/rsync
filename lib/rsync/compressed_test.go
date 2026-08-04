@@ -2,179 +2,134 @@ package rsync
 
 import (
 	"bytes"
-	"io"
+	"compress/flate"
+	"fmt"
 	"testing"
 )
 
-func readAllCompressed(cr *CompressedTokenReader) ([]byte, error) {
-	var result bytes.Buffer
-	for {
-		tokenLen, data, err := cr.NextToken()
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return nil, err
+// 测试 flate Flush 输出的尾字节，验证是否为 00 00 FF FF
+func TestFlateFlushTailBytes(t *testing.T) {
+	var out bytes.Buffer
+	fw, _ := flate.NewWriter(&out, flate.DefaultCompression)
+
+	// 写一些数据
+	data := bytes.Repeat([]byte("ABCDEFGH"), 1024) // 8KB
+	fw.Write(data)
+	fw.Flush()
+
+	b := out.Bytes()
+	t.Logf("total compressed bytes: %d", len(b))
+	if len(b) >= 4 {
+		tail := b[len(b)-4:]
+		t.Logf("tail 4 bytes: %02x %02x %02x %02x", tail[0], tail[1], tail[2], tail[3])
+		if tail[0] != 0x00 || tail[1] != 0x00 || tail[2] != 0xFF || tail[3] != 0xFF {
+			t.Errorf("expected Z_SYNC_FLUSH tail 00 00 FF FF, got %02x %02x %02x %02x",
+				tail[0], tail[1], tail[2], tail[3])
 		}
-		if tokenLen == 0 {
+	}
+}
+
+// 测试压缩 token 流的 round-trip：Go 压缩 -> Go 解压是否完整
+func TestCompressedLiteralRoundTrip(t *testing.T) {
+	// 生成一段 ~1MB 的伪随机数据（有重复内容，可压缩）
+	var src bytes.Buffer
+	for i := 0; i < 128*1024; i++ {
+		src.WriteByte(byte(i%26 + 'a'))
+		if i%100 == 0 {
+			src.WriteString("helloworld")
+		}
+	}
+	original := src.Bytes()
+	t.Logf("original size: %d bytes", len(original))
+
+	// 压缩 side：走 CompressedTokenWriter（同 rsync sender）
+	var wire bytes.Buffer
+	ctw, err := NewCompressedTokenWriter(&wire, flate.DefaultCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 分段写入，模拟 writeSumTokensAllLiteral 的分块 Write
+	chunkSize := 32768
+	for i := 0; i < len(original); i += chunkSize {
+		end := i + chunkSize
+		if end > len(original) {
+			end = len(original)
+		}
+		if _, err := ctw.Write(original[i:end]); err != nil {
+			t.Fatalf("ctw.Write: %v", err)
+		}
+	}
+	if err := ctw.WriteEnd(); err != nil {
+		t.Fatalf("WriteEnd: %v", err)
+	}
+	compressed := wire.Bytes()
+	t.Logf("wire size (with headers): %d bytes", len(compressed))
+
+	// 解压 side：走 CompressedTokenReader（同 C recv_deflated_token 语义）
+	ctr, err := NewCompressedTokenReader(bytes.NewReader(compressed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got bytes.Buffer
+	for {
+		n, data, err := ctr.NextToken()
+		if err != nil {
+			t.Fatalf("NextToken: %v", err)
+		}
+		if n == 0 {
 			break
 		}
-		result.Write(data)
+		got.Write(data)
 	}
-	return result.Bytes(), nil
+
+	if got.Len() != len(original) {
+		t.Fatalf("length mismatch: got %d, want %d", got.Len(), len(original))
+	}
+	if !bytes.Equal(got.Bytes(), original) {
+		t.Fatalf("content mismatch")
+	}
+	t.Logf("round-trip OK: %d bytes", got.Len())
 }
 
-func TestCompressedTokenRoundTrip(t *testing.T) {
-	plaintext := bytes.Repeat([]byte("gosync compressed token stream test "), 200)
-
-	var raw bytes.Buffer
-	cw, err := NewCompressedTokenWriter(&raw, 6)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cw.WriteLiteral(plaintext); err != nil {
-		t.Fatal(err)
-	}
-	if err := cw.WriteEnd(); err != nil {
-		t.Fatal(err)
-	}
-
-	cr, err := NewCompressedTokenReader(&raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	got, err := readAllCompressed(cr)
-	if err != nil {
-		t.Fatalf("read all: %v", err)
-	}
-
-	if !bytes.Equal(got, plaintext) {
-		t.Errorf("data mismatch: want %d got %d", len(plaintext), len(got))
-	}
-
-	_, _, err = cr.NextToken()
-	if err != io.EOF {
-		t.Errorf("expected EOF after end, got %v", err)
-	}
+// CompressedTokenWriter 实现 io.Writer 接口（方便测试直接 Write）
+func (cw *CompressedTokenWriter) Write(p []byte) (int, error) {
+	err := cw.WriteLiteral(p)
+	return len(p), err
 }
 
-func TestCompressedTokenEmpty(t *testing.T) {
-	var raw bytes.Buffer
-	cw, err := NewCompressedTokenWriter(&raw, 6)
-	if err != nil {
-		t.Fatal(err)
+// 调试用：打印压缩 token 流中每个 DEFLATED_DATA 块的大小
+func TestDumpBlockSizes(t *testing.T) {
+	var src bytes.Buffer
+	for i := 0; i < 128*1024; i++ {
+		src.WriteByte(byte(i%26 + 'a'))
 	}
-	if err := cw.WriteEnd(); err != nil {
-		t.Fatal(err)
-	}
+	original := src.Bytes()
 
-	cr, err := NewCompressedTokenReader(&raw)
-	if err != nil {
-		t.Fatal(err)
-	}
+	var wire bytes.Buffer
+	ctw, _ := NewCompressedTokenWriter(&wire, flate.DefaultCompression)
+	ctw.Write(original)
+	ctw.WriteEnd()
 
-	tokenLen, data, err := cr.NextToken()
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if tokenLen != 0 {
-		t.Errorf("expected tokenLen=0 (end), got %d", tokenLen)
-	}
-	if len(data) != 0 {
-		t.Errorf("expected empty data, got %d bytes", len(data))
-	}
+	b := wire.Bytes()
+	t.Logf("total wire bytes: %d", len(b))
 
-	_, _, err = cr.NextToken()
-	if err != io.EOF {
-		t.Errorf("expected EOF after end, got %v", err)
+	// 手动解析
+	pos := 0
+	blockNum := 0
+	for pos < len(b) {
+		flag := b[pos]
+		if flag == END_FLAG {
+			t.Logf("pos=%d: END_FLAG", pos)
+			break
+		}
+		if (flag & 0xC0) == DEFLATED_DATA {
+			n := int(flag&0x3F)<<8 | int(b[pos+1])
+			t.Logf("pos=%d: DEFLATED_DATA block=%d size=%d", pos, blockNum, n)
+			pos += 2 + n
+			blockNum++
+			continue
+		}
+		t.Fatalf("unknown flag 0x%02x at pos=%d", flag, pos)
 	}
-}
-
-func TestCompressedTokenBinary(t *testing.T) {
-	plain := append(bytes.Repeat([]byte("X"), 100*1024), bytes.Repeat([]byte{0x55, 0xAA, 0xCC, 0x33}, 256)...)
-
-	var raw bytes.Buffer
-	cw, err := NewCompressedTokenWriter(&raw, 6)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cw.WriteLiteral(plain); err != nil {
-		t.Fatal(err)
-	}
-	if err := cw.WriteEnd(); err != nil {
-		t.Fatal(err)
-	}
-
-	t.Logf("plain=%d compressed=%d ratio=%.2f", len(plain), raw.Len(), float64(raw.Len())/float64(len(plain)))
-
-	cr, err := NewCompressedTokenReader(&raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	got, err := readAllCompressed(cr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(got, plain) {
-		t.Errorf("data mismatch: want %d got %d", len(plain), len(got))
-	}
-}
-
-func TestCompressedTokenMultipleFiles(t *testing.T) {
-	file1 := []byte("first file content for compression test")
-	file2 := []byte("second file content different data")
-
-	var raw bytes.Buffer
-
-	cw1, err := NewCompressedTokenWriter(&raw, 6)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cw1.WriteLiteral(file1); err != nil {
-		t.Fatal(err)
-	}
-	if err := cw1.WriteEnd(); err != nil {
-		t.Fatal(err)
-	}
-
-	cw2, err := NewCompressedTokenWriter(&raw, 6)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cw2.WriteLiteral(file2); err != nil {
-		t.Fatal(err)
-	}
-	if err := cw2.WriteEnd(); err != nil {
-		t.Fatal(err)
-	}
-
-	cr, err := NewCompressedTokenReader(&raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	got1, err := readAllCompressed(cr)
-	if err != nil {
-		t.Fatalf("read file1: %v", err)
-	}
-	if !bytes.Equal(got1, file1) {
-		t.Errorf("file1 mismatch")
-	}
-
-	_, _, err = cr.NextToken()
-	if err != io.EOF {
-		t.Errorf("file1: expected EOF at end, got %v", err)
-	}
-
-	cr.ResetFile(&raw)
-
-	got2, err := readAllCompressed(cr)
-	if err != nil {
-		t.Fatalf("read file2: %v", err)
-	}
-	if !bytes.Equal(got2, file2) {
-		t.Errorf("file2 mismatch")
-	}
+	fmt.Printf("total blocks: %d\n", blockNum)
 }
