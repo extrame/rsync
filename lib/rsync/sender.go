@@ -474,6 +474,7 @@ func (s *Sender) sendFileChecksum(data []byte) error {
 	md5Hash := md5.New()
 	md5Hash.Write(data)
 	fileSum := md5Hash.Sum(nil)
+	fmt.Fprintf(os.Stderr, "[SEND] file checksum (MD5 %d bytes): %x...\n", len(fileSum), fileSum[:8])
 	_, err := WriteMultiplexed(s.writer, fileSum)
 	return err
 }
@@ -487,6 +488,8 @@ func (s *Sender) sendFileChecksum(data []byte) error {
 func (s *Sender) writeSumTokensAllLiteral(data []byte) error {
 	const CHUNK_SIZE = 32 * 1024 // 32768, must match C rsync's CHUNK_SIZE
 	pos := 0
+
+	fmt.Fprintf(os.Stderr, "[SEND] writeSumTokensAllLiteral: len(data)=%d compressLevel=%d\n", len(data), s.compressLevel)
 
 	if s.compressLevel > 0 {
 		// 压缩模式：使用 CompressedTokenWriter
@@ -515,6 +518,7 @@ func (s *Sender) writeSumTokensAllLiteral(data []byte) error {
 		}
 	} else {
 		// 非压缩模式：使用 write_int 格式
+		fmt.Fprintf(os.Stderr, "[SEND] NON-COMPRESSED path (compressLevel=%d)\n", s.compressLevel)
 		for pos < len(data) {
 			n := CHUNK_SIZE
 			if pos+n > len(data) {

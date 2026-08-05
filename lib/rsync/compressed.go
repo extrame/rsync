@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 )
 
 // rsync 压缩 token 流的协议常量（对应 token.c）
@@ -117,6 +118,7 @@ func (cw *CompressedTokenWriter) WriteEnd() error {
 		return err
 	}
 	// 写 END_FLAG
+	fmt.Fprintf(os.Stderr, "[DEFLATE] writing END_FLAG\n")
 	_, err := cw.inner.Write([]byte{END_FLAG})
 	return err
 }
@@ -126,15 +128,20 @@ func (cw *CompressedTokenWriter) WriteEnd() error {
 func (cw *CompressedTokenWriter) drainOutputBlocks(isFinal bool) error {
 	compressed := cw.outBuf.Bytes()
 	if len(compressed) == 0 {
+		fmt.Fprintf(os.Stderr, "[DEFLATE] drainOutputBlocks(isFinal=%v): outBuf empty\n", isFinal)
 		return nil
 	}
+	origLen := len(compressed)
 	if isFinal {
 		if len(compressed) < 4 {
 			return errors.New("compressed block too short to strip sync flush tail")
 		}
 		compressed = compressed[:len(compressed)-4]
 	}
+	fmt.Fprintf(os.Stderr, "[DEFLATE] drainOutputBlocks(isFinal=%v): outBuf=%d bytes, after strip=%d bytes\n",
+		isFinal, origLen, len(compressed))
 
+	blockNum := 0
 	for len(compressed) > 0 {
 		n := len(compressed)
 		if n > MAX_DATA_CNT {
@@ -146,10 +153,13 @@ func (cw *CompressedTokenWriter) drainOutputBlocks(isFinal bool) error {
 		buf := make([]byte, 2+n)
 		copy(buf[0:2], hdr)
 		copy(buf[2:], compressed[:n])
+		fmt.Fprintf(os.Stderr, "[DEFLATE] writing DEFLATED_DATA block=%d size=%d flag=0x%02x\n",
+			blockNum, n, hdr[0])
 		if _, err := cw.inner.Write(buf); err != nil {
 			return err
 		}
 		compressed = compressed[n:]
+		blockNum++
 	}
 	cw.outBuf.Reset()
 	return nil
