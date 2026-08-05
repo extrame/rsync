@@ -1314,8 +1314,11 @@ func (s *Sender) SendFiles(srcDir string) error {
 	}
 
 	// 4. NDX 循环（NDX 由 server 端 generator 写入，sender 读取并转发给 receiver）
-	// SendFileList 先发 "." 目录（ndx=0），然后发 files[0]（ndx=1）...
-	// 所以 server 返回的 NDX 从 1 开始，files 数组索引 = ndx - 1。
+	// SendFileList 先发 "." 目录（flist[0]），然后发 files[0]（flist[1]）...
+	// 非 inc_recurse 时 server flist 的 ndx_start=0：
+	//   ndx=0     → "." 根目录（远程目录不存在时 server 会发报告条目，iflags=ITEM_LOCAL_CHANGE 等，
+	//               不带 sum_head）
+	//   ndx>=1    → files[ndx-1]
 	for {
 		ndx, err := s.ReadNdx()
 		if err != nil {
@@ -1338,41 +1341,56 @@ func (s *Sender) SendFiles(srcDir string) error {
 			return fmt.Errorf("unexpected negative ndx=%d", ndx)
 		}
 
-		fileIdx := int(ndx) - 1
-		if fileIdx < 0 || fileIdx >= len(files) {
-			return fmt.Errorf("ndx %d out of range (expected 1..%d)", ndx, len(files))
+		// ndx=0 是 "." 根目录（无对应 files 条目）；ndx>=1 对应 files[ndx-1]
+		var file *FileToSend
+		if ndx >= 1 {
+			fileIdx := int(ndx) - 1
+			if fileIdx >= len(files) {
+				return fmt.Errorf("ndx %d out of range (expected 1..%d)", ndx, len(files))
+			}
+			f := files[fileIdx]
+			file = &f
 		}
-		file := files[fileIdx]
 
 		// 4a. 读 iflags（protocol >= 29 时 generator 在 NDX 之后写 iflags）
 		var iflags uint16
 		if s.proto >= 29 {
 			iflags, err = s.ReadIflags()
 			if err != nil {
-				return fmt.Errorf("read iflags for %s: %w", file.Name, err)
+				return fmt.Errorf("read iflags: %w", err)
 			}
-			fmt.Fprintf(os.Stderr, "[SEND] got iflags=0x%04X for %s\n", iflags, file.Name)
 		}
 
-		// 4b. 读 sum_head（count==0 也必须读 4 个 int32）
-		meta, err := s.ReadBlockMetadata()
-		if err != nil {
-			return fmt.Errorf("read block metadata for %s: %w", file.Name, err)
+		// 4b. 仅 ITEM_TRANSFER 时读 sum_head（与 C sender.c 一致：
+		// 非 ITEM_TRANSFER 的条目（目录、属性更新等）generator 不写 sum_head，
+		// 读了会导致后续 NDX 流错位）
+		var meta *BlockMetadata
+		if iflags&ITEM_TRANSFER != 0 {
+			meta, err = s.ReadBlockMetadata()
+			if err != nil {
+				return fmt.Errorf("read block metadata: %w", err)
+			}
 		}
-		fmt.Fprintf(os.Stderr, "[SEND] got meta: count=%d blength=%d s2length=%d remainder=%d\n",
-			meta.Count, meta.BlockLength, meta.S2Length, meta.Remainder)
 
 		// 4c. 转发 NDX+iflags+sum_head 给 receiver（multiplexed MSG_DATA 帧）
 		// receiver 端的 read_ndx/read_shortint/read_sum_head 必须读到这些数据。
+		// meta 为 nil（非 ITEM_TRANSFER）时不写 sum_head。
 		if err := s.ForwardToReceiver(ndx, iflags, meta); err != nil {
-			return fmt.Errorf("forward to receiver for %s: %w", file.Name, err)
+			name := ""
+			if file != nil {
+				name = file.Name
+			}
+			return fmt.Errorf("forward to receiver for %s: %w", name, err)
 		}
 		if err := s.Flush(); err != nil {
-			return fmt.Errorf("flush after forward for %s: %w", file.Name, err)
+			return fmt.Errorf("flush after forward: %w", err)
 		}
 
-		// 4d. 仅当 iflags 含 ITEM_TRANSFER 时发送 token；否则（目录、空文件等）跳过
+		// 4d. 仅当 iflags 含 ITEM_TRANSFER 时发送 token
 		if iflags&ITEM_TRANSFER != 0 {
+			if file == nil {
+				return fmt.Errorf("ndx %d has ITEM_TRANSFER but no matching local file", ndx)
+			}
 			if err := s.SendTokens(meta, file.Data); err != nil {
 				return fmt.Errorf("send tokens for %s: %w", file.Name, err)
 			}
@@ -1382,7 +1400,12 @@ func (s *Sender) SendFiles(srcDir string) error {
 			fmt.Fprintf(os.Stderr, "[SEND] sent tokens for %s (%d bytes)\n",
 				file.Name, len(file.Data))
 		} else {
-			fmt.Fprintf(os.Stderr, "[SEND] skip transfer for %s (no ITEM_TRANSFER)\n", file.Name)
+			name := ""
+			if file != nil {
+				name = file.Name
+			}
+			fmt.Fprintf(os.Stderr, "[SEND] no transfer for ndx=%d (%s, iflags=0x%04X)\n",
+				ndx, name, iflags)
 		}
 	}
 
