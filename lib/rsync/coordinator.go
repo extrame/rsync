@@ -1,8 +1,6 @@
 package rsync
 
 import (
-	"bytes"
-	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -157,191 +155,52 @@ func (sc *SyncCoordinator) SyncFile(localPath, remoteName string) error {
 	return nil
 }
 
+// SyncAllFiles 完整复用 Sender.SendFiles() 高层入口。
+//
+// 这是与生产 main.go SSH 模式和 cgo 测试模式走同一份代码路径的关键：
+// 不在 coordinator 层重新编排 NDX 循环、转发、压缩等协议步骤，避免与
+// Sender.SendFiles() 产生偏差。
+//
+// 数据流（client sender push → server receiver）：
+//   server generator (fork in --server) → mplex → client sender (ReadNdx/ReadIflags/ReadBlockMetadata)
+//   client sender (ForwardToReceiver + SendTokens) → SSH stdin → server receiver
+//
+// server 端的标准 rsync --server 二进制会 fork generator + receiver，
+// generator 通过 mplex 发 NDX+iflags+sum_head 给 client sender，
+// sender 转发给同在 server 端的 receiver，receiver 完成后回 NDX_DONE。
+//
+// SendFiles() 完成后启动 drain goroutine 消费 server 收尾消息（MSG_STATS 等）
+// 到 EOF，避免 SSH 窗口满导致双向死锁。drain 必须在 SendFiles 之后启动，
+// 避免与 sender.mplex 并发读同一 reader。
 func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 	fmt.Fprintf(os.Stderr, "[COORD] SyncAllFiles start: %s\n", localPath)
-	files, err := sc.collectFilesToSend(localPath)
-	if err != nil {
-		return err
+
+	// 统一入口：直接调用 Sender.SendFiles()，与 cgo 测试路径完全一致
+	if err := sc.sender.SendFiles(localPath); err != nil {
+		return fmt.Errorf("send files: %w", err)
 	}
 
-	sc.stats.FilesScanned = len(files)
-	fmt.Fprintf(os.Stderr, "[COORD] collected %d files\n", len(files))
-
-	// 1. 发送 filter rules（单向：sender 发送，receiver 接收）
-	fmt.Fprintf(os.Stderr, "[COORD] sending filter rules...\n")
-	if err := sc.sender.SendFilterRules(); err != nil {
-		return fmt.Errorf("send filter rules: %w", err)
-	}
-	fmt.Fprintf(os.Stderr, "[COORD] filter rules sent\n")
-
-	// 2. 发送 file list
-	fmt.Fprintf(os.Stderr, "[COORD] sending file list...\n")
-	if err := sc.sender.SendFileList(files); err != nil {
-		return fmt.Errorf("send file list: %w", err)
-	}
-	fmt.Fprintf(os.Stderr, "[COORD] file list sent\n")
-
-	// 3. 设置内部 generator→sender 通道 + 启动 drain goroutine。
-	//
-	// 数据流方向（client sender push → server receiver）：
-	//   client genBuf(NDX/iflags/sum_head) → client sender → SSH stdin → server receiver
-	//   server receiver (MSG_INFO/STATS/校验和等 mplex) → SSH stdout → drain goroutine (丢弃)
-	//
-	// 关键：sender 的 mplex 用于读取内部 genBuf（模拟 generator→sender pipe），
-	// server SSH stdout 必须由独立的 drain goroutine 持续消费，否则当 server 往 client
-	// 回传消息填满 SSH 窗口时，client→server 方向的 token 写入也会阻塞（双向死锁）。
-	var genBuf bytes.Buffer
-	genMplexR := NewMultiplexedReader(&genBuf)
-	serverReader := sc.sender.ReplaceMplex(genMplexR) // 返回旧的 SSH stdout reader
-	sc.sender.EnableRawLog()
-
-	// 启动 drain goroutine：持续消费 server→client 的所有 mplex 消息直到 EOF。
-	//
-	// 关键：MultiplexedReader 不是并发安全的，只能有一个 goroutine 调用 Read。
-	// 所以 drain goroutine 独占 serverMplex，主协程不直接读它。
-	// drain goroutine 读到 EOF（server 关闭连接）或错误时退出。
-	// 主协程通过 drainExited channel 等待 drain 完成（带超时兜底）。
+	// SendFiles 完成后，drain server 剩余消息到 EOF。
+	// sender.mplex 在 SendFiles 内部已经消费了所有 NDX/iflags/sum_head/tokens 流，
+	// 但 server 可能在 NDX_DONE 之后还会发 MSG_STATS / MSG_INFO 等收尾消息，
+	// 不读会让 server 阻塞在写（SSH 窗口满 → 双向死锁）。
+	fmt.Fprintf(os.Stderr, "[COORD] draining server trailing messages...\n")
 	drainExited := make(chan struct{})
-	serverMplex := NewMultiplexedReader(serverReader)
 	go func() {
 		defer close(drainExited)
 		buf := make([]byte, 32768)
 		for {
-			n, err := serverMplex.Read(buf)
+			n, err := sc.protocol.GetReader().Read(buf)
 			if n > 0 {
 				fmt.Fprintf(os.Stderr, "[COORD_DRAIN] %d bytes from server\n", n)
 			}
 			if err != nil {
-				// EOF 或错误，安静退出
 				fmt.Fprintf(os.Stderr, "[COORD_DRAIN] exit: %v\n", err)
 				return
 			}
 		}
 	}()
 
-	// 辅助函数：把 NDX 写入 generator 缓冲区（mplex 包装）
-	genWriteNdx := func(ndx int32) error {
-		ndxBytes := EncodeNdx(ndx, sc.sender.PrevNdxPositive(), sc.sender.PrevNdxNegative(), sc.sender.Protocol() >= 30)
-		return WriteMultiplexedToBuffer(&genBuf, ndxBytes)
-	}
-
-	for ndxIdx, file := range files {
-		ndx := int32(ndxIdx + 1) // NDX 从 1 开始（0 是 "."）
-
-		// generator 端的 whole-file 模式：count=0 表示不要做增量同步，
-		// 整个文件作为 literal 发送给 receiver。
-		// 目录或空文件：sum_head 全部为 0（和 C generator 一致）
-		// 普通文件：count=0, blength=blockSize, s2len=16
-		var meta *BlockMetadata
-		if file.Mode&0170000 == 0040000 || file.Size == 0 { // directory or empty file
-			meta = &BlockMetadata{
-				Count:       0,
-				BlockLength: 0,
-				S2Length:    0,
-				Remainder:   0,
-			}
-		} else {
-			meta = &BlockMetadata{
-				Count:       0,
-				BlockLength: int32(sc.sender.BlockSize()),
-				S2Length:    16,
-				Remainder:   0,
-			}
-		}
-
-		// iflags 计算（与 C generator itemize 输出一致）：
-		//   本地 push 模式下文件都是 "新" 的（目标端不存在），所以：
-		//     目录:          0x2000  ITEM_IS_NEW (不需要 transfer)
-		//     普通文件/链接: 0xA000  ITEM_IS_NEW | ITEM_TRANSFER
-		var iflags uint16
-		if file.Mode&0170000 == 0040000 { // directory (S_IFDIR)
-			iflags = ITEM_IS_NEW
-		} else {
-			iflags = ITEM_IS_NEW | ITEM_TRANSFER
-		}
-
-		// 1. generator 写入 NDX
-		if err := genWriteNdx(ndx); err != nil {
-			return fmt.Errorf("generator write for %s: %w", file.Name, err)
-		}
-
-		// 2. sender 从 generator buffer 读 NDX
-		readNdx, err := sc.sender.ReadNdx()
-		if err != nil {
-			return fmt.Errorf("read ndx for %s: %w", file.Name, err)
-		}
-		if readNdx != ndx {
-			return fmt.Errorf("ndx mismatch: generated=%d read=%d", ndx, readNdx)
-		}
-		fmt.Fprintf(os.Stderr, "[COORD] ndx=%d file=%s size=%d iflags=0x%04X\n",
-			ndx, file.Name, len(file.Data), iflags)
-
-		// 3. 转发 NDX 给 receiver
-		if err := sc.sender.ForwardNdx(readNdx); err != nil {
-			return fmt.Errorf("forward ndx for %s: %w", file.Name, err)
-		}
-
-		// 4. 转发 iflags 给 receiver（protocol >= 29）
-		if sc.sender.Protocol() >= 29 {
-			if err := sc.sender.ForwardIflags(iflags); err != nil {
-				return fmt.Errorf("forward iflags for %s: %w", file.Name, err)
-			}
-		}
-
-		// 5. 转发 sum_head 给 receiver（count=0 表示整个文件作为 literal）
-		if err := sc.sender.ForwardSumHead(meta); err != nil {
-			return fmt.Errorf("forward sum_head for %s: %w", file.Name, err)
-		}
-
-		// 6. 发送 token
-		needTransfer := iflags&ITEM_TRANSFER != 0
-		if needTransfer {
-			fmt.Fprintf(os.Stderr, "[COORD] sending tokens for %s (size=%d)...\n", file.Name, len(file.Data))
-			if err := sc.sender.SendTokens(meta, file.Data); err != nil {
-				return fmt.Errorf("send tokens for %s: %w", file.Name, err)
-			}
-		} else {
-			fmt.Fprintf(os.Stderr, "[COORD] skip transfer for %s (no ITEM_TRANSFER)\n", file.Name)
-		}
-
-		// 7. Flush 确保数据真正发送到 server
-		if err := sc.sender.Flush(); err != nil {
-			return fmt.Errorf("flush after tokens for %s: %w", file.Name, err)
-		}
-
-		sc.stats.FilesCopied++
-		sc.stats.TotalSize += int64(len(file.Data))
-		sc.stats.BytesCopied += int64(len(file.Data))
-	}
-
-	// 8. 发送 NDX_DONE（内部 genBuf + 转发给 receiver）
-	if err := WriteMultiplexedToBuffer(&genBuf, []byte{0}); err != nil {
-		return fmt.Errorf("write NDX_DONE: %w", err)
-	}
-	ndxDone, err := sc.sender.ReadNdx()
-	if err != nil {
-		return fmt.Errorf("read NDX_DONE: %w", err)
-	}
-	if ndxDone != NDX_DONE {
-		return fmt.Errorf("expected NDX_DONE, got %d", ndxDone)
-	}
-	if err := sc.sender.ForwardNdx(ndxDone); err != nil {
-		return fmt.Errorf("forward NDX_DONE: %w", err)
-	}
-	if err := sc.sender.Flush(); err != nil {
-		return fmt.Errorf("flush NDX_DONE: %w", err)
-	}
-	fmt.Fprintf(os.Stderr, "[COORD] NDX_DONE forwarded\n")
-
-	// 9. 关闭压缩流
-	if err := sc.sender.FinishCompression(); err != nil {
-		return fmt.Errorf("finish compression: %w", err)
-	}
-
-	// 10. 等 drain goroutine 读到 EOF 退出（server 关闭连接）。
-	// drain goroutine 独占 serverMplex，主协程不直接读，避免并发不安全。
-	// 超时 30s 兜底，防止 server 不关闭连接时永久卡住。
-	fmt.Fprintf(os.Stderr, "[COORD] waiting for server to close connection...\n")
 	select {
 	case <-drainExited:
 		fmt.Fprintf(os.Stderr, "[COORD] drain exited, server connection closed\n")
@@ -350,17 +209,6 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 	}
 
 	fmt.Fprintf(os.Stderr, "[COORD] all done\n")
-
-	return nil
-}
-
-// WriteMultiplexedToBuffer 把 mplex 帧写入 bytes.Buffer（不阻塞）
-func WriteMultiplexedToBuffer(buf *bytes.Buffer, data []byte) error {
-	tag := uint32(len(data)&0xFFFFFF) | uint32((MPLEX_BASE+MSG_DATA)<<24)
-	var tagBytes [4]byte
-	binary.LittleEndian.PutUint32(tagBytes[:], tag)
-	buf.Write(tagBytes[:])
-	buf.Write(data)
 	return nil
 }
 

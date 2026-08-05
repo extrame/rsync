@@ -512,22 +512,40 @@ func (m *MultiplexedReader) ReadVarlong(minBytes int) (int64, error) {
 
 // WriteMultiplexed 用 multiplexed 格式发送数据
 // tag = (length & 0xFFFFFF) | ((MPLEX_BASE + MSG_DATA) << 24)
+// WriteMultiplexed 写入一个 multiplexed MSG_DATA 帧：[4 字节 LE tag][data]
+//
+// 关键：tag 和 data 必须合并成单次 Write 调用，避免底层 io.Writer
+// （如 cgo bridge 的 RsyncServer.Write）两次独立 write 导致：
+//  1. 部分写入（write 返回 n < len）时丢失字节——WriteMultiplexed 不重试
+//  2. pipe 两次 write 之间被其他 writer 插入，造成字节流交错
+//
+// 合并后单次 Write 让 cgo 的 write() 一次性把 tag+data 写入 pipe，
+// 保证 mplex 帧字节连续，server 端 mplex parser 不会错位。
 func WriteMultiplexed(w io.Writer, data []byte) (int, error) {
 	tag := uint32(len(data)&0xFFFFFF) | uint32((MPLEX_BASE+MSG_DATA)<<24)
-	tagBytes := make([]byte, 4)
-	binary.LittleEndian.PutUint32(tagBytes, tag)
 
-	n1, err := w.Write(tagBytes)
+	// 合并 tag + data 到单个 buffer，一次性 Write
+	buf := make([]byte, 4+len(data))
+	binary.LittleEndian.PutUint32(buf[:4], tag)
+	copy(buf[4:], data)
+
+	// 调试：打印实际写入的字节（前 32 字节）
+	fmt.Fprintf(os.Stderr, "[MPLEX_WRITE] len(data)=%d cap(data)=%d len(buf)=%d tag=0x%08X\n",
+		len(data), cap(data), len(buf), tag)
+	if len(buf) <= 32 {
+		fmt.Fprintf(os.Stderr, "[MPLEX_WRITE] buf=%x\n", buf)
+	} else {
+		fmt.Fprintf(os.Stderr, "[MPLEX_WRITE] head=%x...\n", buf[:32])
+	}
+
+	n, err := w.Write(buf)
 	if err != nil {
-		return n1, err
+		return n, err
 	}
-
-	if len(data) > 0 {
-		n2, err := w.Write(data)
-		return n1 + n2, err
+	if n != len(buf) {
+		fmt.Fprintf(os.Stderr, "[MPLEX_WRITE] PARTIAL WRITE: wrote %d/%d bytes\n", n, len(buf))
 	}
-
-	return n1, nil
+	return n, nil
 }
 
 // WriteVarintRaw 直接向 io.Writer 写入 varint（不经过 MultiplexedWriter）

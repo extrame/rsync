@@ -2,8 +2,8 @@
 package cgo_rsync
 
 /*
-#cgo CFLAGS: -I/Users/liuming/workspace/rsync
-#cgo LDFLAGS: -L/Users/liuming/workspace/rsync -lrsync -liconv -lcrypto -lz
+#cgo CFLAGS: -I/Users/liuming/workspace/Other/rsync
+#cgo LDFLAGS: -L/Users/liuming/workspace/Other/rsync -lrsync -liconv -L/opt/homebrew/opt/openssl@3/lib -lcrypto -lz
 
 #include <stdio.h>
 #include <stdint.h>
@@ -47,6 +47,20 @@ void rsync_set_native_available(int v) {
     native_available = v;
 }
 
+// 在 fork 后的子进程里重置所有信号处理器为 SIG_DFL 并清空信号掩码。
+// 这是必须的：cgo 进程的 Go runtime 注册了一堆信号处理器，fork 后
+// 子进程继承了这些处理器但 Go runtime 自身状态不一致，一旦收到任何
+// 信号（例如 SIGUSR2/SIGCHLD/SIGPIPE），就会抛
+// "signal_recv: inconsistent state" 导致进程崩溃。
+static void reset_all_signals_for_child(void) {
+    for (int sig = 1; sig < 32; sig++) {
+        signal(sig, SIG_DFL);
+    }
+    sigset_t set;
+    sigemptyset(&set);
+    sigprocmask(SIG_SETMASK, &set, NULL);
+}
+
 // 启动rsync --server子进程
 int rsync_server_start(const char *path, int is_sender) {
     fprintf(stderr, "[C] starting rsync --server for path: %s, is_sender=%d\n", path, is_sender);
@@ -58,6 +72,8 @@ int rsync_server_start(const char *path, int is_sender) {
     if (child_pid < 0) { perror("[C] fork failed"); return -1; }
 
     if (child_pid == 0) {
+        // child: 在任何其他代码前重置信号处理器（避免 Go runtime 干扰）
+        reset_all_signals_for_child();
         // child: rsync --server
         close(to_child[1]);
         close(from_child[0]);
@@ -103,6 +119,8 @@ int rsync_server_start_native(const char *path, int is_sender, int compress_leve
     if (child_pid < 0) { perror("[C] fork failed"); return -1; }
 
     if (child_pid == 0) {
+            // child: 在任何其他代码前重置信号处理器（避免 Go runtime 干扰）
+            reset_all_signals_for_child();
             // child: directly call rsync C library start_server
             close(to_child[1]);
             close(from_child[0]);
