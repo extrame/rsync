@@ -354,6 +354,7 @@ func (s *Sender) SendTokens(meta *BlockMetadata, localData []byte) error {
 	}
 
 	blockSize := int(meta.BlockLength)
+	s2len := int(meta.S2Length)
 	var literalBuffer []byte
 
 	weakSumMap := make(map[uint32][]int)
@@ -371,12 +372,25 @@ func (s *Sender) SendTokens(meta *BlockMetadata, localData []byte) error {
 		}
 
 		weak := s.checksummer.WeakChecksum(blockData)
-		strong := s.checksummer.MD4Sum(blockData)
 
 		found := false
 		if indices, ok := weakSumMap[weak]; ok {
+			// 计算 strong checksum，使用 MD5（protocol >= 30 默认）
+			// strong checksum 需要用 checksumSeed 初始化（对应 C 端 sum_init）
+			md5Hash := md5.New()
+			seedBuf := make([]byte, 4)
+			binary.LittleEndian.PutUint32(seedBuf, s.checksumSeed)
+			md5Hash.Write(seedBuf)
+			md5Hash.Write(blockData)
+			strongFull := md5Hash.Sum(nil)
+			// 截断到 s2length 字节与远程比较
+			strongCompare := strongFull
+			if len(strongCompare) > s2len {
+				strongCompare = strongCompare[:s2len]
+			}
+
 			for _, idx := range indices {
-				if bytes.Equal(strong[:], meta.StrongSums[idx]) {
+				if idx < len(meta.StrongSums) && bytes.Equal(strongCompare, meta.StrongSums[idx]) {
 					if len(literalBuffer) > 0 {
 						if err := s.SendToken(len(literalBuffer), literalBuffer, 0); err != nil {
 							return err
@@ -849,8 +863,19 @@ func (s *Sender) SendFileList(files []FileToSend) error {
 	// 只有当 numericIDs 为 false 时才需要发送（numericIDs 模式下 receiver 不读取 id list）
 	// 参考 flist.c:2548-2549 和 uidlist.c:407-414
 	if !s.numericIDs {
+		fmt.Fprintf(os.Stderr, "[FLIST_TRACE] sending id lists (preserveUID=%v, preserveGID=%v)...\n", s.preserveUID, s.preserveGID)
 		if err := s.SendIDLists(); err != nil {
 			return fmt.Errorf("send id lists: %w", err)
+		}
+		fmt.Fprintf(os.Stderr, "[FLIST_TRACE] id lists sent\n")
+	} else {
+		fmt.Fprintf(os.Stderr, "[FLIST_TRACE] skipping id lists (numericIDs)\n")
+	}
+
+	// 确保 id list 数据也发送到 server，否则 server 会阻塞在 recv_id_list
+	if bw, ok := s.writer.(*bufio.Writer); ok {
+		if err := bw.Flush(); err != nil {
+			return fmt.Errorf("flush id lists: %w", err)
 		}
 	}
 
@@ -1137,6 +1162,8 @@ func CollectFilesToSend(srcDir string) ([]FileToSend, error) {
 		if relPath == "." {
 			return nil
 		}
+
+		relPath = filepath.ToSlash(relPath)
 
 		mode := FileModeToUnixMode(info.Mode())
 

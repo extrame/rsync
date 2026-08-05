@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"gitee.com/extrame/rsync/lib/checksum"
@@ -80,19 +79,12 @@ func (fl *FileList) AddEntry(path string, info os.FileInfo, linkTarget string) e
 		entry.LinkTarget = linkTarget
 	} else if info.Mode()&os.ModeDevice != 0 {
 		entry.FileType = FileTypeDevice
-		if sys, ok := info.Sys().(*syscall.Stat_t); ok {
-			entry.Uid = sys.Uid
-			entry.Gid = sys.Gid
-			entry.Rdev = uint64(sys.Rdev)
-		}
+		fillDeviceStat(entry, info)
 	} else {
 		entry.FileType = FileTypeRegular
 	}
 
-	if sys, ok := info.Sys().(*syscall.Stat_t); ok {
-		entry.Uid = sys.Uid
-		entry.Gid = sys.Gid
-	}
+	fillFileStat(entry, info)
 
 	fl.Add(entry)
 	return nil

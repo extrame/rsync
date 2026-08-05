@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 type SyncCoordinator struct {
@@ -45,6 +46,7 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 		sc.sender.compatFlags = sc.protocol.CompatFlags()
 		sc.sender.checksumSeed = sc.protocol.ChecksumSeed()
 		sc.sender.deleteMode = sc.deleteMode
+		sc.sender.SetArchive(sc.archive)
 		if sc.compressLevel > 0 {
 			sc.sender.SetCompressLevel(sc.compressLevel)
 		}
@@ -100,6 +102,8 @@ func (sc *SyncCoordinator) collectFilesToSend(path string) ([]FileToSend, error)
 		if relPath == "." {
 			return nil
 		}
+
+		relPath = filepath.ToSlash(relPath)
 
 		mode := FileModeToUnixMode(info.Mode())
 
@@ -175,29 +179,43 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 	}
 	fmt.Fprintf(os.Stderr, "[COORD] file list sent\n")
 
-	// 3. 等待 receiver 发送的压缩启用通知
-	fmt.Fprintf(os.Stderr, "[COORD] waiting for compression notification...\n")
-	if err := sc.sender.WaitCompression(); err != nil {
-		return fmt.Errorf("wait compression: %w", err)
-	}
-	fmt.Fprintf(os.Stderr, "[COORD] compression done, entering NDX loop\n")
+	// 3. 进入 NDX 循环（压缩已在握手阶段协商）
+	sc.sender.EnableRawLog()
 
 	// 4. 循环读取 NDX，发送 tokens
+	firstNdx := true
 	for {
 		fmt.Fprintf(os.Stderr, "[COORD] waiting for NDX...\n")
-		ndx, err := sc.sender.ReadNdx()
+		if sc.sender.MplexBufRemaining() > 0 {
+			fmt.Fprintf(os.Stderr, "[COORD] mplex has %d bytes buffered\n", sc.sender.MplexBufRemaining())
+		}
+
+		var ndx int32
+		var err error
+		if firstNdx {
+			ndxChan := make(chan struct{ ndx int32; err error }, 1)
+			go func() {
+				n, e := sc.sender.ReadNdx()
+				ndxChan <- struct{ ndx int32; err error }{n, e}
+			}()
+			select {
+			case res := <-ndxChan:
+				ndx, err = res.ndx, res.err
+			case <-time.After(10 * time.Second):
+				raw := sc.sender.GetRawLog()
+				fmt.Fprintf(os.Stderr, "[COORD] TIMEOUT waiting for first NDX. Raw received (%d bytes):\n% x\n", len(raw), raw)
+				return fmt.Errorf("timeout waiting for first NDX after 10s (%d bytes received)", len(raw))
+			}
+			firstNdx = false
+		} else {
+			ndx, err = sc.sender.ReadNdx()
+		}
 		if err != nil {
 			return fmt.Errorf("read ndx: %w", err)
 		}
 		fmt.Fprintf(os.Stderr, "[COORD] got ndx=%d\n", ndx)
 		if ndx == NDX_DONE {
-			// 转发 NDX_DONE 给 receiver（单字节 0x00，不更新 prev 状态）
-			if _, err := WriteMultiplexed(sc.sender.Writer(), []byte{0x00}); err != nil {
-				return fmt.Errorf("forward NDX_DONE: %w", err)
-			}
-			if err := sc.sender.Flush(); err != nil {
-				return fmt.Errorf("flush NDX_DONE: %w", err)
-			}
+			fmt.Fprintf(os.Stderr, "[COORD] NDX_DONE received, finishing...\n")
 			break
 		}
 		if ndx < 0 {
@@ -218,6 +236,8 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 			fileName = files[idx].Name
 		}
 
+		fmt.Fprintf(os.Stderr, "[COORD] ndx=%d file=%s size=%d\n", ndx, fileName, len(fileData))
+
 		if sc.verbose {
 			fmt.Printf("  %s: %d bytes\n", fileName, len(fileData))
 		}
@@ -230,18 +250,14 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 			if err != nil {
 				return fmt.Errorf("read iflags for %s: %w", fileName, err)
 			}
+			fmt.Fprintf(os.Stderr, "[COORD] iflags=0x%04X (ITEM_TRANSFER=%v)\n", iflags, iflags&ITEM_TRANSFER != 0)
 		}
 
 		// 目录条目（iflags 不含 ITEM_TRANSFER）：
-		// 只转发 NDX+iflags，不读 sum_head，不发 token
+		// 不读 sum_head，不发 token，直接跳过
 		// 参考 sender.c:292-311
 		if iflags&ITEM_TRANSFER == 0 {
-			if err := sc.sender.ForwardToReceiver(ndx, iflags, nil); err != nil {
-				return fmt.Errorf("forward to receiver for %s: %w", fileName, err)
-			}
-			if err := sc.sender.Flush(); err != nil {
-				return fmt.Errorf("flush after forward: %w", err)
-			}
+			fmt.Fprintf(os.Stderr, "[COORD] skip dir (no transfer): %s\n", fileName)
 			continue
 		}
 
@@ -249,23 +265,14 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 		if err != nil {
 			return fmt.Errorf("read block metadata for %s: %w", fileName, err)
 		}
+		fmt.Fprintf(os.Stderr, "[COORD] sum_head: count=%d blength=%d s2length=%d remainder=%d\n",
+			meta.Count, meta.BlockLength, meta.S2Length, meta.Remainder)
 
-		// 【关键】sender 必须转发 NDX+iflags+sum_head 给 receiver！
-		// 参考 sender.c:442-443:
-		//   write_ndx_and_attrs(f_out, ndx, iflags, ...);
-		//   write_sum_head(f_xfer, s);
-		// receiver 的 f_in=socket 是 multiplexed 输入，所以这些数据必须用
-		// multiplexed MSG_DATA 帧包装。
-		if err := sc.sender.ForwardToReceiver(ndx, iflags, meta); err != nil {
-			return fmt.Errorf("forward to receiver for %s: %w", fileName, err)
-		}
-		if err := sc.sender.Flush(); err != nil {
-			return fmt.Errorf("flush after forward: %w", err)
-		}
-
+		fmt.Fprintf(os.Stderr, "[COORD] sending tokens for %s...\n", fileName)
 		if err := sc.sender.SendTokens(meta, fileData); err != nil {
 			return fmt.Errorf("send tokens for %s: %w", fileName, err)
 		}
+		fmt.Fprintf(os.Stderr, "[COORD] tokens sent for %s\n", fileName)
 
 		// Flush 确保 token 数据发送到服务器
 		if err := sc.sender.Flush(); err != nil {

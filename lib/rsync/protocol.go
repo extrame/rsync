@@ -5,14 +5,13 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/user"
 	"path/filepath"
+	"time"
 
 	"gitee.com/extrame/rsync/lib/checksum"
 	"golang.org/x/crypto/ssh"
-	"golang.org/x/crypto/ssh/agent"
 )
 
 const (
@@ -54,9 +53,16 @@ func (p *Protocol) Compress() bool     { return p.compress }
 func (p *Protocol) Delete() bool       { return p.deleteMode }
 
 func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool) error {
+	timeout := 30 * time.Second
+	if sshConfig.Timeout > 0 {
+		timeout = time.Duration(sshConfig.Timeout) * time.Second
+	}
+
 	config := &ssh.ClientConfig{
 		User:            sshConfig.User,
+		Auth:            nil,
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         timeout,
 	}
 
 	var authMethods []ssh.AuthMethod
@@ -71,11 +77,14 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		}
 	}
 
-	if sock := os.Getenv("SSH_AUTH_SOCK"); sock != "" {
-		if agentClient, err := connectAgent(sock); err == nil {
-			if keys, err := agentClient.List(); err == nil && len(keys) > 0 {
-				authMethods = append(authMethods, ssh.PublicKeysCallback(agentClient.Signers))
-			}
+	fmt.Fprintf(os.Stderr, "[DEBUG] trying ssh-agent...\n")
+	if agentClient, err := getSSHAgent(); err == nil && agentClient != nil {
+		signers, sErr := agentClient.Signers()
+		if sErr == nil && len(signers) > 0 {
+			fmt.Fprintf(os.Stderr, "[DEBUG] adding %d agent signers\n", len(signers))
+			authMethods = append(authMethods, ssh.PublicKeys(signers...))
+		} else if sErr != nil {
+			fmt.Fprintf(os.Stderr, "[DEBUG] agent.Signers error: %v\n", sErr)
 		}
 	}
 
@@ -98,10 +107,12 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 	config.Auth = authMethods
 
 	addr := fmt.Sprintf("%s:%d", sshConfig.Host, sshConfig.Port)
+	fmt.Fprintf(os.Stderr, "[DEBUG] dialing %s (auth=%d)...\n", addr, len(authMethods))
 	client, err := ssh.Dial("tcp", addr, config)
 	if err != nil {
 		return fmt.Errorf("SSH dial failed: %w", err)
 	}
+	fmt.Fprintf(os.Stderr, "[DEBUG] ssh dial OK\n")
 	p.client = client
 
 	session, err := client.NewSession()
@@ -111,6 +122,10 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 	p.session = session
 
 	var rsyncCmd string
+	// 当远程路径为空时（如 user@host:），使用 . 作为默认路径（用户主目录）
+	if remotePath == "" {
+		remotePath = "."
+	}
 	if sender {
 		// 本地是 sender，远程启动 receiver 模式
 		// 选项需要与客户端匹配：-r (recursive), -a (archive), -z (compress), -v (verbose)
@@ -179,14 +194,6 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 	p.writer = bufio.NewWriter(stdin)
 
 	return p.handshake()
-}
-
-func connectAgent(sockPath string) (agent.Agent, error) {
-	conn, err := net.Dial("unix", sockPath)
-	if err != nil {
-		return nil, err
-	}
-	return agent.NewClient(conn), nil
 }
 
 func loadKeyFile(keyFile string) (ssh.Signer, error) {
