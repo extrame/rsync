@@ -5,12 +5,10 @@ import (
 	"io"
 	"net"
 	"os"
-	"os/signal"
 	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
@@ -326,8 +324,4 @@ func (c *Connection) DownloadFile(remotePath, localPath string) error {
 	}
 
 	return os.WriteFile(localPath, output, 0644)
-}
-
-func init() {
-	signal.Ignore(syscall.SIGINT)
 }
