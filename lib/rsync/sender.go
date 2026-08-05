@@ -388,7 +388,11 @@ func (s *Sender) SendTokens(meta *BlockMetadata, localData []byte) error {
 		if err := s.writeSumTokensAllLiteral(localData); err != nil {
 			return err
 		}
-		return nil
+		// 必须发送 file_sum：C 端 match_sums 在 count==0 时仍会
+		// sum_end + write_buf(f, sender_file_sum, xfer_sum_len) (match.c:443,458)
+		// receiver 端 receive_data 末尾会 read_buf 等待这 16 字节 MD5
+		// (receiver.c:514)，不发会导致 server 阻塞、文件不写入。
+		return s.sendFileChecksum(localData)
 	}
 
 	blockSize := int(meta.BlockLength)
@@ -542,7 +546,10 @@ func (s *Sender) writeSumTokensAllLiteral(data []byte) error {
 		}
 	}
 
-	return s.sendFileChecksum(data)
+	// file_sum 由调用方 SendTokens 统一发送（无论 count 是否为 0），
+	// 对应 C 端 match_sums 末尾的 write_buf(f, sender_file_sum, xfer_sum_len)。
+	// 不在此处发送是为了避免与 count>0 分支重复。
+	return nil
 }
 
 // SendToken 发送单个 token（literal 数据或块匹配）
@@ -1267,37 +1274,121 @@ func CollectFilesToSend(srcDir string) ([]FileToSend, error) {
 	return files, err
 }
 
+// SendFiles 执行完整的 client sender 推送流程：
+//  1. 收集本地文件
+//  2. 发送 filter rules（仅 --delete 模式）
+//  3. 发送 file list
+//  4. 等待 receiver 的压缩启用通知
+//  5. NDX 循环：从 server generator 读 NDX → 读 iflags → 读 sum_head
+//     → 转发 NDX+iflags+sum_head 给 receiver → 发送 tokens
+//  6. 处理 NDX_DONE、关闭压缩流
+//
+// 适用于 cgo bridge 模式：C rsync --server 是完整 server（含 generator 进程），
+// NDX 从 server stdout 读出，token 写到 server stdin（receiver）。
+// 这与 SSH 模式下 SyncCoordinator.SyncAllFiles 的"client 端模拟 generator"不同。
+//
+// 关键：本方法是测试与生产共用的 sender 高层入口，避免在调用方重新编排协议步骤。
 func (s *Sender) SendFiles(srcDir string) error {
 	files, err := CollectFilesToSend(srcDir)
 	if err != nil {
 		return fmt.Errorf("collect files: %w", err)
 	}
+	fmt.Fprintf(os.Stderr, "[SEND] collected %d files\n", len(files))
 
+	// 1. 发送 filter rules（仅 --delete 时 server receiver 才读取）
+	if err := s.SendFilterRules(); err != nil {
+		return fmt.Errorf("send filter rules: %w", err)
+	}
+
+	// 2. 发送 file list（含 id lists）
 	if err := s.SendFileList(files); err != nil {
 		return fmt.Errorf("send file list: %w", err)
 	}
+	if err := s.Flush(); err != nil {
+		return fmt.Errorf("flush file list: %w", err)
+	}
 
-	for _, file := range files {
-		if len(file.Data) == 0 {
-			continue
+	// 3. 等待 receiver 发送的压缩启用通知（CF_COMPRESS_LEVEL 时才有）
+	if err := s.WaitCompression(); err != nil {
+		return fmt.Errorf("wait compression: %w", err)
+	}
+
+	// 4. NDX 循环（NDX 由 server 端 generator 写入，sender 读取并转发给 receiver）
+	// SendFileList 先发 "." 目录（ndx=0），然后发 files[0]（ndx=1）...
+	// 所以 server 返回的 NDX 从 1 开始，files 数组索引 = ndx - 1。
+	for {
+		ndx, err := s.ReadNdx()
+		if err != nil {
+			return fmt.Errorf("read ndx: %w", err)
+		}
+		fmt.Fprintf(os.Stderr, "[SEND] got ndx=%d\n", ndx)
+
+		if ndx == NDX_DONE {
+			// 转发 NDX_DONE 给 receiver（NDX_DONE 不带 iflags/sum_head）
+			if err := s.ForwardNdx(NDX_DONE); err != nil {
+				return fmt.Errorf("forward NDX_DONE: %w", err)
+			}
+			if err := s.Flush(); err != nil {
+				return fmt.Errorf("flush NDX_DONE: %w", err)
+			}
+			fmt.Fprintf(os.Stderr, "[SEND] NDX_DONE forwarded\n")
+			break
+		}
+		if ndx < 0 {
+			return fmt.Errorf("unexpected negative ndx=%d", ndx)
 		}
 
-		// 协议 >= 29 时 generator 在 NDX 之后会发送 iflags（itemize 输出），
-		// 必须消费掉这些字节，否则 ReadBlockMetadata 会读到错误的 iflags 数据。
+		fileIdx := int(ndx) - 1
+		if fileIdx < 0 || fileIdx >= len(files) {
+			return fmt.Errorf("ndx %d out of range (expected 1..%d)", ndx, len(files))
+		}
+		file := files[fileIdx]
+
+		// 4a. 读 iflags（protocol >= 29 时 generator 在 NDX 之后写 iflags）
+		var iflags uint16
 		if s.proto >= 29 {
-			if _, err := s.ReadIflags(); err != nil {
+			iflags, err = s.ReadIflags()
+			if err != nil {
 				return fmt.Errorf("read iflags for %s: %w", file.Name, err)
 			}
+			fmt.Fprintf(os.Stderr, "[SEND] got iflags=0x%04X for %s\n", iflags, file.Name)
 		}
 
+		// 4b. 读 sum_head（count==0 也必须读 4 个 int32）
 		meta, err := s.ReadBlockMetadata()
 		if err != nil {
 			return fmt.Errorf("read block metadata for %s: %w", file.Name, err)
 		}
+		fmt.Fprintf(os.Stderr, "[SEND] got meta: count=%d blength=%d s2length=%d remainder=%d\n",
+			meta.Count, meta.BlockLength, meta.S2Length, meta.Remainder)
 
-		if err := s.SendTokens(meta, file.Data); err != nil {
-			return fmt.Errorf("send tokens for %s: %w", file.Name, err)
+		// 4c. 转发 NDX+iflags+sum_head 给 receiver（multiplexed MSG_DATA 帧）
+		// receiver 端的 read_ndx/read_shortint/read_sum_head 必须读到这些数据。
+		if err := s.ForwardToReceiver(ndx, iflags, meta); err != nil {
+			return fmt.Errorf("forward to receiver for %s: %w", file.Name, err)
 		}
+		if err := s.Flush(); err != nil {
+			return fmt.Errorf("flush after forward for %s: %w", file.Name, err)
+		}
+
+		// 4d. 仅当 iflags 含 ITEM_TRANSFER 时发送 token；否则（目录、空文件等）跳过
+		if iflags&ITEM_TRANSFER != 0 {
+			if err := s.SendTokens(meta, file.Data); err != nil {
+				return fmt.Errorf("send tokens for %s: %w", file.Name, err)
+			}
+			if err := s.Flush(); err != nil {
+				return fmt.Errorf("flush after tokens for %s: %w", file.Name, err)
+			}
+			fmt.Fprintf(os.Stderr, "[SEND] sent tokens for %s (%d bytes)\n",
+				file.Name, len(file.Data))
+		} else {
+			fmt.Fprintf(os.Stderr, "[SEND] skip transfer for %s (no ITEM_TRANSFER)\n", file.Name)
+		}
+	}
+
+	// 5. 关闭压缩流（把最后的同步标记发送给 receiver）
+	if err := s.FinishCompression(); err != nil {
+		return fmt.Errorf("finish compression: %w", err)
 	}
 
 	return nil
