@@ -66,29 +66,19 @@ func TestCompressedLiteralRoundTrip(t *testing.T) {
 	t.Logf("wire size (with headers): %d bytes", len(compressed))
 
 	// 解压 side：走 CompressedTokenReader（同 C recv_deflated_token 语义）
-	ctr, err := NewCompressedTokenReader(bytes.NewReader(compressed))
+	ctr := NewCompressedTokenReader(nil)
+	got, err := ctr.ReadFileContents(bytes.NewReader(compressed), nil, 0, 0)
 	if err != nil {
-		t.Fatal(err)
-	}
-	var got bytes.Buffer
-	for {
-		n, data, err := ctr.NextToken()
-		if err != nil {
-			t.Fatalf("NextToken: %v", err)
-		}
-		if n == 0 {
-			break
-		}
-		got.Write(data)
+		t.Fatalf("ReadFileContents: %v", err)
 	}
 
-	if got.Len() != len(original) {
-		t.Fatalf("length mismatch: got %d, want %d", got.Len(), len(original))
+	if got == nil || len(got) != len(original) {
+		t.Fatalf("length mismatch: got %d, want %d", len(got), len(original))
 	}
-	if !bytes.Equal(got.Bytes(), original) {
+	if !bytes.Equal(got, original) {
 		t.Fatalf("content mismatch")
 	}
-	t.Logf("round-trip OK: %d bytes", got.Len())
+	t.Logf("round-trip OK: %d bytes", len(got))
 }
 
 // CompressedTokenWriter 实现 io.Writer 接口（方便测试直接 Write）

@@ -61,7 +61,17 @@ type Sender struct {
 
 	// --delete 模式
 	deleteMode bool
+
+	// 传输统计（SendFiles 成功后填充，供上层展示）
+	filesSent int
+	bytesSent int64
 }
+
+// FilesSent 返回本轮成功发送 token 的文件数
+func (s *Sender) FilesSent() int { return s.filesSent }
+
+// BytesSent 返回本轮实际传输的字节数
+func (s *Sender) BytesSent() int64 { return s.bytesSent }
 
 func NewSender(r io.Reader, w io.Writer) *Sender {
 	return &Sender{
@@ -240,7 +250,7 @@ func (s *Sender) Handshake() error {
 			return fmt.Errorf("flush protocol: %w", err)
 		}
 	}
-	fmt.Fprintf(os.Stderr, "[HS_TRACE] sent proto=%d\n", s.proto)
+	debugf("[HS_TRACE] sent proto=%d\n", s.proto)
 
 	protoResp := make([]byte, 4)
 	_, err = io.ReadFull(s.reader, protoResp)
@@ -248,14 +258,14 @@ func (s *Sender) Handshake() error {
 		return fmt.Errorf("read protocol: %w", err)
 	}
 	remoteProto := binary.LittleEndian.Uint32(protoResp)
-	fmt.Fprintf(os.Stderr, "[HS_TRACE] got remoteProto=%d (bytes %x)\n", remoteProto, protoResp)
+	debugf("[HS_TRACE] got remoteProto=%d (bytes %x)\n", remoteProto, protoResp)
 	s.proto = int(remoteProto)
 
 	s.compatFlags, err = ReadVarintRaw(s.reader)
 	if err != nil {
 		return fmt.Errorf("read compat_flags: %w", err)
 	}
-	fmt.Fprintf(os.Stderr, "[HS_TRACE] handshake: proto=%d compatFlags=0x%X\n", s.proto, s.compatFlags)
+	debugf("[HS_TRACE] handshake: proto=%d compatFlags=0x%X\n", s.proto, s.compatFlags)
 
 	seedBuf := make([]byte, 4)
 	_, err = io.ReadFull(s.reader, seedBuf)
@@ -263,7 +273,7 @@ func (s *Sender) Handshake() error {
 		return fmt.Errorf("read checksum_seed: %w", err)
 	}
 	s.checksumSeed = binary.LittleEndian.Uint32(seedBuf)
-	fmt.Fprintf(os.Stderr, "[HS_TRACE] seed=0x%08X (%d)\n", s.checksumSeed, s.checksumSeed)
+	debugf("[HS_TRACE] seed=0x%08X (%d)\n", s.checksumSeed, s.checksumSeed)
 
 	return nil
 }
@@ -399,6 +409,25 @@ func (s *Sender) SendTokens(meta *BlockMetadata, localData []byte) error {
 	s2len := int(meta.S2Length)
 	var literalBuffer []byte
 
+	// flushLiteral 把累积的 literal 数据按 CHUNK_SIZE=32768 分块发送。
+	// 对应 token.c:simple_send_token 的分块逻辑：
+	//   while (len < n) { n1 = MIN(CHUNK_SIZE, n-len); write_int(n1); write_buf(...); }
+	// rsync.h:158 #define CHUNK_SIZE (32*1024)。部分 rsync 构建版本会拒绝
+	// 超过 CHUNK_SIZE 的单个 literal token，必须分块。
+	flushLiteral := func() error {
+		for len(literalBuffer) > 0 {
+			n1 := len(literalBuffer)
+			if n1 > 32*1024 {
+				n1 = 32 * 1024
+			}
+			if err := s.SendToken(n1, literalBuffer[:n1], 0); err != nil {
+				return err
+			}
+			literalBuffer = literalBuffer[n1:]
+		}
+		return nil
+	}
+
 	weakSumMap := make(map[uint32][]int)
 	for i, weak := range meta.WeakSums {
 		weakSumMap[weak] = append(weakSumMap[weak], i)
@@ -434,10 +463,9 @@ func (s *Sender) SendTokens(meta *BlockMetadata, localData []byte) error {
 			for _, idx := range indices {
 				if idx < len(meta.StrongSums) && bytes.Equal(strongCompare, meta.StrongSums[idx]) {
 					if len(literalBuffer) > 0 {
-						if err := s.SendToken(len(literalBuffer), literalBuffer, 0); err != nil {
+						if err := flushLiteral(); err != nil {
 							return err
 						}
-						literalBuffer = nil
 					}
 					if err := s.SendToken(-(idx + 1), blockData, idx); err != nil {
 						return err
@@ -456,7 +484,7 @@ func (s *Sender) SendTokens(meta *BlockMetadata, localData []byte) error {
 	}
 
 	if len(literalBuffer) > 0 {
-		if err := s.SendToken(len(literalBuffer), literalBuffer, 0); err != nil {
+		if err := flushLiteral(); err != nil {
 			return err
 		}
 	}
@@ -880,6 +908,14 @@ type FileToSend struct {
 }
 
 func (s *Sender) SendFileList(files []FileToSend) error {
+	// 关键：按 rsync 排序语义排序后再发送。
+	// server 收到 flist 后会调用 flist_sort_and_clean 排序，其 generator
+	// 回传的 NDX 引用的是"排序后"的数组位置（wire 顺序 ≠ 索引顺序，
+	// 参见 flist.c:send_file_list 的遍历序发送 + flist.c:2544 的发送后排序）。
+	// sort.SliceStable 原地排序，调用方（如 SendFiles）持有的同一底层数组
+	// 也会变成有序状态，从而 fileIdx = ndx-1 的映射保持正确。
+	SortFileToSendList(files)
+
 	// 发送顶层目录条目 "."
 	// 参考 flist.c:2477-2493: send_file_name(..., FLAG_TOP_DIR | FLAG_CONTENT_DIR | flags, ...)
 	// 当 --delete 启用时，receiver 端的 generator 需要这个目录条目来执行 delete
@@ -932,13 +968,13 @@ func (s *Sender) SendFileList(files []FileToSend) error {
 	// 只有当 numericIDs 为 false 时才需要发送（numericIDs 模式下 receiver 不读取 id list）
 	// 参考 flist.c:2548-2549 和 uidlist.c:407-414
 	if !s.numericIDs {
-		fmt.Fprintf(os.Stderr, "[FLIST_TRACE] sending id lists (preserveUID=%v, preserveGID=%v)...\n", s.preserveUID, s.preserveGID)
+		debugf("[FLIST_TRACE] sending id lists (preserveUID=%v, preserveGID=%v)...\n", s.preserveUID, s.preserveGID)
 		if err := s.SendIDLists(); err != nil {
 			return fmt.Errorf("send id lists: %w", err)
 		}
-		fmt.Fprintf(os.Stderr, "[FLIST_TRACE] id lists sent\n")
+		debugf("[FLIST_TRACE] id lists sent\n")
 	} else {
-		fmt.Fprintf(os.Stderr, "[FLIST_TRACE] skipping id lists (numericIDs)\n")
+		debugf("[FLIST_TRACE] skipping id lists (numericIDs)\n")
 	}
 
 	// 确保 id list 数据也发送到 server，否则 server 会阻塞在 recv_id_list
@@ -1210,7 +1246,7 @@ func (s *Sender) sendOneFileEntry(file FileToSend) error {
 	s.lastFname = file.Name
 
 	data := buf.Bytes()
-	fmt.Fprintf(os.Stderr, "[FLIST_TRACE] send %s: xflags=0x%04X data=%x\n", file.Name, xflags, data)
+	debugf("[FLIST_TRACE] send %s: xflags=0x%04X data=%x\n", file.Name, xflags, data)
 	_, err := WriteMultiplexed(s.writer, data)
 	return err
 }
@@ -1289,7 +1325,7 @@ func (s *Sender) SendFiles(srcDir string) error {
 	if err != nil {
 		return fmt.Errorf("collect files: %w", err)
 	}
-	fmt.Fprintf(os.Stderr, "[SEND] collected %d files\n", len(files))
+	debugf("[SEND] collected %d files\n", len(files))
 
 	// 1. 发送 filter rules（仅 --delete 时 server receiver 才读取）
 	if err := s.SendFilterRules(); err != nil {
@@ -1311,75 +1347,132 @@ func (s *Sender) SendFiles(srcDir string) error {
 
 	// 4. NDX 循环（NDX 由 server 端 generator 写入，sender 读取并转发给 receiver）
 	// SendFileList 先发 "." 目录（ndx=0），然后发 files[0]（ndx=1）...
-	// 所以 server 返回的 NDX 从 1 开始，files 数组索引 = ndx - 1。
+	// 所以 server 返回的 NDX 从 0 开始，files 数组索引 = ndx - 1。
+	//
+	// phase 语义（对应 sender.c:send_files，protocol >= 29 时 max_phase=2）：
+	//   generator 会依次发送多个 NDX_DONE（proto>=31 时最多 4 个）：
+	//   phase1 主列表结束、phase2 同步完成、之后是 delay/delete-done 通知。
+	//   sender 收到每个 NDX_DONE 都转发给 receiver，直到收到第 3 个
+	//   （++phase > max_phase）才退出循环，循环外再补发一个最终
+	//   NDX_DONE 给 receiver（对应 sender.c 末尾的 write_ndx(f_out, NDX_DONE)）。
+	phase := 0
+	maxPhase := 1 // protocol < 29 时 1 个 phase
+	if s.proto >= 29 {
+		maxPhase = 2
+	}
 	for {
 		ndx, err := s.ReadNdx()
 		if err != nil {
+			// generator 结束（EOF）：已经至少转发过一次 DONE 时按正常收尾处理
+			if phase >= 1 {
+				break
+			}
 			return fmt.Errorf("read ndx: %w", err)
 		}
-		fmt.Fprintf(os.Stderr, "[SEND] got ndx=%d\n", ndx)
+		debugf("[SEND] got ndx=%d (phase=%d)\n", ndx, phase)
 
 		if ndx == NDX_DONE {
-			// 转发 NDX_DONE 给 receiver（NDX_DONE 不带 iflags/sum_head）
 			if err := s.ForwardNdx(NDX_DONE); err != nil {
 				return fmt.Errorf("forward NDX_DONE: %w", err)
 			}
 			if err := s.Flush(); err != nil {
 				return fmt.Errorf("flush NDX_DONE: %w", err)
 			}
-			fmt.Fprintf(os.Stderr, "[SEND] NDX_DONE forwarded\n")
-			break
-		}
-		if ndx < 0 {
-			return fmt.Errorf("unexpected negative ndx=%d", ndx)
+			phase++
+			if phase > maxPhase {
+				break
+			}
+			debugf("[SEND] NDX_DONE forwarded (phase=%d)\n", phase)
+			continue
 		}
 
-		fileIdx := int(ndx) - 1
-		if fileIdx < 0 || fileIdx >= len(files) {
-			return fmt.Errorf("ndx %d out of range (expected 1..%d)", ndx, len(files))
+		// 负数 NDX（除 NDX_DONE）：generator→sender 的内部报告消息，
+		// 不转发给 receiver。NDX_DEL_STATS(-3, rsync.h:310) 带 5 个 varint
+		// 的删除统计 payload（main.c:write_del_stats），必须消费掉，
+		// 否则字节流错位。NDX_FLIST_EOF(-2) 无 payload（inc_recurse 才会出现）。
+		if ndx < 0 {
+			if ndx == -3 { // NDX_DEL_STATS
+				for i := 0; i < 5; i++ {
+					if _, err := s.mplex.ReadVarint(); err != nil {
+						return fmt.Errorf("read del_stats: %w", err)
+					}
+				}
+			}
+			debugf("[SEND] negative ndx=%d ignored (internal report)\n", ndx)
+			continue
 		}
-		file := files[fileIdx]
+
+		// file list 布局："." 目录条目占 ndx=0，文件条目从 1 开始
+		fileIdx := int(ndx)
+		if fileIdx < 0 || fileIdx > len(files) {
+			return fmt.Errorf("ndx %d out of range (expected 0..%d)", ndx, len(files))
+		}
 
 		// 4a. 读 iflags（protocol >= 29 时 generator 在 NDX 之后写 iflags）
+		// 注意：generator 对每个要处理的条目（目录/链接/普通文件）都会发 NDX，
+		// 只有 iflags 含 ITEM_TRANSFER 的条目才需要读 sum_head 并发送 token。
 		var iflags uint16
 		if s.proto >= 29 {
 			iflags, err = s.ReadIflags()
 			if err != nil {
-				return fmt.Errorf("read iflags for %s: %w", file.Name, err)
+				return fmt.Errorf("read iflags for ndx=%d: %w", ndx, err)
 			}
-			fmt.Fprintf(os.Stderr, "[SEND] got iflags=0x%04X for %s\n", iflags, file.Name)
+			debugf("[SEND] got iflags=0x%04X for ndx=%d\n", iflags, ndx)
 		}
 
-		// 4b. 读 sum_head（count==0 也必须读 4 个 int32）
-		meta, err := s.ReadBlockMetadata()
-		if err != nil {
-			return fmt.Errorf("read block metadata for %s: %w", file.Name, err)
-		}
-		fmt.Fprintf(os.Stderr, "[SEND] got meta: count=%d blength=%d s2length=%d remainder=%d\n",
-			meta.Count, meta.BlockLength, meta.S2Length, meta.Remainder)
-
-		// 4c. 转发 NDX+iflags+sum_head 给 receiver（multiplexed MSG_DATA 帧）
-		// receiver 端的 read_ndx/read_shortint/read_sum_head 必须读到这些数据。
-		if err := s.ForwardToReceiver(ndx, iflags, meta); err != nil {
-			return fmt.Errorf("forward to receiver for %s: %w", file.Name, err)
-		}
-		if err := s.Flush(); err != nil {
-			return fmt.Errorf("flush after forward for %s: %w", file.Name, err)
-		}
-
-		// 4d. 仅当 iflags 含 ITEM_TRANSFER 时发送 token；否则（目录、空文件等）跳过
+		// 4d. 仅当 iflags 含 ITEM_TRANSFER 时才读 sum_head 并发送 token；
+		// 目录等条目只转发 NDX+iflags（对应 sender.c：无 ITEM_TRANSFER 时不写 sum_head）
 		if iflags&ITEM_TRANSFER != 0 {
+			if fileIdx == 0 {
+				return fmt.Errorf("ndx 0 (top dir) reported ITEM_TRANSFER — protocol desync")
+			}
+			file := files[fileIdx-1]
+
+			// 4b. 读 sum_head（count==0 也必须读 4 个 int32）
+			meta, err := s.ReadBlockMetadata()
+			if err != nil {
+				return fmt.Errorf("read block metadata for %s: %w", file.Name, err)
+			}
+			debugf("[SEND] got meta: count=%d blength=%d s2length=%d remainder=%d\n",
+				meta.Count, meta.BlockLength, meta.S2Length, meta.Remainder)
+
+			// 4c. 转发 NDX+iflags+sum_head 给 receiver（multiplexed MSG_DATA 帧）
+			if err := s.ForwardToReceiver(ndx, iflags, meta); err != nil {
+				return fmt.Errorf("forward to receiver for %s: %w", file.Name, err)
+			}
+			if err := s.Flush(); err != nil {
+				return fmt.Errorf("flush after forward for %s: %w", file.Name, err)
+			}
+
 			if err := s.SendTokens(meta, file.Data); err != nil {
 				return fmt.Errorf("send tokens for %s: %w", file.Name, err)
 			}
 			if err := s.Flush(); err != nil {
 				return fmt.Errorf("flush after tokens for %s: %w", file.Name, err)
 			}
-			fmt.Fprintf(os.Stderr, "[SEND] sent tokens for %s (%d bytes)\n",
+			s.filesSent++
+			s.bytesSent += int64(len(file.Data))
+			debugf("[SEND] sent tokens for %s (%d bytes)\n",
 				file.Name, len(file.Data))
 		} else {
-			fmt.Fprintf(os.Stderr, "[SEND] skip transfer for %s (no ITEM_TRANSFER)\n", file.Name)
+			// 无 ITEM_TRANSFER：只转发 NDX+iflags，不读 sum_head、不发 token
+			if err := s.ForwardToReceiver(ndx, iflags, nil); err != nil {
+				return fmt.Errorf("forward ndx=%d to receiver: %w", ndx, err)
+			}
+			if err := s.Flush(); err != nil {
+				return fmt.Errorf("flush after forward ndx=%d: %w", ndx, err)
+			}
+			debugf("[SEND] skip transfer for ndx=%d (no ITEM_TRANSFER)\n", ndx)
 		}
+	}
+
+	// 4z. 发送最终 NDX_DONE 给 receiver（对应 sender.c 末尾的
+	// write_ndx(f_out, NDX_DONE)：receiver 用它结束自己的接收循环）
+	if err := s.ForwardNdx(NDX_DONE); err != nil {
+		return fmt.Errorf("forward final NDX_DONE: %w", err)
+	}
+	if err := s.Flush(); err != nil {
+		return fmt.Errorf("flush final NDX_DONE: %w", err)
 	}
 
 	// 5. 关闭压缩流（把最后的同步标记发送给 receiver）

@@ -1,6 +1,7 @@
 package rsync
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"fmt"
@@ -22,6 +23,14 @@ type Receiver struct {
 	checksummer   *checksum.Checksum
 	blockSize     int
 	outputDir     string
+
+	// preserve 选项（决定是否读取 server 发来的 id lists）
+	preserveUID bool
+	preserveGID bool
+
+	// 拉取统计
+	filesPulled int
+	bytesPulled int64
 
 	// NDX 增量编码状态（发送给 sender 时使用）
 	prevNdxPositive int32
@@ -78,7 +87,7 @@ func (r *Receiver) Handshake() error {
 	if err != nil {
 		return fmt.Errorf("read server compat_flags: %w", err)
 	}
-	fmt.Fprintf(os.Stderr, "[HS_TRACE] receiver got server compat_flags=0x%X\n", serverCompatFlags)
+	debugf("[HS_TRACE] receiver got server compat_flags=0x%X\n", serverCompatFlags)
 
 	r.compatFlags = serverCompatFlags
 
@@ -89,7 +98,7 @@ func (r *Receiver) Handshake() error {
 		return fmt.Errorf("read checksum_seed: %w", err)
 	}
 	r.checksumSeed = binary.LittleEndian.Uint32(seedBuf)
-	fmt.Fprintf(os.Stderr, "[HS_TRACE] receiver got checksum_seed=0x%08X\n", r.checksumSeed)
+	debugf("[HS_TRACE] receiver got checksum_seed=0x%08X\n", r.checksumSeed)
 
 	return nil
 }
@@ -146,7 +155,17 @@ func (r *Receiver) SendFilterRules() error {
 	// 对应 exclude.c:send_filter_list 的 write_int(f_out, 0)
 	zero := make([]byte, 4)
 	_, err := WriteMultiplexed(r.writer, zero)
+	r.flushWriter()
 	return err
+}
+
+
+// flushWriter 刷新底层 bufio 缓冲（若有）。Receiver 的所有发送方法
+// 必须调用，否则数据滞留本地缓冲导致 server 端阻塞等待。
+func (r *Receiver) flushWriter() {
+	if bw, ok := r.writer.(*bufio.Writer); ok {
+		bw.Flush()
+	}
 }
 
 // SetCompressLevel 设置压缩级别
@@ -154,6 +173,32 @@ func (r *Receiver) SendFilterRules() error {
 // level=1..9 表示 flate 压缩级别
 func (r *Receiver) SetCompressLevel(level int) {
 	r.compressLevel = level
+}
+
+// SetPreserveUIDGID 设置 preserve uid/gid 选项（对应 -o/-g 或 -a）。
+// 决定是否读取 server 发来的 uid/gid id lists。
+func (r *Receiver) SetPreserveUIDGID(uid, gid bool) {
+	r.preserveUID = uid
+	r.preserveGID = gid
+}
+
+// SendCompressNotify 发送压缩级别通知给 sender（CF_COMPRESS_LEVEL 协商路径）
+func (r *Receiver) SendCompressNotify(level int) error {
+	if level <= 0 {
+		return nil
+	}
+	levelBuf := make([]byte, 4)
+	levelBuf[0] = byte(level)
+	// 一帧 multiplexed MSG_DATA，载荷为 4 字节压缩级别
+	tag := uint32(4&0xFFFFFF) | uint32((MPLEX_BASE+MSG_DATA)<<24)
+	tagBytes := make([]byte, 4)
+	binary.LittleEndian.PutUint32(tagBytes, tag)
+	if _, err := r.writer.Write(tagBytes); err != nil {
+		return err
+	}
+	_, err := r.writer.Write(levelBuf)
+	r.flushWriter()
+	return err
 }
 
 // NotifyCompression 通知 sender 启用压缩
@@ -186,6 +231,7 @@ func (r *Receiver) SendNdx(ndx int32) error {
 		return err
 	}
 	_, err := WriteMultiplexed(r.writer, buf.Bytes())
+	r.flushWriter()
 	return err
 }
 
@@ -200,6 +246,7 @@ func (r *Receiver) SendIflags(iflags uint16) error {
 	data := make([]byte, 2)
 	binary.LittleEndian.PutUint16(data, iflags)
 	_, err := WriteMultiplexed(r.writer, data)
+	r.flushWriter()
 	return err
 }
 
@@ -259,6 +306,7 @@ func (r *Receiver) SendBlockMetadata(localPath string, fileSize int64) error {
 					return err
 				}
 			}
+			r.flushWriter()
 			return nil
 		}
 	}
@@ -266,7 +314,9 @@ func (r *Receiver) SendBlockMetadata(localPath string, fileSize int64) error {
 	// count==0 / fileSize==0 / 文件读取失败：写 sum_head(NULL) 即全 0
 	// 完全对应 io.c:write_sum_head(NULL)：
 	//   write_int(f, 0); write_int(f, 0); write_int(f, 0); write_int(f, 0)
-	return r.writeMultiplexedSumHead(count, blength, s2length, remainder)
+	err := r.writeMultiplexedSumHead(count, blength, s2length, remainder)
+	r.flushWriter()
+	return err
 }
 
 // writeMultiplexedSumHead 把 4 个 sum_head 字段打包进一个 multiplexed MSG_DATA 帧
@@ -281,15 +331,11 @@ func (r *Receiver) writeMultiplexedSumHead(count, blength, s2length, remainder i
 	return err
 }
 
-func (r *Receiver) ReceiveTokens(fileSize int64) ([]byte, error) {
+func (r *Receiver) ReceiveTokens(fileSize int64, basisPath string, blength int) ([]byte, error) {
 	var result []byte
 
-	if fileSize == 0 {
-		return result, nil
-	}
-
 	if r.compressLevel > 0 {
-		return r.receiveCompressedTokens()
+		return r.receiveCompressedTokens(basisPath, blength)
 	}
 
 	// 非压缩模式：读取 4 字节 int32 token（对应 write_int）
@@ -301,7 +347,7 @@ func (r *Receiver) ReceiveTokens(fileSize int64) ([]byte, error) {
 		}
 		token := int32(binary.LittleEndian.Uint32(buf))
 
-		fmt.Fprintf(os.Stderr, "[RT_TRACE] token=%d (bytes=%x)\n", token, buf)
+		debugf("[RT_TRACE] token=%d (bytes=%x)\n", token, buf)
 
 		if token == 0 {
 			// token=0 后 sender 会紧跟发送 xfer_sum_len 字节的文件校验和
@@ -319,14 +365,14 @@ func (r *Receiver) ReceiveTokens(fileSize int64) ([]byte, error) {
 			if _, err := io.ReadFull(rdr, data); err != nil {
 				return nil, fmt.Errorf("read literal data: %w", err)
 			}
-			fmt.Fprintf(os.Stderr, "[RT_TRACE]   literal data (%d bytes): %q\n", token, data)
+			debugf("[RT_TRACE]   literal data (%d bytes): %q\n", token, data)
 			result = append(result, data...)
 		} else {
 			// 负 token：块匹配
 			// 对应 token.c:simple_send_token 的 write_int(f, -(token+1))
 			// receiver 需要从本地文件复制对应块
 			// 简化：不支持 incremental 传输，遇到负 token 直接跳过
-			fmt.Fprintf(os.Stderr, "[RT_TRACE]   negative token %d (block match), skipping\n", token)
+			debugf("[RT_TRACE]   negative token %d (block match), skipping\n", token)
 			return nil, fmt.Errorf("negative token not supported: %d", token)
 		}
 	}
@@ -335,39 +381,26 @@ func (r *Receiver) ReceiveTokens(fileSize int64) ([]byte, error) {
 }
 
 // receiveCompressedTokens 读取压缩 token 流并解压
-// 使用持久的 CompressedTokenReader，每个文件通过 ResetFile 重置状态
-func (r *Receiver) receiveCompressedTokens() ([]byte, error) {
+// basisPath 为本地 basis 文件路径（server sender 的 match token 引用
+// 客户端 sum_head 里的块，即本地源文件内容）；空字符串表示全 literal。
+func (r *Receiver) receiveCompressedTokens(basisPath string, blength int) ([]byte, error) {
 	if r.compressedReader == nil {
-		cr, err := NewCompressedTokenReader(r.mplex)
-		if err != nil {
-			return nil, fmt.Errorf("create compressed reader: %w", err)
-		}
-		r.compressedReader = cr
+		r.compressedReader = NewCompressedTokenReader(r.mplex)
 	}
-	// 每个文件重置 reader 状态（对应 C 的 inflateReset）
-	r.compressedReader.ResetFile(r.mplex)
+	var basisData []byte
+	if basisPath != "" {
+		basisData, _ = os.ReadFile(basisPath)
+	}
 
-	var result []byte
-	for {
-		n, data, err := r.compressedReader.NextToken()
-		if err != nil {
-			return nil, fmt.Errorf("read compressed token: %w", err)
-		}
-		if n == 0 {
-			// END_FLAG 后 sender 会紧跟发送 xfer_sum_len 字节的文件校验和
-			// (match.c:458 write_buf(f, sender_file_sum, xfer_sum_len))
-			// 这个校验和在压缩流之外，通过 multiplexed 直接发送
-			fileSum := make([]byte, 16)
-			if _, err := io.ReadFull(r.mplex, fileSum); err != nil {
-				return nil, fmt.Errorf("read file checksum: %w", err)
-			}
-			break
-		}
-		if n > 0 {
-			result = append(result, data...)
-		} else {
-			return nil, fmt.Errorf("match token not supported in compressed mode: %d", n)
-		}
+	// 状态机读完整文件的压缩 token 流（含 match token 的 fake stored
+	// 历史注入），END_FLAG 之后的 16 字节文件校验和在流外，单独消费
+	result, err := r.compressedReader.ReadFileContents(r.mplex, basisData, blength, 0)
+	if err != nil {
+		return nil, fmt.Errorf("read compressed token: %w", err)
+	}
+	fileSum := make([]byte, 16)
+	if _, err := io.ReadFull(r.mplex, fileSum); err != nil {
+		return nil, fmt.Errorf("read file checksum: %w", err)
 	}
 	return result, nil
 }
@@ -399,9 +432,9 @@ func (r *Receiver) ReceiveFiles() error {
 		return fmt.Errorf("receive file list: %w", err)
 	}
 
-	fmt.Fprintf(os.Stderr, "[RF_TRACE] received %d files:\n", len(files))
+	debugf("[RF_TRACE] received %d files:\n", len(files))
 	for i, file := range files {
-		fmt.Fprintf(os.Stderr, "[RF_TRACE]   [%d] name=%s mode=0x%X size=%d\n", i, file.Name, file.Mode, file.Size)
+		debugf("[RF_TRACE]   [%d] name=%s mode=0x%X size=%d\n", i, file.Name, file.Mode, file.Size)
 	}
 
 	// 接收完 file list 后，如果启用压缩，发送压缩通知给 sender
@@ -457,7 +490,7 @@ func (r *Receiver) ReceiveFiles() error {
 		}
 
 		// 现在可以读取 token 数据了
-		data, err := r.ReceiveTokens(file.Size)
+		data, err := r.ReceiveTokens(file.Size, localPath, r.blockSize)
 		if err != nil {
 			return fmt.Errorf("receive tokens for %s: %w", file.Name, err)
 		}
@@ -486,4 +519,446 @@ func (r *Receiver) Run() error {
 	}
 
 	return r.ReceiveFiles()
+}
+
+// readOneIDList 读取一个 id list（uid 或 gid），以 id=0 结束。
+// 参考 uidlist.c:recv_id_list —— protocol >= 30 时 id 为 varint，
+// 每个条目跟 1 字节名字长度 + 名字。
+func (r *Receiver) readOneIDList() error {
+	for {
+		id, err := r.mplex.ReadVarint()
+		if err != nil {
+			return fmt.Errorf("read id: %w", err)
+		}
+		if id == 0 {
+			return nil
+		}
+		nameLen, err := r.mplex.ReadByte()
+		if err != nil {
+			return fmt.Errorf("read id name len: %w", err)
+		}
+		if nameLen > 0 {
+			nameBuf := make([]byte, nameLen)
+			if _, err := io.ReadFull(r.mplex, nameBuf); err != nil {
+				return fmt.Errorf("read id name: %w", err)
+			}
+		}
+	}
+}
+
+// readIDLists 读取 server sender 发来的 uid/gid list（preserve uid/gid 时发送）。
+// 必须消费掉，否则后续 NDX 流会错位。
+func (r *Receiver) readIDLists() error {
+	if r.preserveUID {
+		if err := r.readOneIDList(); err != nil {
+			return fmt.Errorf("read uid list: %w", err)
+		}
+	}
+	if r.preserveGID {
+		if err := r.readOneIDList(); err != nil {
+			return fmt.Errorf("read gid list: %w", err)
+		}
+	}
+	return nil
+}
+
+// PullFromRemote 对接真实 rsync --server --sender 的完整拉取流程。
+// 本地扮演 generator + receiver 双角色（对应 rsync client pull 模式）：
+//  1. 读取 server sender 的 file list（含 "." 顶层目录条目）
+//  2. 读取 id lists（server preserve uid/gid 时）
+//  3. 对每个普通文件：generator 发 NDX+iflags(ITEM_TRANSFER)+sum_head
+//     （含本地 basis 文件的块校验和）→ 读取 sender 回写的 NDX+iflags+sum_head
+//     → receiver 接收 token 流（literal + match 块）重建文件
+//  4. 目录/符号链接：本地直接创建（不发 NDX）
+//  5. 结束时发 NDX_DONE，server sender 收到后退出
+func (r *Receiver) PullFromRemote() error {
+	// 0. 发送 filter list 终止标记：server sender 在 do_server_sender 之前
+	// 会无条件调用 recv_filter_list(f_in)（exclude.c 中 am_sender 条件恒成立），
+	// 必须发送 write_int(0)（multiplexed 帧）终止标记，否则 server 永远阻塞。
+	if err := r.SendFilterRules(); err != nil {
+		return fmt.Errorf("send filter rules: %w", err)
+	}
+
+	// 1. 读取 file list
+	flReader := NewFileListReader(r.mplex, r.compatFlags)
+	fl, err := flReader.ReadFileList()
+	if err != nil {
+		return fmt.Errorf("read file list: %w", err)
+	}
+	debugf("[PULL] received %d file list entries\n", len(fl.Entries))
+
+	// 2. 读取 id lists（server 选项含 -a/-o/-g 时发送）
+	debugf("[PULL] after flist: mplex remaining=%d\n", r.mplex.BufRemaining())
+	if err := r.readIDLists(); err != nil {
+		return err
+	}
+	debugf("[PULL] after idlists: mplex remaining=%d\n", r.mplex.BufRemaining())
+	r.mplex.EnableRawLog()
+
+	// 3. 压缩通知（仅当协商出 CF_COMPRESS_LEVEL 时；zlib 默认路径不需要）
+	if r.compressLevel <= 0 && r.compatFlags&CF_COMPRESS_LEVEL != 0 {
+		// server 支持压缩级别协商：发送默认级别 6
+		if err := r.SendCompressNotify(6); err != nil {
+			return fmt.Errorf("notify compression: %w", err)
+		}
+	}
+
+	// 4. generator + receiver 循环
+	// 注意：fl.Entries 已按 rsync 排序语义排好序（SortAndClean），
+	// 槽位（含去重失活的槽位）与 server 端排序后的数组一一对应，
+	// 因此循环下标 i 就是 NDX 索引。失活条目跳过传输但保留索引位置。
+	//
+	// 重要：目录/符号链接条目也必须发 NDX（真实 generator 的行为，
+	// generator.c:itemize — 新条目带 ITEM_IS_NEW、mtime 变化带 ITEM_REPORT_TIME，
+	// 都属于 SIGNIFICANT_ITEM_FLAGS）。sender 对非 ITEM_TRANSFER 的请求只回写
+	// ndx+iflags echo（sender.c:write_ndx_and_attrs，无 sum_head/token），
+	// 必须消费掉，否则 NDX 增量编码状态与响应流全部错位。
+	for i := range fl.Entries {
+		entry := &fl.Entries[i]
+		if !entry.Active {
+			continue
+		}
+
+		switch {
+		case entry.IsDir:
+			dirPath := filepath.Join(r.outputDir, entry.Name)
+			_, statErr := os.Lstat(dirPath)
+			isNew := statErr != nil
+			if err := os.MkdirAll(dirPath, os.FileMode(entry.Mode&0777)); err != nil {
+				return fmt.Errorf("mkdir %s: %w", entry.Name, err)
+			}
+			ctimeErr := os.Chtimes(dirPath, time.Unix(entry.ModTime, 0), time.Unix(entry.ModTime, 0))
+			if ctimeErr != nil {
+				return fmt.Errorf("chtimes dir %s: %w", entry.Name, err)
+			}
+			// 对应 itemize(): 新目录 ITEM_IS_NEW；已存在但 mtime 变化 ITEM_REPORT_TIME；
+			// 完全一致则不发 NDX（真实 generator 行为）
+			var iflags uint16
+			if isNew {
+				iflags = ITEM_IS_NEW
+			} else if time.Unix(entry.ModTime, 0).Unix() != dirMtime(dirPath) {
+				iflags = ITEM_REPORT_TIME
+			} else {
+				fmt.Printf("created dir: %s (unchanged, no ndx)\n", entry.Name)
+				continue
+			}
+			if err := r.sendNonTransferRequest(i, entry.Name, iflags); err != nil {
+				return err
+			}
+			fmt.Printf("created dir: %s\n", entry.Name)
+
+		case entry.IsSymlink:
+			linkPath := filepath.Join(r.outputDir, entry.Name)
+			_, statErr := os.Lstat(linkPath)
+			isNew := statErr != nil
+			os.Remove(linkPath) // 已存在则先删除
+			if err := os.Symlink(entry.LinkName, linkPath); err != nil {
+				debugf("[PULL] warning: symlink %s -> %s: %v\n", linkPath, entry.LinkName, err)
+			} else {
+				fmt.Printf("created symlink: %s -> %s\n", entry.Name, entry.LinkName)
+			}
+			if isNew {
+				// 对应 generator.c:1038 itemize(..., ITEM_LOCAL_CHANGE, ...) + ITEM_IS_NEW
+				if err := r.sendNonTransferRequest(i, entry.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW); err != nil {
+					return err
+				}
+			}
+
+		case entry.Mode&0170000 == 0040000|0020000 && false:
+			// 设备文件占位（不支持）
+
+		default:
+			// 普通文件（含设备/特殊文件的降级处理）：完整传输
+			if !entry.IsDir && !entry.IsSymlink && (entry.IsDevice || entry.IsSpecial) {
+				debugf("[PULL] warning: skipping %s (device/special not supported)\n", entry.Name)
+				continue
+			}
+			if err := r.pullOneFile(i, entry); err != nil {
+				return err
+			}
+		}
+	}
+
+	// 5. 生成器收尾 NDX_DONE 序列（对应 generator.c:generate_files 末尾，
+	// proto 31、无 --delay-updates、--delete during/无删除的选项组合）：
+	//   EARLY_DELAY_DONE_MSG() = !delay_updates = true
+	//   EARLY_DELETE_DONE_MSG() = !(delete_during==2 || delete_after) = true
+	//   2392: write DONE                      (phase1)
+	//   2395: proto>=29 && EARLY_DELAY  → DONE (phase2)
+	//   2398: proto>=31 && EARLY_DELETE → [write_del_stats（--delete 时）] + DONE (phase3)
+	// server sender 收到第 3 个 DONE 后 ++phase(3) > max_phase(2) 退出并回写
+	// 最终 NDX_DONE（由调用方 drain）。只发 1 个会导致 server 报
+	// "connection unexpectedly closed"。
+	if r.proto >= 29 {
+		for i := 0; i < 2; i++ {
+			if err := r.SendNdx(NDX_DONE); err != nil {
+				return fmt.Errorf("send NDX_DONE phase%d: %w", i+1, err)
+			}
+		}
+		if r.proto >= 31 {
+			// 注意：pull 模式实现 --delete 后需在此处补发
+			// NDX_DEL_STATS(-3) + 5 个 varint（main.c:write_del_stats）
+			if err := r.SendNdx(NDX_DONE); err != nil {
+				return fmt.Errorf("send NDX_DONE phase3: %w", err)
+			}
+		}
+	} else {
+		if err := r.SendNdx(NDX_DONE); err != nil {
+			return fmt.Errorf("send NDX_DONE: %w", err)
+		}
+	}
+	if bw, ok := r.writer.(*bufio.Writer); ok {
+		if err := bw.Flush(); err != nil {
+			return fmt.Errorf("flush NDX_DONE: %w", err)
+		}
+	}
+
+	// 6. final goodbye（main.c:read_final_goodbye，proto>=31）：
+	// server sender 收到第 3 个 DONE 退出 send_files 循环后，回写最终
+	// NDX_DONE（--delete 时前面可能带 NDX_DEL_STATS），然后等待 goodbye：
+	// client 再发 2 个 NDX_DONE，server 对第 1 个回 echo DONE，
+	// 读完第 2 个后干净退出。
+	if r.proto >= 31 {
+		finalNdx, err := ReadNdx(r.mplex, &r.readPrevPositive, &r.readPrevNegative, true)
+		if err != nil {
+			return fmt.Errorf("read final DONE: %w", err)
+		}
+		if finalNdx == int32(-3) { // NDX_DEL_STATS：附带 5 个 varint 的删除统计
+			for i := 0; i < 5; i++ {
+				if _, err := r.mplex.ReadVarint(); err != nil {
+					return fmt.Errorf("read final del_stats: %w", err)
+				}
+			}
+			if finalNdx, err = ReadNdx(r.mplex, &r.readPrevPositive, &r.readPrevNegative, true); err != nil {
+				return fmt.Errorf("read final DONE (after stats): %w", err)
+			}
+		}
+		if finalNdx != NDX_DONE {
+			return fmt.Errorf("expected final NDX_DONE, got %d", finalNdx)
+		}
+		for i := 0; i < 2; i++ {
+			if err := r.SendNdx(NDX_DONE); err != nil {
+				return fmt.Errorf("send goodbye DONE %d: %w", i+1, err)
+			}
+			echoNdx, err := ReadNdx(r.mplex, &r.readPrevPositive, &r.readPrevNegative, true)
+			if err != nil {
+				// server 读到第 2 个 DONE 后立即退出，EOF 属正常收尾
+				if i == 1 && (err == io.EOF || isEOLError(err)) {
+					return nil
+				}
+				return fmt.Errorf("read goodbye echo %d: %w", i+1, err)
+			}
+			if echoNdx != NDX_DONE {
+				return fmt.Errorf("goodbye echo %d: expected DONE, got %d", i+1, echoNdx)
+			}
+		}
+	}
+
+	return nil
+}
+
+// isEOLError 判断错误是否为连接 EOF（含 mplex 包装后的形式）
+func isEOLError(err error) bool {
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		return true
+	}
+	return false
+}
+
+// sendNonTransferRequest 发送目录/符号链接等非传输条目的 generator 请求
+// （NDX + iflags），并消费 sender 回写的 ndx+iflags echo。
+// 对应 sender.c：iflags 无 ITEM_TRANSFER 时 write_ndx_and_attrs 只回写
+// ndx+iflags（无 sum_head/token），不消费会导致响应流错位。
+func (r *Receiver) sendNonTransferRequest(ndx int, name string, iflags uint16) error {
+	if err := r.SendNdx(int32(ndx)); err != nil {
+		return fmt.Errorf("send ndx for %s: %w", name, err)
+	}
+	if err := r.SendIflags(iflags); err != nil {
+		return fmt.Errorf("send iflags for %s: %w", name, err)
+	}
+	echoNdx, err := ReadNdx(r.mplex, &r.readPrevPositive, &r.readPrevNegative, r.proto >= 30)
+	if err != nil {
+		return fmt.Errorf("read echo ndx for %s: %w", name, err)
+	}
+	if echoNdx != int32(ndx) {
+		return fmt.Errorf("echo ndx mismatch for %s: got %d, want %d", name, echoNdx, ndx)
+	}
+	if r.proto >= 29 {
+		if _, err := ReadShortInt(r.mplex); err != nil {
+			return fmt.Errorf("read echo iflags for %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// dirMtime 返回目录的 mtime（秒），失败返回 0。
+func dirMtime(path string) int64 {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return 0
+	}
+	return fi.ModTime().Unix()
+}
+
+// pullOneFile 拉取单个普通文件：
+// 发送 generator 请求（NDX+iflags+sum_head+块校验和），
+// 读取 sender 响应，接收 token 流并重建本地文件。
+func (r *Receiver) pullOneFile(ndx int, entry *FileEntry) error {
+	localPath := filepath.Join(r.outputDir, entry.Name)
+
+	// 确保父目录存在
+	if err := os.MkdirAll(filepath.Dir(localPath), 0755); err != nil {
+		return fmt.Errorf("create dir for %s: %w", entry.Name, err)
+	}
+
+	// 发送 generator 请求：NDX + iflags + sum_head
+	if err := r.SendNdx(int32(ndx)); err != nil {
+		return fmt.Errorf("send ndx for %s: %w", entry.Name, err)
+	}
+	if err := r.SendIflags(ITEM_TRANSFER); err != nil {
+		return fmt.Errorf("send iflags for %s: %w", entry.Name, err)
+	}
+	debugf("[PULL] before send ndx for %s: mplex remaining=%d\n", entry.Name, r.mplex.BufRemaining())
+	// 块校验和：基于本地已有文件（basis）计算；文件不存在时 count=0（whole-file）
+	basisData, _ := os.ReadFile(localPath)
+	if err := r.SendBlockMetadata(localPath, entry.Size); err != nil {
+		return fmt.Errorf("send block metadata for %s: %w", entry.Name, err)
+	}
+
+	debugf("[PULL] before read response for %s: mplex remaining=%d rawlog=%d bytes\n", entry.Name, r.mplex.BufRemaining(), len(r.mplex.GetRawLog()))
+	for i := 0; i < len(r.mplex.GetRawLog()) && i < 96; i += 32 {
+		end := i + 32
+		if end > len(r.mplex.GetRawLog()) { end = len(r.mplex.GetRawLog()) }
+		debugf("[RAW] %04x: %x\n", i, r.mplex.GetRawLog()[i:end])
+	}
+	// 读取 sender 回写的 NDX+iflags+sum_head（独立解码状态）
+	respNdx, err := ReadNdx(r.mplex, &r.readPrevPositive, &r.readPrevNegative, r.proto >= 30)
+	if err != nil {
+		return fmt.Errorf("read response ndx for %s: %w", entry.Name, err)
+	}
+	if respNdx != int32(ndx) {
+		return fmt.Errorf("response ndx mismatch for %s: got %d, want %d", entry.Name, respNdx, ndx)
+	}
+	if r.proto >= 29 {
+		if _, err := ReadShortInt(r.mplex); err != nil {
+			return fmt.Errorf("read response iflags for %s: %w", entry.Name, err)
+		}
+	}
+	respCount, respBlength, respS2length, respRemainder, err := ReadSumHead(r.mplex)
+	if err != nil {
+		return fmt.Errorf("read response sum_head for %s: %w", entry.Name, err)
+	}
+
+	// 接收 token 流（literal + match 块），重建文件内容
+	data, err := r.receiveTokensForPull(basisData, int(respBlength), int(respRemainder), entry.Size)
+	if err != nil {
+		return fmt.Errorf("receive tokens for %s: %w", entry.Name, err)
+	}
+
+	// 校验总大小
+	if int64(len(data)) != entry.Size {
+		return fmt.Errorf("size mismatch for %s: got %d, want %d", entry.Name, len(data), entry.Size)
+	}
+
+	// 写入文件（临时文件 + rename，避免半成品）
+	tmpPath := localPath + ".gosync-tmp"
+	if err := os.WriteFile(tmpPath, data, os.FileMode(entry.Mode&0777)); err != nil {
+		return fmt.Errorf("write %s: %w", entry.Name, err)
+	}
+	if err := os.Rename(tmpPath, localPath); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("rename %s: %w", entry.Name, err)
+	}
+	if err := os.Chtimes(localPath, time.Unix(entry.ModTime, 0), time.Unix(entry.ModTime, 0)); err != nil {
+		return fmt.Errorf("set mtime for %s: %w", entry.Name, err)
+	}
+
+	r.filesPulled++
+	r.bytesPulled += int64(len(data))
+	fmt.Printf("pulled: %s (%d bytes, basis=%d bytes)\n", entry.Name, len(data), len(basisData))
+	_ = respCount
+	_ = respS2length
+	return nil
+}
+
+// receiveTokensForPull 接收 token 流并重建文件。
+// match token（负数）：从本地 basis 数据中复制对应块；
+// literal token（正数）：直接追加；
+// token=0：结束标记，后跟 16 字节文件校验和（必须消费）。
+func (r *Receiver) receiveTokensForPull(basisData []byte, blength, remainder int, fileSize int64) ([]byte, error) {
+	var result []byte
+
+	// 注意：即使 fileSize==0 也不能提前返回！
+	// server 对空文件的响应仍然包含 token 结束标记（write_int(0)）+ 16 字节
+	// file checksum（match.c:matched(-1) 无条件 write_int(0)，match.c:458
+	// 无条件 write_buf(sender_file_sum)）。不消费会残留 20 字节，
+	// 导致下一个请求的响应解析错位（表现为"echo ndx mismatch got -1"）。
+
+	if r.compressLevel > 0 {
+		data, err := r.compressedReaderPull(basisData, blength, remainder)
+		if err != nil {
+			return nil, err
+		}
+		// 压缩流以 END_FLAG 结束（ReadFileContents 内部消费），
+		// 流外紧跟 16 字节文件校验和（match.c:458），必须消费
+		fileSum := make([]byte, 16)
+		if _, err := io.ReadFull(r.mplex, fileSum); err != nil {
+			return nil, fmt.Errorf("read file checksum: %w", err)
+		}
+		return data, nil
+	}
+
+	rdr := r.mplex
+	for {
+		buf := make([]byte, 4)
+		if _, err := io.ReadFull(rdr, buf); err != nil {
+			return nil, fmt.Errorf("read token: %w", err)
+		}
+		token := int32(binary.LittleEndian.Uint32(buf))
+
+		if token == 0 {
+			// 消费文件校验和（protocol >= 30 默认 MD5，16 字节）
+			fileSum := make([]byte, 16)
+			if _, err := io.ReadFull(rdr, fileSum); err != nil {
+				return nil, fmt.Errorf("read file checksum: %w", err)
+			}
+			break
+		}
+
+		if token > 0 {
+			data := make([]byte, token)
+			if _, err := io.ReadFull(rdr, data); err != nil {
+				return nil, fmt.Errorf("read literal data: %w", err)
+			}
+			result = append(result, data...)
+		} else {
+			// match token: -(blockIdx+1)，从 basis 数据复制对应块
+			blockIdx := int(-token) - 1
+			off := blockIdx * blength
+			blockLen := blength
+			if remainder > 0 && off+blength >= len(basisData) {
+				blockLen = remainder
+			}
+			if off+blockLen > len(basisData) {
+				return nil, fmt.Errorf("match token %d out of basis range (basis=%d, need %d+%d)",
+					token, len(basisData), off, blockLen)
+			}
+			result = append(result, basisData[off:off+blockLen]...)
+		}
+	}
+
+	return result, nil
+}
+
+// compressedReaderPull 复用统一的压缩流状态机读取文件内容。
+// basisData 为本地 basis（match 内容来源），全 literal 时可为 nil。
+func (r *Receiver) compressedReaderPull(basisData []byte, blength, remainder int) ([]byte, error) {
+	if r.compressedReader == nil {
+		r.compressedReader = NewCompressedTokenReader(r.mplex)
+	}
+	data, err := r.compressedReader.ReadFileContents(r.mplex, basisData, blength, remainder)
+	if err != nil {
+		return nil, fmt.Errorf("read compressed token: %w", err)
+	}
+	return data, nil
 }

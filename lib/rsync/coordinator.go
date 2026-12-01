@@ -173,18 +173,28 @@ func (sc *SyncCoordinator) SyncFile(localPath, remoteName string) error {
 // 到 EOF，避免 SSH 窗口满导致双向死锁。drain 必须在 SendFiles 之后启动，
 // 避免与 sender.mplex 并发读同一 reader。
 func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
-	fmt.Fprintf(os.Stderr, "[COORD] SyncAllFiles start: %s\n", localPath)
+	debugf("[COORD] SyncAllFiles start: %s\n", localPath)
 
 	// 统一入口：直接调用 Sender.SendFiles()，与 cgo 测试路径完全一致
 	if err := sc.sender.SendFiles(localPath); err != nil {
 		return fmt.Errorf("send files: %w", err)
 	}
 
-	// SendFiles 完成后，drain server 剩余消息到 EOF。
-	// sender.mplex 在 SendFiles 内部已经消费了所有 NDX/iflags/sum_head/tokens 流，
-	// 但 server 可能在 NDX_DONE 之后还会发 MSG_STATS / MSG_INFO 等收尾消息，
-	// 不读会让 server 阻塞在写（SSH 窗口满 → 双向死锁）。
-	fmt.Fprintf(os.Stderr, "[COORD] draining server trailing messages...\n")
+	// 同步统计信息回 coordinator（供 CLI 层展示）
+	sc.stats.FilesScanned = sc.sender.filesSent
+	sc.stats.FilesCopied = sc.sender.filesSent
+	sc.stats.TotalSize = sc.sender.bytesSent
+	sc.stats.BytesCopied = sc.sender.bytesSent
+
+	// 半关闭 SSH 写方向：server 端 rsync 读到 stdin EOF 后立即收尾退出，
+	// 否则 server 会一直等待客户端数据，客户端 drain 阶段只能靠超时结束。
+	if err := sc.protocol.CloseWrite(); err != nil {
+		debugf("[COORD] warning: close write failed: %v\n", err)
+	}
+
+	// drain server 剩余消息（MSG_STATS 等）到 EOF。
+	// CloseWrite 之后 server 会主动收尾，drain 通常立即结束；
+	// 保留 10s 超时兜底（如 server 端异常挂起）。
 	drainExited := make(chan struct{})
 	go func() {
 		defer close(drainExited)
@@ -192,10 +202,9 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 		for {
 			n, err := sc.protocol.GetReader().Read(buf)
 			if n > 0 {
-				fmt.Fprintf(os.Stderr, "[COORD_DRAIN] %d bytes from server\n", n)
+				debugf("[COORD_DRAIN] %d bytes from server\n", n)
 			}
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "[COORD_DRAIN] exit: %v\n", err)
 				return
 			}
 		}
@@ -203,12 +212,10 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 
 	select {
 	case <-drainExited:
-		fmt.Fprintf(os.Stderr, "[COORD] drain exited, server connection closed\n")
-	case <-time.After(30 * time.Second):
-		fmt.Fprintf(os.Stderr, "[COORD] WARNING: drain timeout 30s, server may not have closed cleanly\n")
+	case <-time.After(10 * time.Second):
+		debugf("[COORD] WARNING: drain timeout 10s, server may not have closed cleanly\n")
 	}
 
-	fmt.Fprintf(os.Stderr, "[COORD] all done\n")
 	return nil
 }
 

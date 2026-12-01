@@ -2,6 +2,10 @@
 gosync
 gosync.exe
 *.exe
+/rsync
+/cgo_reverse_test
+/local_sender_test
+/ssh_test
 
 # Test binary
 *.test

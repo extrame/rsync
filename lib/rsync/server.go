@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"os"
 )
 
 // ServerSender 实现 server 端的 sender 角色
@@ -49,7 +48,7 @@ func (s *ServerSender) Handshake() error {
 		return fmt.Errorf("read client protocol: %w", err)
 	}
 	clientProto := binary.LittleEndian.Uint32(protoBuf)
-	fmt.Fprintf(os.Stderr, "[SERVER_SND] client protocol=%d\n", clientProto)
+	debugf("[SERVER_SND] client protocol=%d\n", clientProto)
 
 	if int(clientProto) < s.proto {
 		s.proto = int(clientProto)
@@ -70,7 +69,7 @@ func (s *ServerSender) Handshake() error {
 		return fmt.Errorf("send checksum_seed: %w", err)
 	}
 
-	fmt.Fprintf(os.Stderr, "[SERVER_SND] handshake done: proto=%d compat=0x%X seed=0x%08X\n",
+	debugf("[SERVER_SND] handshake done: proto=%d compat=0x%X seed=0x%08X\n",
 		s.proto, s.compatFlags, s.checksumSeed)
 
 	return nil
@@ -88,9 +87,9 @@ func (s *ServerSender) Run() error {
 		return fmt.Errorf("collect files: %w", err)
 	}
 
-	fmt.Fprintf(os.Stderr, "[SERVER_SND] sending file list (%d files):\n", len(files))
+	debugf("[SERVER_SND] sending file list (%d files):\n", len(files))
 	for i, f := range files {
-		fmt.Fprintf(os.Stderr, "[SERVER_SND]   [%d] %s (%d bytes)\n", i, f.Name, len(f.Data))
+		debugf("[SERVER_SND]   [%d] %s (%d bytes)\n", i, f.Name, len(f.Data))
 	}
 
 	// 使用现有的 sender 发送文件列表
@@ -106,7 +105,7 @@ func (s *ServerSender) Run() error {
 	// 3. 等待 client receiver 发送 NDX+iflags+sum_head
 	// 在 server-client 模式下，client receiver 充当 generator，发送 NDX
 	// server sender 接收 NDX，查找对应文件，发送 tokens
-	fmt.Fprintf(os.Stderr, "[SERVER_SND] File list sent, entering NDX loop...\n")
+	debugf("[SERVER_SND] File list sent, entering NDX loop...\n")
 
 	for {
 		ndx, err := sender.ReadNdx()
@@ -114,7 +113,7 @@ func (s *ServerSender) Run() error {
 			return fmt.Errorf("read ndx: %w", err)
 		}
 
-		fmt.Fprintf(os.Stderr, "[SERVER_SND] got NDX=%d\n", ndx)
+		debugf("[SERVER_SND] got NDX=%d\n", ndx)
 
 		if ndx == NDX_DONE {
 			break
@@ -144,7 +143,7 @@ func (s *ServerSender) Run() error {
 		// 转发 NDX+iflags+sum_head 给 receiver（在 SSH 模式下不需要转发）
 		// 在 cgo 模式下，server sender 需要转发给 receiver
 		// 这里我们是 server sender，直接处理，不需要转发
-		fmt.Fprintf(os.Stderr, "[SERVER_SND]   iflags=0x%04X count=%d blength=%d\n",
+		debugf("[SERVER_SND]   iflags=0x%04X count=%d blength=%d\n",
 			iflags, meta.Count, meta.BlockLength)
 
 		// 发送 tokens
@@ -152,11 +151,11 @@ func (s *ServerSender) Run() error {
 			return fmt.Errorf("send tokens for %s: %w", file.Name, err)
 		}
 
-		fmt.Fprintf(os.Stderr, "[SERVER_SND]   sent tokens for %s (%d bytes)\n",
+		debugf("[SERVER_SND]   sent tokens for %s (%d bytes)\n",
 			file.Name, len(file.Data))
 	}
 
-	fmt.Fprintf(os.Stderr, "[SERVER_SND] All files sent successfully\n")
+	debugf("[SERVER_SND] All files sent successfully\n")
 	return nil
 }
 
@@ -219,7 +218,7 @@ func (s *ServerReceiver) Handshake() error {
 		return fmt.Errorf("send checksum_seed: %w", err)
 	}
 
-	fmt.Fprintf(os.Stderr, "[SERVER_RECV] handshake done: proto=%d compat=0x%X seed=0x%08X\n",
+	debugf("[SERVER_RECV] handshake done: proto=%d compat=0x%X seed=0x%08X\n",
 		s.proto, s.compatFlags, s.checksumSeed)
 
 	return nil

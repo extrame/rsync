@@ -105,6 +105,7 @@ func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.S
 	coordinator := NewSyncCoordinator(sshConfig)
 	coordinator.verbose = r.options.Verbose
 	coordinator.archive = r.options.Archive
+	coordinator.SetDelete(r.options.Delete)
 	if r.options.Compress {
 		level := r.options.CompressLevel
 		if level <= 0 {
@@ -139,6 +140,29 @@ func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.S
 func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.SSHConfig) error {
 	r.Printf("downloading from remote server...")
 
+	if r.options.DryRun {
+		// 干跑：连接后仅列出远端文件
+		sshConfig := &SSHConfig{
+			User: config.User, Host: config.Host, Port: config.Port,
+			KeyFile: config.KeyFile, Timeout: 60, AgentSignTimeout: 60,
+			DialRetries: 3, DialRetryDelay: 2,
+		}
+		coordinator := NewSyncCoordinator(sshConfig)
+		coordinator.archive = r.options.Archive
+		if err := coordinator.Connect(remotePath, false); err != nil {
+			return fmt.Errorf("failed to connect to remote rsync: %w", err)
+		}
+		defer coordinator.Close()
+		files, err := coordinator.ReadRemoteFileList()
+		if err != nil {
+			return fmt.Errorf("failed to read remote file list: %w", err)
+		}
+		for _, fi := range files {
+			r.Printf("would sync: %s (%d bytes)", fi.Name, fi.Size)
+		}
+		return nil
+	}
+
 	sshConfig := &SSHConfig{
 		User:             config.User,
 		Host:             config.Host,
@@ -150,27 +174,55 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 		DialRetryDelay:   2,
 	}
 
-	coordinator := NewSyncCoordinator(sshConfig)
-	if err := coordinator.Connect(remotePath, false); err != nil {
-		return fmt.Errorf("failed to connect to remote rsync: %w", err)
+	r.stats.StartTime = time.Now()
+
+	// 建立协议连接：远程启动 rsync --server --sender（远程是 sender）
+	proto := NewProtocol()
+	proto.archive = r.options.Archive
+	proto.compress = r.options.Compress
+	proto.deleteMode = false
+	if err := proto.Connect(sshConfig, remotePath, false); err != nil {
+		return fmt.Errorf("rsync protocol connection failed: %w", err)
 	}
-	defer coordinator.Close()
+	defer proto.Close()
 
-	files, err := coordinator.ReadRemoteFileList()
-	if err != nil {
-		return fmt.Errorf("failed to read remote file list: %w", err)
+	// 构建 Go receiver（generator + receiver 双角色）
+	recv := NewReceiver(proto.GetReader(), proto.GetWriter(), localPath)
+	recv.proto = proto.Proto()
+	recv.compatFlags = proto.CompatFlags()
+	recv.checksumSeed = proto.ChecksumSeed()
+	recv.SetPreserveUIDGID(r.options.Archive, r.options.Archive)
+	if r.options.Compress {
+		recv.SetCompressLevel(6)
 	}
 
-	r.Printf("found %d remote files", len(files))
+	if err := recv.PullFromRemote(); err != nil {
+		return fmt.Errorf("pull failed: %w", err)
+	}
 
-	for _, fi := range files {
-		if r.options.Verbose {
-			fmt.Printf("downloading: %s (%d bytes)\n", fi.Path, fi.Size)
+	// 半关闭写方向，drain server 收尾消息到 EOF
+	if err := proto.CloseWrite(); err != nil {
+		r.Printf("warning: close write failed: %v", err)
+	}
+	drainBuf := make([]byte, 32768)
+	drainDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(drainDeadline) {
+		n, err := proto.GetReader().Read(drainBuf)
+		if n > 0 {
+			debugf("[PULL_DRAIN] %d bytes from server\n", n)
 		}
-
-		r.stats.FilesCopied++
-		r.stats.BytesCopied += int64(fi.Size)
+		if err != nil {
+			break
+		}
 	}
+
+	r.stats.EndTime = time.Now()
+	r.stats.FilesScanned = recv.filesPulled
+	r.stats.FilesCopied = recv.filesPulled
+	r.stats.BytesCopied = recv.bytesPulled
+	r.stats.TotalSize = recv.bytesPulled
+
+	r.printStats()
 
 	return nil
 }

@@ -16,6 +16,17 @@ const (
 	MSG_LOG    = 3
 )
 
+
+// debugEnabled 由环境变量 GOSYNC_DEBUG 控制，调试输出默认关闭
+var debugEnabled = os.Getenv("GOSYNC_DEBUG") != ""
+
+// debugf 仅在 GOSYNC_DEBUG 非空时输出调试信息到 stderr
+func debugf(format string, args ...interface{}) {
+	if debugEnabled {
+		fmt.Fprintf(os.Stderr, format, args...)
+	}
+}
+
 // XMIT flags — file list entry 传输标志
 // 参考 rsync.h:47-65
 const (
@@ -137,7 +148,7 @@ func (m *MultiplexedReader) Read(p []byte) (int, error) {
 		tag := binary.LittleEndian.Uint32(tagBuf)
 		msgBytes := int(tag & 0xFFFFFF)
 		tagType := int(tag>>24) - MPLEX_BASE
-		fmt.Fprintf(os.Stderr, "[DBG_MPLEX] tagBuf=%x len=%d type=%d\n", tagBuf, msgBytes, tagType)
+		debugf("[DBG_MPLEX] tagBuf=%x len=%d type=%d\n", tagBuf, msgBytes, tagType)
 
 		if m.logging {
 			m.rawLog = append(m.rawLog, tagBuf...)
@@ -154,6 +165,11 @@ func (m *MultiplexedReader) Read(p []byte) (int, error) {
 			if err != nil {
 				return totalRead, err
 			}
+			head := rawMsg
+			if len(head) > 16 {
+				head = head[:16]
+			}
+			debugf("[DBG_MPLEX_DATA] len=%d payload_head=%x\n", msgBytes, head)
 			if m.logging {
 				m.rawLog = append(m.rawLog, rawMsg...)
 			}
@@ -195,7 +211,7 @@ func (m *MultiplexedReader) Read(p []byte) (int, error) {
 				if m.logging {
 					m.rawLog = append(m.rawLog, msgData...)
 				}
-				fmt.Fprintf(os.Stderr, "[DBG_MPLEX] non-DATA type=%d payload=%s\n", tagType, string(msgData))
+				debugf("[DBG_MPLEX] non-DATA type=%d payload=%s\n", tagType, string(msgData))
 			}
 		}
 	}
@@ -408,7 +424,7 @@ func ReadNdx(r io.Reader, prevPositive, prevNegative *int32, useIncremental bool
 	if _, err := io.ReadFull(r, b[:]); err != nil {
 		return 0, err
 	}
-	fmt.Fprintf(os.Stderr, "[DBG_NDX] byte=0x%02X\n", b[0])
+	debugf("[DBG_NDX] byte=0x%02X\n", b[0])
 
 	if b[0] == 0 {
 		return NDX_DONE, nil
@@ -530,12 +546,12 @@ func WriteMultiplexed(w io.Writer, data []byte) (int, error) {
 	copy(buf[4:], data)
 
 	// 调试：打印实际写入的字节（前 32 字节）
-	fmt.Fprintf(os.Stderr, "[MPLEX_WRITE] len(data)=%d cap(data)=%d len(buf)=%d tag=0x%08X\n",
+	debugf("[MPLEX_WRITE] len(data)=%d cap(data)=%d len(buf)=%d tag=0x%08X\n",
 		len(data), cap(data), len(buf), tag)
 	if len(buf) <= 32 {
-		fmt.Fprintf(os.Stderr, "[MPLEX_WRITE] buf=%x\n", buf)
+		debugf("[MPLEX_WRITE] buf=%x\n", buf)
 	} else {
-		fmt.Fprintf(os.Stderr, "[MPLEX_WRITE] head=%x...\n", buf[:32])
+		debugf("[MPLEX_WRITE] head=%x...\n", buf[:32])
 	}
 
 	n, err := w.Write(buf)
@@ -543,7 +559,7 @@ func WriteMultiplexed(w io.Writer, data []byte) (int, error) {
 		return n, err
 	}
 	if n != len(buf) {
-		fmt.Fprintf(os.Stderr, "[MPLEX_WRITE] PARTIAL WRITE: wrote %d/%d bytes\n", n, len(buf))
+		debugf("[MPLEX_WRITE] PARTIAL WRITE: wrote %d/%d bytes\n", n, len(buf))
 	}
 	return n, nil
 }

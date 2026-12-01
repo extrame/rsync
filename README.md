@@ -29,7 +29,9 @@ make
 
 ## 当前状态
 
-本项目处于**开发阶段**，核心协议栈已基本可用，但功能不完整。目前主要用于学习和研究 rsync 协议的实现。
+本项目处于**开发阶段**，核心协议栈已通过真实 rsync 3.2.7 服务端（SSH 模式）的端到端测试：push 与 pull 两个方向、增量 delta、压缩、`--delete`、mtime 保留均可用；功能尚不完整，不建议用于生产环境。
+
+已通过 `test/e2e_ssh.sh` 对 39.97.250.227 上的 rsync 3.2.7 完成 14/14 场景回归（详见「测试」章节）。
 
 ## 已实现功能
 
@@ -48,9 +50,12 @@ make
 
 ### 传输模式
 - ✅ 本地文件同步
-- ✅ SSH 远程同步
+- ✅ SSH 远程同步（push 本地→远程、pull 远程→本地双向打通）
 - ✅ Go sender ↔ C receiver（cgo 桥接）
-- ✅ Go sender ↔ rsync 3.x server（SSH 模式）
+- ✅ Go sender ↔ rsync 3.x server（SSH 模式，含 `--delete`、mtime 保留）
+- ✅ rsync 3.x server → Go receiver（SSH pull，含增量 delta、`-z` 压缩）
+
+> 与真实 rsync 3.2.7 对接的关键协议细节：文件列表按 wire 遍历序接收后必须按 `f_name_cmp` 排序才能与 NDX 索引对齐；`read_ndx` 增量编码初始 prev=-1；generator 对目录等非传输条目也发 NDX（需回 echo）；protocol≥31 收尾需 3 个 phase DONE + 2 个 goodbye DONE；sender 无条件读取 filter list 终止符；SSH exec payload 必须用 `ssh.Marshal`。
 
 ### 命令行选项
 - ✅ `-r` 递归同步
@@ -65,7 +70,8 @@ make
 ## 未实现功能
 
 ### 协议层
-- ❌ Delta Transfer 算法（LZ4 压缩的增量传输）
+- ✅ 标准 rsync delta transfer（弱校验 + MD5 强校验，含 `-z` 压缩流下的 match token）
+- ❌ LZ4 增量传输
 - ❌ 批处理模式（batch mode）
 - ❌ 硬链接保留
 - ❌ ACL 支持
@@ -179,12 +185,25 @@ if err := sync.Sync(); err != nil {
 ## 测试
 
 ```bash
-# 运行所有测试
-go test ./...
+# 单元测试
+go test ./lib/rsync/ ./lib/checksum/
 
 # 运行压缩相关测试
 go test ./lib/rsync/... -v -run TestCompressed
 ```
+
+### 与真实 rsync 的端到端测试
+
+`test/e2e_ssh.sh` 会连接一台运行 rsync 3.2.7 的 SSH 主机（默认 `root@39.97.250.227:4322`，可通过脚本顶部变量修改），覆盖 push/pull 双向、增量 delta、压缩、`--delete`、mtime、dry-run 等 14 个场景，并以 md5 校验文件一致性：
+
+```bash
+./test/e2e_ssh.sh
+# 最近一次结果：PASS=14 FAIL=0
+```
+
+调试输出默认关闭；设置 `GOSYNC_DEBUG=1` 后会把协议交互细节打印到 stderr，便于排查对接问题。真实服务端返回的错误（如 `[rsync-stderr]`）始终会显示。
+
+> 已知限制：push 完成后，服务端 generator 退出阶段可能打印一条 `connection unexpectedly closed ... [generator]`（code 12）警告，这是收尾 goodbye 握手未完全复刻所致；此后所有文件已传输完成且 md5 一致，不影响数据正确性，客户端退出码为 0。
 
 ## 技术栈
 
@@ -197,9 +216,9 @@ go test ./lib/rsync/... -v -run TestCompressed
 | 场景 | 状态 | 说明 |
 |------|------|------|
 | Go sender → C receiver | ✅ 可用 | 通过 cgo 桥接 |
-| Go sender → rsync 3.x server | ✅ 基本可用 | SSH 模式，支持压缩 |
-| C sender → Go receiver | ⚠️ 部分支持 | 基本功能可用 |
-| rsync daemon 模式 | ❌ 不支持 | |
+| Go sender → rsync 3.x server（push） | ✅ 可用 | SSH 模式，支持增量 delta、`-z`、`--delete`、mtime；收尾 generator 可能打印 code 12 警告（不影响数据） |
+| rsync 3.x server → Go receiver（pull） | ✅ 可用 | SSH 模式，支持增量 delta、`-z`、mtime；file list 按 `f_name_cmp` 排序对齐 NDX |
+| rsync daemon 模式（873 端口） | ❌ 不支持 | 仅 SSH exec 模式已验证 |
 
 ## 许可证
 

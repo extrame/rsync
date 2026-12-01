@@ -16,6 +16,27 @@ func New() *Checksum {
 	return &Checksum{}
 }
 
+// WeakChecksum 计算 rsync 风格的块弱校验和。
+// 严格对应 checksum.c:get_checksum1（CHAR_OFFSET=0，rsync.h:43）：
+//
+//	uint32 get_checksum1(char *buf1, int32 len) {
+//		schar *buf = (schar *)buf1;
+//		s1 = s2 = 0;
+//		for (i = 0; i < (len-4); i+=4) {
+//			s2 += 4*(s1 + buf[i]) + 3*buf[i+1] + 2*buf[i+2] + buf[i+3] + 10*CHAR_OFFSET;
+//			s1 += (buf[i+0] + buf[i+1] + buf[i+2] + buf[i+3] + 4*CHAR_OFFSET);
+//		}
+//		for (; i < len; i++) {
+//			s1 += (buf[i]+CHAR_OFFSET); s2 += s1;
+//		}
+//		return (s1 & 0xffff) + (s2 << 16);
+//	}
+//
+// 关键点（与 Adler-32 完全不同，混淆会导致 delta 匹配全部失败）：
+//   - 无取模运算：uint32 自然溢出回绕；
+//   - 结果是 (s1 & 0xffff) + (s2 << 16)，不是 (s2<<16)|s1；
+//   - buf 是 schar（signed char）：字节值 >= 0x80 时按负数参与累加；
+//   - 4 字节展开循环的边界是 i < len-4（不是 i+4 <= len）。
 func (c *Checksum) WeakChecksum(data []byte) uint32 {
 	if len(data) == 0 {
 		return 0
@@ -23,12 +44,20 @@ func (c *Checksum) WeakChecksum(data []byte) uint32 {
 
 	var s1, s2 uint32 = 0, 0
 
-	for i := 0; i < len(data); i++ {
-		s1 = (s1 + uint32(data[i])) % 65521
-		s2 = (s2 + s1) % 65521
+	// schar 语义：字节按 signed char 取值（>=0x80 为负数）
+	b := func(k int) uint32 { return uint32(int32(int8(data[k]))) }
+
+	i := 0
+	for ; i < len(data)-4; i += 4 {
+		s2 += 4*(s1+b(i)) + 3*b(i+1) + 2*b(i+2) + b(i+3)
+		s1 += b(i) + b(i+1) + b(i+2) + b(i+3)
+	}
+	for ; i < len(data); i++ {
+		s1 += uint32(int32(int8(data[i])))
+		s2 += s1
 	}
 
-	return (s2 << 16) | s1
+	return (s1 & 0xffff) + (s2 << 16)
 }
 
 func (c *Checksum) RollingChecksum(data []byte) uint32 {

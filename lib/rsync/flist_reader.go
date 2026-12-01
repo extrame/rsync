@@ -30,6 +30,7 @@ type FileEntry struct {
 	IsDevice    bool   // 是否是设备文件
 	IsSpecial   bool   // 是否是特殊文件
 	HlinkIndex  int    // 硬链接引用索引（-1 表示无硬链接）
+	Active      bool   // 排序去重后是否仍激活（对应 F_IS_ACTIVE；去重保留槽位）
 }
 
 // FileList 表示 rsync 的文件列表
@@ -167,6 +168,11 @@ func (r *FileListReader) ReadFileList() (*FileList, error) {
 		flist.Entries = append(flist.Entries, *entry)
 	}
 
+	// 关键：对应 recv_file_list 末尾的 flist_sort_and_clean(flist, relative_paths)。
+	// sender 在 wire 上按遍历顺序发送，收端必须排序后才能让 NDX 索引与
+	// sender 端排序后的数组对齐（wire 顺序 ≠ 索引顺序）。
+	flist.SortAndClean()
+
 	flist.RawBytes = r.mplex.GetRawLog()
 	return flist, nil
 }
@@ -177,6 +183,7 @@ func (r *FileListReader) readOneFileEntry(xflags uint16) (*FileEntry, error) {
 	entry := &FileEntry{
 		Flags:      xflags,
 		HlinkIndex: -1,
+		Active:     true,
 	}
 
 	// ==========================================
