@@ -16,6 +16,17 @@ const (
 	MSG_LOG    = 3
 )
 
+
+// debugEnabled 由环境变量 GOSYNC_DEBUG 控制，调试输出默认关闭
+var debugEnabled = os.Getenv("GOSYNC_DEBUG") != ""
+
+// debugf 仅在 GOSYNC_DEBUG 非空时输出调试信息到 stderr
+func debugf(format string, args ...interface{}) {
+	if debugEnabled {
+		fmt.Fprintf(os.Stderr, format, args...)
+	}
+}
+
 // XMIT flags — file list entry 传输标志
 // 参考 rsync.h:47-65
 const (
@@ -137,7 +148,7 @@ func (m *MultiplexedReader) Read(p []byte) (int, error) {
 		tag := binary.LittleEndian.Uint32(tagBuf)
 		msgBytes := int(tag & 0xFFFFFF)
 		tagType := int(tag>>24) - MPLEX_BASE
-		fmt.Fprintf(os.Stderr, "[DBG_MPLEX] tagBuf=%x len=%d type=%d\n", tagBuf, msgBytes, tagType)
+		debugf("[DBG_MPLEX] tagBuf=%x len=%d type=%d\n", tagBuf, msgBytes, tagType)
 
 		if m.logging {
 			m.rawLog = append(m.rawLog, tagBuf...)
@@ -154,6 +165,11 @@ func (m *MultiplexedReader) Read(p []byte) (int, error) {
 			if err != nil {
 				return totalRead, err
 			}
+			head := rawMsg
+			if len(head) > 16 {
+				head = head[:16]
+			}
+			debugf("[DBG_MPLEX_DATA] len=%d payload_head=%x\n", msgBytes, head)
 			if m.logging {
 				m.rawLog = append(m.rawLog, rawMsg...)
 			}
@@ -195,7 +211,7 @@ func (m *MultiplexedReader) Read(p []byte) (int, error) {
 				if m.logging {
 					m.rawLog = append(m.rawLog, msgData...)
 				}
-				fmt.Fprintf(os.Stderr, "[DBG_MPLEX] non-DATA type=%d payload=%s\n", tagType, string(msgData))
+				debugf("[DBG_MPLEX] non-DATA type=%d payload=%s\n", tagType, string(msgData))
 			}
 		}
 	}
@@ -408,7 +424,7 @@ func ReadNdx(r io.Reader, prevPositive, prevNegative *int32, useIncremental bool
 	if _, err := io.ReadFull(r, b[:]); err != nil {
 		return 0, err
 	}
-	fmt.Fprintf(os.Stderr, "[DBG_NDX] byte=0x%02X\n", b[0])
+	debugf("[DBG_NDX] byte=0x%02X\n", b[0])
 
 	if b[0] == 0 {
 		return NDX_DONE, nil
@@ -512,22 +528,40 @@ func (m *MultiplexedReader) ReadVarlong(minBytes int) (int64, error) {
 
 // WriteMultiplexed 用 multiplexed 格式发送数据
 // tag = (length & 0xFFFFFF) | ((MPLEX_BASE + MSG_DATA) << 24)
+// WriteMultiplexed 写入一个 multiplexed MSG_DATA 帧：[4 字节 LE tag][data]
+//
+// 关键：tag 和 data 必须合并成单次 Write 调用，避免底层 io.Writer
+// （如 cgo bridge 的 RsyncServer.Write）两次独立 write 导致：
+//  1. 部分写入（write 返回 n < len）时丢失字节——WriteMultiplexed 不重试
+//  2. pipe 两次 write 之间被其他 writer 插入，造成字节流交错
+//
+// 合并后单次 Write 让 cgo 的 write() 一次性把 tag+data 写入 pipe，
+// 保证 mplex 帧字节连续，server 端 mplex parser 不会错位。
 func WriteMultiplexed(w io.Writer, data []byte) (int, error) {
 	tag := uint32(len(data)&0xFFFFFF) | uint32((MPLEX_BASE+MSG_DATA)<<24)
-	tagBytes := make([]byte, 4)
-	binary.LittleEndian.PutUint32(tagBytes, tag)
 
-	n1, err := w.Write(tagBytes)
+	// 合并 tag + data 到单个 buffer，一次性 Write
+	buf := make([]byte, 4+len(data))
+	binary.LittleEndian.PutUint32(buf[:4], tag)
+	copy(buf[4:], data)
+
+	// 调试：打印实际写入的字节（前 32 字节）
+	debugf("[MPLEX_WRITE] len(data)=%d cap(data)=%d len(buf)=%d tag=0x%08X\n",
+		len(data), cap(data), len(buf), tag)
+	if len(buf) <= 32 {
+		debugf("[MPLEX_WRITE] buf=%x\n", buf)
+	} else {
+		debugf("[MPLEX_WRITE] head=%x...\n", buf[:32])
+	}
+
+	n, err := w.Write(buf)
 	if err != nil {
-		return n1, err
+		return n, err
 	}
-
-	if len(data) > 0 {
-		n2, err := w.Write(data)
-		return n1 + n2, err
+	if n != len(buf) {
+		debugf("[MPLEX_WRITE] PARTIAL WRITE: wrote %d/%d bytes\n", n, len(buf))
 	}
-
-	return n1, nil
+	return n, nil
 }
 
 // WriteVarintRaw 直接向 io.Writer 写入 varint（不经过 MultiplexedWriter）

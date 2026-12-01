@@ -115,13 +115,13 @@ func getSSHAgent() (agent.Agent, error) {
 	a := &winAgent{}
 	keys, err := a.newList()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[DEBUG] ssh-agent not available: %v\n", err)
+		debugf("[DEBUG] ssh-agent not available: %v\n", err)
 		return nil, nil
 	}
 	if len(keys) == 0 {
-		fmt.Fprintf(os.Stderr, "[DEBUG] ssh-agent has no keys\n")
+		debugf("[DEBUG] ssh-agent has no keys\n")
 		return nil, nil
 	}
-	fmt.Fprintf(os.Stderr, "[DEBUG] ssh-agent found %d keys\n", len(keys))
+	debugf("[DEBUG] ssh-agent found %d keys\n", len(keys))
 	return a, nil
 }

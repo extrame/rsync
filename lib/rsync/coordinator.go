@@ -155,138 +155,65 @@ func (sc *SyncCoordinator) SyncFile(localPath, remoteName string) error {
 	return nil
 }
 
+// SyncAllFiles 完整复用 Sender.SendFiles() 高层入口。
+//
+// 这是与生产 main.go SSH 模式和 cgo 测试模式走同一份代码路径的关键：
+// 不在 coordinator 层重新编排 NDX 循环、转发、压缩等协议步骤，避免与
+// Sender.SendFiles() 产生偏差。
+//
+// 数据流（client sender push → server receiver）：
+//   server generator (fork in --server) → mplex → client sender (ReadNdx/ReadIflags/ReadBlockMetadata)
+//   client sender (ForwardToReceiver + SendTokens) → SSH stdin → server receiver
+//
+// server 端的标准 rsync --server 二进制会 fork generator + receiver，
+// generator 通过 mplex 发 NDX+iflags+sum_head 给 client sender，
+// sender 转发给同在 server 端的 receiver，receiver 完成后回 NDX_DONE。
+//
+// SendFiles() 完成后启动 drain goroutine 消费 server 收尾消息（MSG_STATS 等）
+// 到 EOF，避免 SSH 窗口满导致双向死锁。drain 必须在 SendFiles 之后启动，
+// 避免与 sender.mplex 并发读同一 reader。
 func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
-	fmt.Fprintf(os.Stderr, "[COORD] SyncAllFiles start: %s\n", localPath)
-	files, err := sc.collectFilesToSend(localPath)
-	if err != nil {
-		return err
+	debugf("[COORD] SyncAllFiles start: %s\n", localPath)
+
+	// 统一入口：直接调用 Sender.SendFiles()，与 cgo 测试路径完全一致
+	if err := sc.sender.SendFiles(localPath); err != nil {
+		return fmt.Errorf("send files: %w", err)
 	}
 
-	sc.stats.FilesScanned = len(files)
-	fmt.Fprintf(os.Stderr, "[COORD] collected %d files\n", len(files))
+	// 同步统计信息回 coordinator（供 CLI 层展示）
+	sc.stats.FilesScanned = sc.sender.filesSent
+	sc.stats.FilesCopied = sc.sender.filesSent
+	sc.stats.TotalSize = sc.sender.bytesSent
+	sc.stats.BytesCopied = sc.sender.bytesSent
 
-	// 1. 发送 filter rules（单向：sender 发送，receiver 接收）
-	fmt.Fprintf(os.Stderr, "[COORD] sending filter rules...\n")
-	if err := sc.sender.SendFilterRules(); err != nil {
-		return fmt.Errorf("send filter rules: %w", err)
+	// 半关闭 SSH 写方向：server 端 rsync 读到 stdin EOF 后立即收尾退出，
+	// 否则 server 会一直等待客户端数据，客户端 drain 阶段只能靠超时结束。
+	if err := sc.protocol.CloseWrite(); err != nil {
+		debugf("[COORD] warning: close write failed: %v\n", err)
 	}
-	fmt.Fprintf(os.Stderr, "[COORD] filter rules sent\n")
 
-	// 2. 发送 file list
-	fmt.Fprintf(os.Stderr, "[COORD] sending file list...\n")
-	if err := sc.sender.SendFileList(files); err != nil {
-		return fmt.Errorf("send file list: %w", err)
-	}
-	fmt.Fprintf(os.Stderr, "[COORD] file list sent\n")
-
-	// 3. 进入 NDX 循环（压缩已在握手阶段协商）
-	sc.sender.EnableRawLog()
-
-	// 4. 循环读取 NDX，发送 tokens
-	firstNdx := true
-	for {
-		fmt.Fprintf(os.Stderr, "[COORD] waiting for NDX...\n")
-		if sc.sender.MplexBufRemaining() > 0 {
-			fmt.Fprintf(os.Stderr, "[COORD] mplex has %d bytes buffered\n", sc.sender.MplexBufRemaining())
-		}
-
-		var ndx int32
-		var err error
-		if firstNdx {
-			ndxChan := make(chan struct{ ndx int32; err error }, 1)
-			go func() {
-				n, e := sc.sender.ReadNdx()
-				ndxChan <- struct{ ndx int32; err error }{n, e}
-			}()
-			select {
-			case res := <-ndxChan:
-				ndx, err = res.ndx, res.err
-			case <-time.After(10 * time.Second):
-				raw := sc.sender.GetRawLog()
-				fmt.Fprintf(os.Stderr, "[COORD] TIMEOUT waiting for first NDX. Raw received (%d bytes):\n% x\n", len(raw), raw)
-				return fmt.Errorf("timeout waiting for first NDX after 10s (%d bytes received)", len(raw))
+	// drain server 剩余消息（MSG_STATS 等）到 EOF。
+	// CloseWrite 之后 server 会主动收尾，drain 通常立即结束；
+	// 保留 10s 超时兜底（如 server 端异常挂起）。
+	drainExited := make(chan struct{})
+	go func() {
+		defer close(drainExited)
+		buf := make([]byte, 32768)
+		for {
+			n, err := sc.protocol.GetReader().Read(buf)
+			if n > 0 {
+				debugf("[COORD_DRAIN] %d bytes from server\n", n)
 			}
-			firstNdx = false
-		} else {
-			ndx, err = sc.sender.ReadNdx()
-		}
-		if err != nil {
-			return fmt.Errorf("read ndx: %w", err)
-		}
-		fmt.Fprintf(os.Stderr, "[COORD] got ndx=%d\n", ndx)
-		if ndx == NDX_DONE {
-			fmt.Fprintf(os.Stderr, "[COORD] NDX_DONE received, finishing...\n")
-			break
-		}
-		if ndx < 0 {
-			return fmt.Errorf("unexpected ndx: %d", ndx)
-		}
-		// NDX=0 对应 "." 目录条目（在 SendFileList 中自动添加）
-		// NDX>0 对应 files[ndx-1]
-		var fileData []byte
-		var fileName string
-		if ndx == 0 {
-			fileName = "."
-		} else {
-			idx := int(ndx) - 1
-			if idx >= len(files) {
-				return fmt.Errorf("ndx %d out of range (max %d)", ndx, len(files))
-			}
-			fileData = files[idx].Data
-			fileName = files[idx].Name
-		}
-
-		fmt.Fprintf(os.Stderr, "[COORD] ndx=%d file=%s size=%d\n", ndx, fileName, len(fileData))
-
-		if sc.verbose {
-			fmt.Printf("  %s: %d bytes\n", fileName, len(fileData))
-		}
-
-		// 协议 >= 29 时 generator 在 NDX 之后会发送 iflags（itemize 输出），
-		// 必须消费掉这些字节，否则 ReadBlockMetadata 会读到错误的 iflags 数据。
-		var iflags uint16
-		if sc.sender.Protocol() >= 29 {
-			iflags, err = sc.sender.ReadIflags()
 			if err != nil {
-				return fmt.Errorf("read iflags for %s: %w", fileName, err)
+				return
 			}
-			fmt.Fprintf(os.Stderr, "[COORD] iflags=0x%04X (ITEM_TRANSFER=%v)\n", iflags, iflags&ITEM_TRANSFER != 0)
 		}
+	}()
 
-		// 目录条目（iflags 不含 ITEM_TRANSFER）：
-		// 不读 sum_head，不发 token，直接跳过
-		// 参考 sender.c:292-311
-		if iflags&ITEM_TRANSFER == 0 {
-			fmt.Fprintf(os.Stderr, "[COORD] skip dir (no transfer): %s\n", fileName)
-			continue
-		}
-
-		meta, err := sc.sender.ReadBlockMetadata()
-		if err != nil {
-			return fmt.Errorf("read block metadata for %s: %w", fileName, err)
-		}
-		fmt.Fprintf(os.Stderr, "[COORD] sum_head: count=%d blength=%d s2length=%d remainder=%d\n",
-			meta.Count, meta.BlockLength, meta.S2Length, meta.Remainder)
-
-		fmt.Fprintf(os.Stderr, "[COORD] sending tokens for %s...\n", fileName)
-		if err := sc.sender.SendTokens(meta, fileData); err != nil {
-			return fmt.Errorf("send tokens for %s: %w", fileName, err)
-		}
-		fmt.Fprintf(os.Stderr, "[COORD] tokens sent for %s\n", fileName)
-
-		// Flush 确保 token 数据发送到服务器
-		if err := sc.sender.Flush(); err != nil {
-			return fmt.Errorf("flush after sending tokens for %s: %w", fileName, err)
-		}
-
-		sc.stats.FilesCopied++
-		sc.stats.TotalSize += int64(len(fileData))
-		sc.stats.BytesCopied += int64(len(fileData))
-	}
-
-	// 5. 关闭压缩流
-	if err := sc.sender.FinishCompression(); err != nil {
-		return fmt.Errorf("finish compression: %w", err)
+	select {
+	case <-drainExited:
+	case <-time.After(10 * time.Second):
+		debugf("[COORD] WARNING: drain timeout 10s, server may not have closed cleanly\n")
 	}
 
 	return nil

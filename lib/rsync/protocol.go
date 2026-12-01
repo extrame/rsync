@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"gitee.com/extrame/rsync/lib/checksum"
@@ -26,13 +27,32 @@ type SSHConfig struct {
 	KeyFile  string
 	Password string
 	Timeout  int
+
+	// DisableAgent 禁用 ssh-agent 认证（默认 false）。
+	// 设置为 true 时，不会尝试从 ssh-agent 获取密钥，避免硬件密钥
+	//（如 YubiKey）签名超时导致连接失败。
+	DisableAgent bool
+
+	// AgentSignTimeout 是 ssh-agent 签名操作的超时时间（秒）。
+	// 默认 60 秒。硬件密钥（如 YubiKey）需要用户输入 PIN 或触摸，
+	// 5 秒默认超时太短。
+	AgentSignTimeout int
+
+	// DialRetries 是 SSH 拨号的重试次数（含首次）。
+	// 默认 1（不重试）。
+	DialRetries int
+
+	// DialRetryDelay 是重试之间的等待时间（秒）。
+	// 默认 2 秒。
+	DialRetryDelay int
 }
 
 type Protocol struct {
 	reader       *bufio.Reader
 	writer       *bufio.Writer
-	session      *ssh.Session
 	client       *ssh.Client
+	chan_        ssh.Channel // exec 通道（支持 CloseWrite 半关闭与 exit-status）
+	exitCode     int         // 远端 rsync 进程退出码；-1 表示未知
 	proto        int
 	compatFlags  int32
 	checksumSeed uint32
@@ -58,6 +78,20 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		timeout = time.Duration(sshConfig.Timeout) * time.Second
 	}
 
+	agentSignTimeout := 60 * time.Second
+	if sshConfig.AgentSignTimeout > 0 {
+		agentSignTimeout = time.Duration(sshConfig.AgentSignTimeout) * time.Second
+	}
+
+	dialRetries := 1
+	if sshConfig.DialRetries > 0 {
+		dialRetries = sshConfig.DialRetries
+	}
+	dialRetryDelay := 2 * time.Second
+	if sshConfig.DialRetryDelay > 0 {
+		dialRetryDelay = time.Duration(sshConfig.DialRetryDelay) * time.Second
+	}
+
 	config := &ssh.ClientConfig{
 		User:            sshConfig.User,
 		Auth:            nil,
@@ -77,14 +111,27 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		}
 	}
 
-	fmt.Fprintf(os.Stderr, "[DEBUG] trying ssh-agent...\n")
-	if agentClient, err := getSSHAgent(); err == nil && agentClient != nil {
-		signers, sErr := agentClient.Signers()
-		if sErr == nil && len(signers) > 0 {
-			fmt.Fprintf(os.Stderr, "[DEBUG] adding %d agent signers\n", len(signers))
-			authMethods = append(authMethods, ssh.PublicKeys(signers...))
-		} else if sErr != nil {
-			fmt.Fprintf(os.Stderr, "[DEBUG] agent.Signers error: %v\n", sErr)
+	// ssh-agent 认证：仅当未禁用时尝试，并给 agent Signer 包装更长的签名超时。
+	// golang.org/x/crypto/ssh/agent 默认签名超时只有 5 秒，硬件密钥（YubiKey 等）
+	// 需要用户输入 PIN/触摸时远远不够。
+	if !sshConfig.DisableAgent {
+		debugf("[DEBUG] trying ssh-agent...\n")
+		if agentClient, err := getSSHAgent(); err == nil && agentClient != nil {
+			signers, sErr := agentClient.Signers()
+			if sErr == nil && len(signers) > 0 {
+				debugf("[DEBUG] adding %d agent signers (sign timeout=%v)\n",
+					len(signers), agentSignTimeout)
+				wrapped := make([]ssh.Signer, 0, len(signers))
+				for _, s := range signers {
+					wrapped = append(wrapped, &agentSignerWithTimeout{
+						signer:  s,
+						timeout: agentSignTimeout,
+					})
+				}
+				authMethods = append(authMethods, ssh.PublicKeys(wrapped...))
+			} else if sErr != nil {
+				debugf("[DEBUG] agent.Signers error: %v\n", sErr)
+			}
 		}
 	}
 
@@ -107,29 +154,42 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 	config.Auth = authMethods
 
 	addr := fmt.Sprintf("%s:%d", sshConfig.Host, sshConfig.Port)
-	fmt.Fprintf(os.Stderr, "[DEBUG] dialing %s (auth=%d)...\n", addr, len(authMethods))
-	client, err := ssh.Dial("tcp", addr, config)
-	if err != nil {
-		return fmt.Errorf("SSH dial failed: %w", err)
+	debugf("[DEBUG] dialing %s (auth=%d, retries=%d)...\n",
+		addr, len(authMethods), dialRetries)
+
+	var (
+		client *ssh.Client
+		err    error
+	)
+	for attempt := 1; attempt <= dialRetries; attempt++ {
+		client, err = ssh.Dial("tcp", addr, config)
+		if err == nil {
+			if attempt > 1 {
+				debugf("[DEBUG] ssh dial succeeded on attempt %d\n", attempt)
+			}
+			break
+		}
+		debugf("[DEBUG] ssh dial attempt %d/%d failed: %v\n",
+			attempt, dialRetries, err)
+		if attempt < dialRetries {
+			time.Sleep(dialRetryDelay)
+		}
 	}
-	fmt.Fprintf(os.Stderr, "[DEBUG] ssh dial OK\n")
+	if err != nil {
+		return fmt.Errorf("SSH dial failed after %d attempts: %w", dialRetries, err)
+	}
+	debugf("[DEBUG] ssh dial OK\n")
 	p.client = client
 
-	session, err := client.NewSession()
-	if err != nil {
-		return fmt.Errorf("create session: %w", err)
-	}
-	p.session = session
-
-	var rsyncCmd string
+	// 构建远端 rsync --server 命令
 	// 当远程路径为空时（如 user@host:），使用 . 作为默认路径（用户主目录）
 	if remotePath == "" {
 		remotePath = "."
 	}
+	var rsyncCmd string
 	if sender {
 		// 本地是 sender，远程启动 receiver 模式
 		// 选项需要与客户端匹配：-r (recursive), -a (archive), -z (compress), -v (verbose)
-		// 注意：rsync --server 的选项必须与客户端完全匹配
 		// 不用 -v 避免 server 发 MSG_INFO 干扰 mplex 解析
 		opts := "-rt"
 		if p.archive {
@@ -156,31 +216,77 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		}
 		rsyncCmd = fmt.Sprintf("rsync %s --server --sender . %s", opts, remotePath)
 	}
+	debugf("[HS_TRACE] rsyncCmd: %s\n", rsyncCmd)
 
-	stdin, err := session.StdinPipe()
+	// 手动打开 session 通道（而非 client.NewSession()）：
+	// 1. 需要 ssh.Channel 的 CloseWrite() 半关闭——sender 发送完数据后关闭
+	//    写方向，server 端 rsync 读到 stdin EOF 立即收尾退出，否则只能靠
+	//    超时结束（NewSession() 不暴露底层 Channel）。
+	// 2. 需要解析 exit-status request，把远端 rsync 退出码带回客户端。
+	sessCh, chReqs, err := client.OpenChannel("session", nil)
 	if err != nil {
-		return fmt.Errorf("stdin pipe: %w", err)
+		return fmt.Errorf("open session channel: %w", err)
 	}
+	p.chan_ = sessCh
+	p.exitCode = -1
 
-	stdout, err := session.StdoutPipe()
+	// 消费通道上的带外 request（exit-status / exit-signal 等）
+	go func() {
+		for req := range chReqs {
+			switch req.Type {
+			case "exit-status":
+				if len(req.Payload) >= 4 {
+					p.exitCode = int(binary.LittleEndian.Uint32(req.Payload))
+				}
+				req.Reply(false, nil)
+			case "exit-signal":
+				fmt.Fprintf(os.Stderr, "[rsync] remote process killed: %s\n", string(req.Payload))
+				req.Reply(false, nil)
+			default:
+				if req.WantReply {
+					req.Reply(false, nil)
+				}
+			}
+		}
+	}()
+
+	// 消费远端 stderr（SSH extended data 流）。rsync 的错误信息
+	// （如 "connection unexpectedly closed"）写到 fd 2，不参与
+	// multiplex 协议；不消费会导致服务端错误不可见，且 stderr
+	// 窗口耗尽可能反过来阻塞服务端进程。
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, err := sessCh.Stderr().Read(buf)
+			if n > 0 {
+				fmt.Fprintf(os.Stderr, "[rsync-stderr] %s\n", strings.TrimSpace(string(buf[:n])))
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	// exec 启动远端 rsync --server
+	// payload 必须是 RFC 4254 的 length-prefixed string 格式
+	//（与 x/crypto/ssh Session.Start 一致），裸字节会导致 sshd 解析
+	// 失败并直接断开连接（表现为 SendRequest 返回 EOF）。
+	type execMsg struct{ Command string }
+	ok, err := sessCh.SendRequest("exec", true, ssh.Marshal(execMsg{Command: rsyncCmd}))
 	if err != nil {
-		return fmt.Errorf("stdout pipe: %w", err)
+		return fmt.Errorf("exec request: %w", err)
+	}
+	if !ok {
+		return fmt.Errorf("exec request rejected by remote: %s", rsyncCmd)
 	}
 
-	stderr, err := session.StderrPipe()
-	if err != nil {
-		return fmt.Errorf("stderr pipe: %w", err)
-	}
-
-	if err := session.Start(rsyncCmd); err != nil {
-		return fmt.Errorf("start rsync: %w", err)
-	}
-	fmt.Fprintf(os.Stderr, "[HS_TRACE] rsyncCmd: %s\n", rsyncCmd)
+	p.reader = bufio.NewReader(sessCh) // 通道数据 = 远端 stdout
+	p.writer = bufio.NewWriter(sessCh) // 写通道 = 远端 stdin
 
 	go func() {
 		buf := make([]byte, 4096)
 		for {
-			n, err := stderr.Read(buf)
+			n, err := sessCh.Stderr().Read(buf)
 			if n > 0 {
 				fmt.Fprintf(os.Stderr, "[rsync-stderr] %s", string(buf[:n]))
 			}
@@ -189,9 +295,6 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 			}
 		}
 	}()
-
-	p.reader = bufio.NewReader(stdout)
-	p.writer = bufio.NewWriter(stdin)
 
 	return p.handshake()
 }
@@ -228,7 +331,7 @@ func (p *Protocol) handshake() error {
 	if err := p.writer.Flush(); err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "[HS_TRACE] sent proto=%d\n", p.proto)
+	debugf("[HS_TRACE] sent proto=%d\n", p.proto)
 
 	protoResp := make([]byte, 4)
 	if _, err := io.ReadFull(p.reader, protoResp); err != nil {
@@ -236,7 +339,7 @@ func (p *Protocol) handshake() error {
 	}
 
 	remoteProto := binary.LittleEndian.Uint32(protoResp)
-	fmt.Fprintf(os.Stderr, "[HS_TRACE] got remoteProto=%d (bytes %x)\n", remoteProto, protoResp)
+	debugf("[HS_TRACE] got remoteProto=%d (bytes %x)\n", remoteProto, protoResp)
 	if remoteProto > uint32(p.proto) {
 		return fmt.Errorf("remote protocol %d > local %d", remoteProto, p.proto)
 	}
@@ -250,14 +353,14 @@ func (p *Protocol) handshake() error {
 		return fmt.Errorf("read compat_flags: %w", err)
 	}
 
-	fmt.Fprintf(os.Stderr, "[HS_TRACE] handshake: proto=%d compatFlags=0x%X\n", p.proto, p.compatFlags)
+	debugf("[HS_TRACE] handshake: proto=%d compatFlags=0x%X\n", p.proto, p.compatFlags)
 
 	seedBuf := make([]byte, 4)
 	if _, err := io.ReadFull(p.reader, seedBuf); err != nil {
 		return fmt.Errorf("read checksum_seed: %w", err)
 	}
 	p.checksumSeed = binary.LittleEndian.Uint32(seedBuf)
-	fmt.Fprintf(os.Stderr, "[HS_TRACE] seed=0x%08X (%d)\n", p.checksumSeed, p.checksumSeed)
+	debugf("[HS_TRACE] seed=0x%08X (%d)\n", p.checksumSeed, p.checksumSeed)
 
 	return nil
 }
@@ -324,11 +427,29 @@ func (p *Protocol) Close() error {
 	if p.writer != nil {
 		p.writer.Flush()
 	}
-	if p.session != nil {
-		p.session.Close()
+	if p.chan_ != nil {
+		p.chan_.Close()
 	}
 	if p.client != nil {
 		p.client.Close()
+	}
+	return nil
+}
+
+// ExitCode 返回远端 rsync 进程的退出码（-1 表示未知，如通道未正常关闭）
+func (p *Protocol) ExitCode() int { return p.exitCode }
+
+// CloseWrite 关闭 SSH 通道的写方向（半关闭），等价于 OpenSSH 的
+// shutdown-write。sender 发送完所有数据后调用，server 端 rsync 读到
+// stdin EOF 会立即收尾退出并关闭 stdout，避免客户端 drain 阶段空等超时。
+func (p *Protocol) CloseWrite() error {
+	if p.writer != nil {
+		if err := p.writer.Flush(); err != nil {
+			return err
+		}
+	}
+	if p.chan_ != nil {
+		return p.chan_.CloseWrite()
 	}
 	return nil
 }
@@ -502,4 +623,59 @@ func (p *Protocol) ReadData() ([]byte, error) {
 		return nil, fmt.Errorf("expected 'd', got %c", tag)
 	}
 	return data, nil
+}
+
+// agentSignerWithTimeout 包装 ssh.Signer，给 Sign 调用添加超时。
+// golang.org/x/crypto/ssh/agent 默认 Sign 超时只有 5 秒，
+// 硬件密钥（如 YubiKey）需要用户输入 PIN 或触摸时远远不够。
+type agentSignerWithTimeout struct {
+	signer  ssh.Signer
+	timeout time.Duration
+}
+
+func (s *agentSignerWithTimeout) PublicKey() ssh.PublicKey {
+	return s.signer.PublicKey()
+}
+
+func (s *agentSignerWithTimeout) Sign(rand io.Reader, data []byte) (*ssh.Signature, error) {
+	return s.signWithTimeout(func() (*ssh.Signature, error) {
+		return s.signer.Sign(rand, data)
+	}, s.timeout)
+}
+
+// SignWithAlgorithm 透传底层 signer 的 SignWithAlgorithm 能力（x/crypto/ssh
+// AlgorithmSigner 接口）。关键：x/crypto/ssh 客户端对 RSA key 认证时会检查
+// signer 是否实现该接口；未实现时退回 ssh-rsa（SHA1）签名，会被
+// OpenSSH >= 8.8（默认禁用 ssh-rsa）的服务器拒绝。包装器必须保留该接口，
+// 否则 agent 里的 RSA key 无法登录。
+func (s *agentSignerWithTimeout) SignWithAlgorithm(rand io.Reader, data []byte, algorithm string) (*ssh.Signature, error) {
+	inner, ok := s.signer.(ssh.AlgorithmSigner)
+	if !ok {
+		// 底层 signer 不支持按算法签名，退回普通 Sign
+		return s.Sign(rand, data)
+	}
+	return s.signWithTimeout(func() (*ssh.Signature, error) {
+		return inner.SignWithAlgorithm(rand, data, algorithm)
+	}, s.timeout)
+}
+
+// signWithTimeout 在超时窗口内执行一次签名操作（SSH 超时单位为秒）。
+func (s *agentSignerWithTimeout) signWithTimeout(fn func() (*ssh.Signature, error), timeout time.Duration) (*ssh.Signature, error) {
+	type signResult struct {
+		sig *ssh.Signature
+		err error
+	}
+	ch := make(chan signResult, 1)
+	go func() {
+		sig, err := fn()
+		ch <- signResult{sig, err}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case res := <-ch:
+		return res.sig, res.err
+	case <-timer.C:
+		return nil, fmt.Errorf("ssh-agent sign timeout after %v", timeout)
+	}
 }
