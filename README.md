@@ -76,7 +76,7 @@ make
 - ❌ 硬链接保留
 - ❌ ACL 支持
 - ❌ xattr 扩展属性支持
-- ❌ 增量递归（inc_recurse）
+- ⚠️ 增量递归（inc_recurse）：协议字段已解析，未启用增量文件列表模式
 
 ### 压缩算法
 - ❌ zstd 压缩支持
@@ -230,7 +230,10 @@ go test ./lib/rsync/... -v -run TestCompressed
 
 ## 路线图
 
-1. **v0.2** — 完善压缩支持，添加 zstd/lz4
-2. **v0.3** — 实现 Delta Transfer 算法
-3. **v0.4** — 完善过滤器规则和高级选项
-4. **v0.5** — 性能优化和兼容性提升
+1. **v0.1** ✅ — 核心协议栈 + 真实 rsync 3.2.7 双向对接（delta transfer、压缩、SSH push/pull）
+2. **v0.2** — 对齐原生 rsync 常用特性
+3. **v0.3** — 压缩算法协商（zstd/lz4）与校验和选择（xxhash）
+4. **v0.4** — rsyncd daemon 模式与高级选项（备份、filter 完整语法、带宽限制）
+5. **v0.5** — 性能优化与元数据完整性（硬链接、ACL、xattr）
+
+变更历史详见 [CHANGELOG.md](CHANGELOG.md)。
