@@ -6,7 +6,7 @@
 #   push: 基础 / 嵌套目录 / 大文件 / 空文件 / 空目录 / 排序敏感目录名 /
 #         增量同步 / delta 更新 / --delete / -z 压缩 / mtime 保留
 #   pull: 基础 / 嵌套目录 / 大文件 / 排序敏感目录名 / 增量同步 / -z 压缩 /
-#         空目录 / mtime 保留
+#         空目录 / mtime 保留 / --delete (删除多余文件/目录/符号链接)
 #
 # 用法:
 #   ./e2e_ssh.sh            # 使用默认目标 root@39.97.250.227:4322
@@ -191,6 +191,31 @@ log "PULL-5: mtime 保留"
 lm="$(mtime_of /tmp/gosync_e2e_local_$$/pull1/a.txt)"
 rm="$(remote "stat -c %Y $REMOTE_BASE/dst1/a.txt")"
 if [ "$lm" = "$rm" ]; then ok "PULL-5 mtime 保留 ($lm)"; else bad "PULL-5 mtime 不一致 local=$lm remote=$rm"; fi
+
+# -----------------------------------------------------------------------------
+log "PULL-6: --delete 删除本地多余文件/目录/符号链接"
+remote "rm -rf $REMOTE_BASE/dst_del && mkdir -p $REMOTE_BASE/dst_del/sub && printf 'a\n' > $REMOTE_BASE/dst_del/a.txt && printf 'k\n' > $REMOTE_BASE/dst_del/sub/keep.txt && ln -sf a.txt $REMOTE_BASE/dst_del/link.txt"
+rm -rf /tmp/gosync_e2e_local_$$/pull6
+mkdir -p /tmp/gosync_e2e_local_$$/pull6/olddir
+printf 'old\n' > /tmp/gosync_e2e_local_$$/pull6/extra.txt
+printf 'old\n' > /tmp/gosync_e2e_local_$$/pull6/olddir/o.txt
+ln -sf nowhere /tmp/gosync_e2e_local_$$/pull6/badlink
+"$BIN" -a --delete --port="$PORT" "$RUSER@$HOST:$REMOTE_BASE/dst_del/" /tmp/gosync_e2e_local_$$/pull6/ >/tmp/e2e_pull6.out 2>/tmp/e2e_pull6.err
+p6ec=$?
+p6leftovers=0
+for p in extra.txt olddir badlink; do
+  [ -e "/tmp/gosync_e2e_local_$$/pull6/$p" ] || [ -L "/tmp/gosync_e2e_local_$$/pull6/$p" ] && p6leftovers=$((p6leftovers+1))
+done
+p6c12="$(grep -c 'code 12\|rsync error' /tmp/e2e_pull6.err)"
+if [ "$p6ec" = "0" ] && [ "$p6leftovers" = "0" ] && [ "$p6c12" = "0" ]; then
+  ok "PULL-6 --delete (多余项已删, exit=0, 无 code 12)"
+else
+  bad "PULL-6 --delete (exit=$p6ec, 残留=$p6leftovers, code12=$p6c12)"
+  cat /tmp/e2e_pull6.err | head -20
+fi
+check_md5 "PULL-6 内容一致" /tmp/gosync_e2e_local_$$/pull6 "$REMOTE_BASE/dst_del"
+p6link="$(readlink /tmp/gosync_e2e_local_$$/pull6/link.txt 2>/dev/null)"
+[ "$p6link" = "a.txt" ] && ok "PULL-6 符号链接目标一致" || bad "PULL-6 符号链接目标不一致 ($p6link)"
 
 # -----------------------------------------------------------------------------
 log "DRYRUN-1: --dry-run 不产生传输"

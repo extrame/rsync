@@ -220,7 +220,11 @@ func (s *Sender) SetCompressLevel(level int) {
 	s.compressLevel = level
 }
 
-const NDX_DONE = int32(-1)
+const (
+	NDX_DONE      = int32(-1) // rsync.h:308
+	NDX_FLIST_EOF = int32(-2) // rsync.h:309
+	NDX_DEL_STATS = int32(-3) // rsync.h:310
+)
 
 // ReadNdx 从 server 读取一个 file-list 索引 (NDX)
 // 完全对应 rsync 3.2.7 io.c:read_ndx (protocol >= 30)
@@ -1428,7 +1432,7 @@ func (s *Sender) SendFiles(srcDir string) error {
 		// 的删除统计 payload（main.c:write_del_stats），必须消费掉，
 		// 否则字节流错位。NDX_FLIST_EOF(-2) 无 payload（inc_recurse 才会出现）。
 		if ndx < 0 {
-			if ndx == -3 { // NDX_DEL_STATS
+			if ndx == NDX_DEL_STATS {
 				for i := 0; i < 5; i++ {
 					if _, err := s.mplex.ReadVarint(); err != nil {
 						return fmt.Errorf("read del_stats: %w", err)

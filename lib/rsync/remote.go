@@ -198,6 +198,7 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	recv.compatFlags = proto.CompatFlags()
 	recv.checksumSeed = proto.ChecksumSeed()
 	recv.SetPreserveUIDGID(r.options.Archive, r.options.Archive)
+	recv.SetDelete(r.options.Delete)
 	if r.options.Compress {
 		recv.SetCompressLevel(6)
 	}

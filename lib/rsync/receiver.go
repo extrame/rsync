@@ -28,6 +28,15 @@ type Receiver struct {
 	preserveUID bool
 	preserveGID bool
 
+	// --delete 选项：删除本地存在但 server file list 中没有的条目
+	deleteMode bool
+	// 删除统计（对应 rsync stats.deleted_*，用于 NDX_DEL_STATS 上报）
+	deletedFiles    int
+	deletedDirs     int
+	deletedSymlinks int
+	deletedDevices  int
+	deletedSpecials int
+
 	// 拉取统计
 	filesPulled int
 	bytesPulled int64
@@ -179,6 +188,11 @@ func (r *Receiver) SetCompressLevel(level int) {
 func (r *Receiver) SetPreserveUIDGID(uid, gid bool) {
 	r.preserveUID = uid
 	r.preserveGID = gid
+}
+
+// SetDelete 启用 --delete：删除本地存在但 sender file list 中没有的条目。
+func (r *Receiver) SetDelete(v bool) {
+	r.deleteMode = v
 }
 
 // SendCompressNotify 发送压缩级别通知给 sender（CF_COMPRESS_LEVEL 协商路径）
@@ -617,6 +631,15 @@ func (r *Receiver) PullFromRemote() error {
 	debugf("[PULL] after idlists: mplex remaining=%d\n", r.mplex.BufRemaining())
 	r.mplex.EnableRawLog()
 
+	// 2b. --delete：删除本地存在但 sender file list 中没有的条目。
+	// 采用 delete_before 语义（一次性比对整棵本地树），与后续 generator
+	// NDX 循环解耦。必须在读取 basis 文件之前完成，避免 basis 引用已删文件。
+	if r.deleteMode {
+		if err := r.deleteExtraneous(fl.Entries); err != nil {
+			return fmt.Errorf("delete extraneous: %w", err)
+		}
+	}
+
 	// 3. 压缩通知（仅当协商出 CF_COMPRESS_LEVEL 时；zlib 默认路径不需要）
 	if r.compressLevel <= 0 && r.compatFlags&CF_COMPRESS_LEVEL != 0 {
 		// server 支持压缩级别协商：发送默认级别 6
@@ -718,8 +741,16 @@ func (r *Receiver) PullFromRemote() error {
 			}
 		}
 		if r.proto >= 31 {
-			// 注意：pull 模式实现 --delete 后需在此处补发
-			// NDX_DEL_STATS(-3) + 5 个 varint（main.c:write_del_stats）
+			// --delete：在 phase2 DONE 之后、phase3 DONE 之前上报删除统计。
+			// 对应 generator.c:2398-2401（proto>=31 && EARLY_DELETE_DONE_MSG）：
+			//   write_del_stats(f_out) + write_ndx(NDX_DONE)。
+			// C sender 的 read_ndx_and_attrs 读到 NDX_DEL_STATS 会消费 5 个
+			// varint 并转发给 receiver（rsync.c:340-344），然后继续等 DONE。
+			if r.deleteMode {
+				if err := r.SendDelStats(); err != nil {
+					return fmt.Errorf("send del stats: %w", err)
+				}
+			}
 			if err := r.SendNdx(NDX_DONE); err != nil {
 				return fmt.Errorf("send NDX_DONE phase3: %w", err)
 			}
@@ -741,19 +772,9 @@ func (r *Receiver) PullFromRemote() error {
 	// client 再发 2 个 NDX_DONE，server 对第 1 个回 echo DONE，
 	// 读完第 2 个后干净退出。
 	if r.proto >= 31 {
-		finalNdx, err := ReadNdx(r.mplex, &r.readPrevPositive, &r.readPrevNegative, true)
+		finalNdx, err := r.readFinalNdx()
 		if err != nil {
 			return fmt.Errorf("read final DONE: %w", err)
-		}
-		if finalNdx == int32(-3) { // NDX_DEL_STATS：附带 5 个 varint 的删除统计
-			for i := 0; i < 5; i++ {
-				if _, err := r.mplex.ReadVarint(); err != nil {
-					return fmt.Errorf("read final del_stats: %w", err)
-				}
-			}
-			if finalNdx, err = ReadNdx(r.mplex, &r.readPrevPositive, &r.readPrevNegative, true); err != nil {
-				return fmt.Errorf("read final DONE (after stats): %w", err)
-			}
 		}
 		if finalNdx != NDX_DONE {
 			return fmt.Errorf("expected final NDX_DONE, got %d", finalNdx)
@@ -762,7 +783,7 @@ func (r *Receiver) PullFromRemote() error {
 			if err := r.SendNdx(NDX_DONE); err != nil {
 				return fmt.Errorf("send goodbye DONE %d: %w", i+1, err)
 			}
-			echoNdx, err := ReadNdx(r.mplex, &r.readPrevPositive, &r.readPrevNegative, true)
+			echoNdx, err := r.readFinalNdx()
 			if err != nil {
 				// server 读到第 2 个 DONE 后立即退出，EOF 属正常收尾
 				if i == 1 && (err == io.EOF || isEOLError(err)) {
@@ -777,6 +798,31 @@ func (r *Receiver) PullFromRemote() error {
 	}
 
 	return nil
+}
+
+// readFinalNdx 读取收尾阶段的一个 NDX，自动跳过 NDX_DEL_STATS(-3)。
+// 对应 C 版 read_ndx_and_attrs：server sender 在 send_files 循环里读到
+// generator 的 del_stats 后会消费 5 个 varint 并把 del_stats 原样转发回来
+// （rsync.c:340-344，am_sender && am_server 时 write_del_stats(f_out)），
+// 因此 client 收尾阶段读到的字节流里会混进一个 -3，必须消费掉才不会与
+// 后续 DONE echo 错位。
+func (r *Receiver) readFinalNdx() (int32, error) {
+	for {
+		ndx, err := ReadNdx(r.mplex, &r.readPrevPositive, &r.readPrevNegative, true)
+		if err != nil {
+			return 0, err
+		}
+		if ndx == NDX_DEL_STATS {
+			for i := 0; i < 5; i++ {
+				if _, err := r.mplex.ReadVarint(); err != nil {
+					return 0, fmt.Errorf("read del_stats varint: %w", err)
+				}
+			}
+			debugf("[DELETE] consumed forwarded del_stats in final handshake\n")
+			continue
+		}
+		return ndx, nil
+	}
 }
 
 // isEOLError 判断错误是否为连接 EOF（含 mplex 包装后的形式）

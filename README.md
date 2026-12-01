@@ -65,7 +65,7 @@ make
 - ✅ `-v` 详细输出
 - ✅ `-u` 更新模式（跳过较旧文件）
 - ✅ `-n` 干运行模式
-- ⚠️ `--delete` 删除多余文件（仅客户端模式生效，见下方说明）
+- ✅ `--delete` 删除多余文件（push 由远程 server 执行；pull 由本地 receiver 执行，双向均可用）
 - ✅ `--checksum` 基于校验和跳过
 
 ## 未实现功能
@@ -104,18 +104,15 @@ make
 - ❌ 设备文件和特殊文件支持
 - ❌ 统计信息（--stats）
 - ❌ 进度条（--progress 已声明但未实现）
-- ❌ `--delete` 接收端删除逻辑（见下方说明）
 
-### `--delete` 功能缺失说明
+### `--delete` 功能说明
 
-`--delete` 选项当前**仅在作为客户端连接远程真实 rsync server 时生效**，删除操作由远程 `rsync --server` 进程完成。已实现的协议层支持包括：
+`--delete` 双向均可用：
 
-- 解析 `--delete` 命令行参数并传递到协议层
-- 在 SSH 模式下向远程 server 发送 `--delete` 选项
-- 发送 filter list 终止标记（server receiver 在 `--delete` 启用时才会读取）
-- 文件列表中目录条目标记 `XMIT_TOP_DIR`，供 server 端 generator 识别
+- **push**（本地→远程）：删除操作由远程 `rsync --server` 进程完成。协议层负责发送 `--delete` 选项、filter list 终止标记、目录条目 `XMIT_TOP_DIR` 标记，并消费收尾的 `NDX_DEL_STATS`。
+- **pull**（远程→本地）：由本地 receiver 执行删除。[receiver.go](lib/rsync/receiver.go) 在读取 file list 后比对本地目录树，删除本地存在但 file list 中没有的文件/目录/符号链接（对应 C 版 generator 的 delete pass，采用 delete_before 语义），按类型统计后通过 `NDX_DEL_STATS(-3)` + 5 varint 上报，收尾握手能正确消费 server 转发的 del_stats。
 
-**未实现的部分**：本项目自身的 receiver/server 端（[receiver.go](lib/rsync/receiver.go)、[server.go](lib/rsync/server.go)）没有删除逻辑。当目标端为本项目的原生 server 时，`--delete` 不会真正删除目标侧多余的文件。需要在 generator 阶段比对本地已有文件与接收到的 file list，删除本地存在但 file list 中不存在的文件。
+> 注：本项目原生 server 模式（[server.go](lib/rsync/server.go)，即真实 rsync 客户端 push 到 Go server）尚未接入接收端删除逻辑；日常 SSH pull/push 双向路径已完整支持。filter 规则（exclude/include）目前未实现，删除时不做规则过滤。
 
 ## 项目结构
 
@@ -196,11 +193,11 @@ go test ./lib/rsync/... -v -run TestCompressed
 
 ### 与真实 rsync 的端到端测试
 
-`test/e2e_ssh.sh` 会连接一台运行 rsync 3.2.7 的 SSH 主机（默认 `root@39.97.250.227:4322`，可通过脚本顶部变量修改），覆盖 push/pull 双向、增量 delta、压缩、`--delete`、mtime、dry-run 等 14 个场景，并以 md5 校验文件一致性：
+`test/e2e_ssh.sh` 会连接一台运行 rsync 3.2.7 的 SSH 主机（默认 `root@39.97.250.227:4322`，可通过脚本顶部变量修改），覆盖 push/pull 双向、增量 delta、压缩、`--delete`（push 与 pull 双向）、符号链接、mtime、dry-run 等场景，并以 md5 校验文件一致性：
 
 ```bash
 ./test/e2e_ssh.sh
-# 最近一次结果：PASS=14 FAIL=0
+# 最近一次结果：PASS=19 FAIL=0
 ```
 
 调试输出默认关闭；设置 `GOSYNC_DEBUG=1` 后会把协议交互细节打印到 stderr，便于排查对接问题。真实服务端返回的错误（如 `[rsync-stderr]`）始终会显示。
@@ -219,7 +216,7 @@ go test ./lib/rsync/... -v -run TestCompressed
 |------|------|------|
 | Go sender → C receiver | ✅ 可用 | 通过 cgo 桥接 |
 | Go sender → rsync 3.x server（push） | ✅ 可用 | SSH 模式，支持增量 delta、`-z`、`--delete`、mtime；收尾 goodbye 双向握手完整，无 code 12 警告 |
-| rsync 3.x server → Go receiver（pull） | ✅ 可用 | SSH 模式，支持增量 delta、`-z`、mtime；file list 按 `f_name_cmp` 排序对齐 NDX |
+| rsync 3.x server → Go receiver（pull） | ✅ 可用 | SSH 模式，支持增量 delta、`-z`、`--delete`、mtime；file list 按 `f_name_cmp` 排序对齐 NDX |
 | rsync daemon 模式（873 端口） | ❌ 不支持 | 仅 SSH exec 模式已验证 |
 
 ## 许可证
