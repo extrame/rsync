@@ -14,15 +14,15 @@ import (
 )
 
 type Receiver struct {
-	reader        io.Reader
-	writer        io.Writer
-	mplex         *MultiplexedReader
-	proto         int
-	compatFlags   int32
-	checksumSeed  uint32
-	checksummer   *checksum.Checksum
-	blockSize     int
-	outputDir     string
+	reader       io.Reader
+	writer       io.Writer
+	mplex        *MultiplexedReader
+	proto        int
+	compatFlags  int32
+	checksumSeed uint32
+	checksummer  *checksum.Checksum
+	blockSize    int
+	outputDir    string
 
 	// preserve 选项（决定是否读取 server 发来的 id lists）
 	preserveUID bool
@@ -158,7 +158,6 @@ func (r *Receiver) SendFilterRules() error {
 	r.flushWriter()
 	return err
 }
-
 
 // flushWriter 刷新底层 bufio 缓冲（若有）。Receiver 的所有发送方法
 // 必须调用，否则数据滞留本地缓冲导致 server 端阻塞等待。
@@ -416,10 +415,14 @@ func (r *Receiver) ReceiveFileList() ([]FileToSend, error) {
 
 	for _, entry := range flist.Entries {
 		files = append(files, FileToSend{
-			Name:    entry.Name,
-			Size:    entry.Size,
-			Mode:    entry.Mode,
-			ModTime: entry.ModTime,
+			Name:       entry.Name,
+			Size:       entry.Size,
+			Mode:       entry.Mode,
+			ModTime:    entry.ModTime,
+			UID:        entry.UID,
+			GID:        entry.GID,
+			LinkTarget: entry.LinkName,
+			IsSymlink:  entry.IsSymlink,
 		})
 	}
 
@@ -447,6 +450,25 @@ func (r *Receiver) ReceiveFiles() error {
 		// 跳过目录（C sender 会发送 "." 作为第一个条目）
 		if file.Mode&0xF000 == 0x4000 { // S_IFDIR
 			fmt.Printf("skip directory: %s\n", file.Name)
+			continue
+		}
+
+		// 符号链接：直接创建链接，不走 token 传输。
+		// 但仍需发 NDX(i) + 无 ITEM_TRANSFER 的 iflags，并消费 sender 回写的
+		// ndx+iflags echo（无 sum_head），否则响应流与后续文件错位。
+		if file.IsSymlink {
+			linkPath := filepath.Join(r.outputDir, file.Name)
+			if err := os.MkdirAll(filepath.Dir(linkPath), 0755); err != nil {
+				return fmt.Errorf("create dir for symlink %s: %w", file.Name, err)
+			}
+			os.Remove(linkPath) // 覆盖已存在的同名条目
+			if err := os.Symlink(file.LinkTarget, linkPath); err != nil {
+				return fmt.Errorf("create symlink %s -> %s: %w", file.Name, file.LinkTarget, err)
+			}
+			if err := r.sendNonTransferRequest(i, file.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW); err != nil {
+				return err
+			}
+			fmt.Printf("created symlink: %s -> %s\n", file.Name, file.LinkTarget)
 			continue
 		}
 
@@ -828,7 +850,9 @@ func (r *Receiver) pullOneFile(ndx int, entry *FileEntry) error {
 	debugf("[PULL] before read response for %s: mplex remaining=%d rawlog=%d bytes\n", entry.Name, r.mplex.BufRemaining(), len(r.mplex.GetRawLog()))
 	for i := 0; i < len(r.mplex.GetRawLog()) && i < 96; i += 32 {
 		end := i + 32
-		if end > len(r.mplex.GetRawLog()) { end = len(r.mplex.GetRawLog()) }
+		if end > len(r.mplex.GetRawLog()) {
+			end = len(r.mplex.GetRawLog())
+		}
 		debugf("[RAW] %04x: %x\n", i, r.mplex.GetRawLog()[i:end])
 	}
 	// 读取 sender 回写的 NDX+iflags+sum_head（独立解码状态）

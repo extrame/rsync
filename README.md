@@ -51,6 +51,7 @@ make
 ### 传输模式
 - ✅ 本地文件同步
 - ✅ SSH 远程同步（push 本地→远程、pull 远程→本地双向打通）
+- ✅ 符号链接保留（`-l` / `-a`，push 与 pull 双向；链接目标按协议精确传输）
 - ✅ Go sender ↔ C receiver（cgo 桥接）
 - ✅ Go sender ↔ rsync 3.x server（SSH 模式，含 `--delete`、mtime 保留）
 - ✅ rsync 3.x server → Go receiver（SSH pull，含增量 delta、`-z` 压缩）
@@ -98,7 +99,8 @@ make
 - ❌ 包含/排除规则的完整语法（filter rules）
 - ❌ 备份选项（--backup, --backup-dir）
 - ❌ inplace 更新
-- ❌ 符号链接处理选项（--copy-links, --links 已部分实现）
+- ✅ 符号链接保留（`-l` / `-a`）：push 与 pull 双向均按 `S_IFLNK` 协议写入/读取链接目标（varint30 + 目标字节）
+- ❌ `--copy-links` / `--safe-links` 等链接策略选项
 - ❌ 设备文件和特殊文件支持
 - ❌ 统计信息（--stats）
 - ❌ 进度条（--progress 已声明但未实现）

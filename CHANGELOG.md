@@ -2,6 +2,13 @@
 
 本文件记录本项目的版本变更。版本命名遵循 [Semantic Versioning](https://semver.org/)。
 
+## [Unreleased]
+
+### 修复
+
+- 补齐符号链接发送路径：`sendOneFileEntry` 现按 `S_IFLNK` 协议写入链接目标（varint30 长度 + 原始字节），修复 `-a`/`-l` push 含符号链接目录时 file list 字节流错位导致的死锁（此前对端按 S_IFLNK 多读链接目标，后续条目全部错位）。`CollectFilesToSend` 改用 `os.Readlink` 读取目标；receiver 路径补齐 `IsSymlink` 分支与 `LinkTarget` 字段传递。
+- 新增 `TestFileListReaderSymlinkTarget` 单测与 e2e `PUSH-7` 场景，回归验证链接目标一致性与后续条目不错位。
+
 ## [0.1.0] - 2026-12-01
 
 首个可对接版本。核心协议栈完成，并与真实 rsync 3.2.7 服务端（SSH 模式）完成双向端到端验证。

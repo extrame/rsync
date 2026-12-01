@@ -56,7 +56,7 @@ type Sender struct {
 	genPrevNegative int32
 
 	// 压缩相关
-	compressLevel    int                     // 0 表示不压缩；>0 表示 flate 压缩级别
+	compressLevel    int                    // 0 表示不压缩；>0 表示 flate 压缩级别
 	compressedWriter *CompressedTokenWriter // 压缩 token 流 writer，懒加载
 
 	// --delete 模式
@@ -75,25 +75,25 @@ func (s *Sender) BytesSent() int64 { return s.bytesSent }
 
 func NewSender(r io.Reader, w io.Writer) *Sender {
 	return &Sender{
-		reader:           r,
-		writer:           w,
-		mplex:            NewMultiplexedReader(r),
-		proto:            30,
-		blockSize:        700,
-		checksummer:      checksum.New(),
-		prevNdxPositive:  -1,
-		prevNdxNegative:  1,
-		fwdPrevPositive:  -1,
-		fwdPrevNegative:  1,
-		genPrevPositive:  -1,
-		genPrevNegative:  1,
-		uidList:          make(map[uint32]string),
-		gidList:          make(map[uint32]string),
+		reader:          r,
+		writer:          w,
+		mplex:           NewMultiplexedReader(r),
+		proto:           30,
+		blockSize:       700,
+		checksummer:     checksum.New(),
+		prevNdxPositive: -1,
+		prevNdxNegative: 1,
+		fwdPrevPositive: -1,
+		fwdPrevNegative: 1,
+		genPrevPositive: -1,
+		genPrevNegative: 1,
+		uidList:         make(map[uint32]string),
+		gidList:         make(map[uint32]string),
 	}
 }
 
-func (s *Sender) Protocol() int { return s.proto }
-func (s *Sender) CompatFlags() int32 { return s.compatFlags }
+func (s *Sender) Protocol() int        { return s.proto }
+func (s *Sender) CompatFlags() int32   { return s.compatFlags }
 func (s *Sender) ChecksumSeed() uint32 { return s.checksumSeed }
 
 // ReplaceMplex 替换 sender 的 multiplexed reader（用于内部 generator→sender pipe），
@@ -164,8 +164,8 @@ func (s *Sender) BuildBlockMetadata(data []byte) *BlockMetadata {
 	return meta
 }
 
-func (s *Sender) SetProto(proto int) { s.proto = proto }
-func (s *Sender) SetCompatFlags(flags int32) { s.compatFlags = flags }
+func (s *Sender) SetProto(proto int)          { s.proto = proto }
+func (s *Sender) SetCompatFlags(flags int32)  { s.compatFlags = flags }
 func (s *Sender) SetChecksumSeed(seed uint32) { s.checksumSeed = seed }
 
 // SetPreserveUID 设置是否保留 UID（对应 -o 或 -a）
@@ -225,10 +225,11 @@ const NDX_DONE = int32(-1)
 // ReadNdx 从 server 读取一个 file-list 索引 (NDX)
 // 完全对应 rsync 3.2.7 io.c:read_ndx (protocol >= 30)
 // 使用增量编码：
-//   0x00        → NDX_DONE
-//   0x01-0xFD   → diff = b[0], num = diff + prev_positive (或 prev_negative)
-//   0xFE        → 大 diff 编码（2 字节或 4 字节）
-//   0xFF        → 负数前缀，后面跟 1 字节 diff
+//
+//	0x00        → NDX_DONE
+//	0x01-0xFD   → diff = b[0], num = diff + prev_positive (或 prev_negative)
+//	0xFE        → 大 diff 编码（2 字节或 4 字节）
+//	0xFF        → 负数前缀，后面跟 1 字节 diff
 //
 // 注意：协议 >= 30 时所有 server 输出都通过 multiplexed，需要从 mplex 读取
 //
@@ -663,11 +664,12 @@ func (s *Sender) Writer() io.Writer {
 // 而不是从某个 generator 进程读。
 //
 // 参数：
-//   ndx - 文件索引（NDX_DONE 表示结束）
-//   iflags - 标志位，proto < 29 时忽略
-//   meta - sum_head + checksums
-//   prevPositive/prevNegative - NDX 增量编码的 prev 状态（首次调用前 -1/1）
-//   useIncremental - proto >= 30 时 true；false 时 NDX 用 4 字节 LE
+//
+//	ndx - 文件索引（NDX_DONE 表示结束）
+//	iflags - 标志位，proto < 29 时忽略
+//	meta - sum_head + checksums
+//	prevPositive/prevNegative - NDX 增量编码的 prev 状态（首次调用前 -1/1）
+//	useIncremental - proto >= 30 时 true；false 时 NDX 用 4 字节 LE
 //
 // 返回：完整字节序列。caller 通过 WriteMultiplexed 发送
 func BuildGeneratorRequest(ndx int32, iflags uint16, meta *BlockMetadata, prevPositive, prevNegative *int32, useIncremental bool) ([]byte, error) {
@@ -898,13 +900,18 @@ func (s *Sender) encodeInt32(v int32) []byte {
 }
 
 type FileToSend struct {
-	Name     string
-	Size     int64
-	Mode     uint32
-	ModTime  int64
-	UID      uint32
-	GID      uint32
-	Data     []byte
+	Name    string
+	Size    int64
+	Mode    uint32
+	ModTime int64
+	UID     uint32
+	GID     uint32
+	Data    []byte
+	// LinkTarget 是符号链接的目标路径（仅 S_IFLNK 条目有效）。
+	// 对应 rsync flist.c 中 symlink_name：在 file entry 的 gid/rdev 之后
+	// 以 varint30 长度 + 原始字节写入（send_file_entry / recv_file_entry）。
+	LinkTarget string
+	IsSymlink  bool
 }
 
 func (s *Sender) SendFileList(files []FileToSend) error {
@@ -921,10 +928,10 @@ func (s *Sender) SendFileList(files []FileToSend) error {
 	// 当 --delete 启用时，receiver 端的 generator 需要这个目录条目来执行 delete
 	// 目录条目带 XMIT_TOP_DIR（不设 XMIT_NO_CONTENT_DIR），receiver 会设置 FLAG_CONTENT_DIR
 	dotDir := FileToSend{
-		Name:   ".",
-		Mode:   0x41ED, // S_IFDIR | 0755
-		UID:    s.prevUID,
-		GID:    s.prevGID,
+		Name: ".",
+		Mode: 0x41ED, // S_IFDIR | 0755
+		UID:  s.prevUID,
+		GID:  s.prevGID,
 	}
 	if err := s.sendOneFileEntry(dotDir); err != nil {
 		return err
@@ -990,8 +997,10 @@ func (s *Sender) SendFileList(files []FileToSend) error {
 // SendIDLists 发送 uid 和 gid 列表
 // 参考 uidlist.c:send_id_lists 和 send_one_list
 // 格式：
-//   uid list（如果 preserveUID）: 多个 id+name 条目，以 id=0 结束
-//   gid list（如果 preserveGID）: 多个 id+name 条目，以 id=0 结束
+//
+//	uid list（如果 preserveUID）: 多个 id+name 条目，以 id=0 结束
+//	gid list（如果 preserveGID）: 多个 id+name 条目，以 id=0 结束
+//
 // 每个条目：id (varint30) + name_len (byte) + name (name_len bytes)
 func (s *Sender) SendIDLists() error {
 	// uid list
@@ -1168,7 +1177,7 @@ func (s *Sender) sendOneFileEntry(file FileToSend) error {
 	//       write_byte(f, xflags);
 	// 关键点：当高字节非零（如 XMIT_SAME_ATIME=0x8000）或 xflags==0 时，
 	// 必须设置 XMIT_EXTENDED_FLAGS(0x04)，这样 receiver 才会读第二个字节。
-	if (xflags & 0xFF00) != 0 || xflags == 0 {
+	if (xflags&0xFF00) != 0 || xflags == 0 {
 		xflags |= XMIT_EXTENDED_FLAGS
 		b := make([]byte, 2)
 		binary.LittleEndian.PutUint16(b, uint16(xflags))
@@ -1231,6 +1240,18 @@ func (s *Sender) sendOneFileEntry(file FileToSend) error {
 		// 注意：XMIT_GROUP_NAME_FOLLOWS 暂不支持
 	}
 
+	// 写入 symlink 目标 (flist.c:651-653 send_file_entry)
+	// 仅当 preserve_links 且条目为 S_IFLNK 时写：varint30(len) + 原始字节。
+	// 对端 recv_file_entry (flist.c:953) 在 preserve_links && S_ISLNK 时读取，
+	// 双方必须一致，否则 file list 之后的所有字节错位（-a 场景会死锁）。
+	// 注意：此处不写结尾 '\0'：wire 的 symlink_len 是 strlen（不含 NUL），
+	// C 侧 read 时会 +1 自行补 NUL。
+	if file.IsSymlink && s.preserveLinks {
+		link := []byte(file.LinkTarget)
+		buf.Write(EncodeVarint(int32(len(link)))) // varint30 与 varint 等价（ReadVarint30→ReadVarint）
+		buf.Write(link)
+	}
+
 	// 更新上一个文件的 uid/gid/atime 供下一个条目使用
 	if s.preserveUID {
 		s.prevUID = file.UID
@@ -1273,8 +1294,16 @@ func CollectFilesToSend(srcDir string) ([]FileToSend, error) {
 		mode := FileModeToUnixMode(info.Mode())
 
 		var data []byte
+		var linkTarget string
 		if info.Mode().IsRegular() {
 			data, err = os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+		} else if info.Mode()&os.ModeSymlink != 0 {
+			// 符号链接：读取链接目标，作为 file entry 的 symlink_name 发送。
+			// 注意不能用 os.ReadFile（会跟随链接），必须 os.Readlink。
+			linkTarget, err = os.Readlink(path)
 			if err != nil {
 				return err
 			}
@@ -1282,7 +1311,10 @@ func CollectFilesToSend(srcDir string) ([]FileToSend, error) {
 
 		// 获取 uid/gid
 		var uid, gid uint32
-		if stat, ok := info.Sys().(interface{ Uid() uint32; Gid() uint32 }); ok {
+		if stat, ok := info.Sys().(interface {
+			Uid() uint32
+			Gid() uint32
+		}); ok {
 			uid = stat.Uid()
 			gid = stat.Gid()
 		} else {
@@ -1291,13 +1323,15 @@ func CollectFilesToSend(srcDir string) ([]FileToSend, error) {
 		}
 
 		files = append(files, FileToSend{
-			Name:    relPath,
-			Size:    info.Size(),
-			Mode:    mode,
-			ModTime: info.ModTime().Unix(),
-			UID:     uid,
-			GID:     gid,
-			Data:    data,
+			Name:       relPath,
+			Size:       info.Size(),
+			Mode:       mode,
+			ModTime:    info.ModTime().Unix(),
+			UID:        uid,
+			GID:        gid,
+			Data:       data,
+			LinkTarget: linkTarget,
+			IsSymlink:  info.Mode()&os.ModeSymlink != 0,
 		})
 
 		return nil
@@ -1500,12 +1534,13 @@ func (s *Sender) SendFiles(srcDir string) error {
 
 // ReadFinalGoodbye 完成 push 收尾的 goodbye 握手。
 // 对应 C main.c:read_final_goodbye 在 am_sender 分支的行为：
-//   i = read_ndx_and_attrs(f_in, f_out, ...)
-//   if (proto>=31 && i == NDX_DONE) {
-//       write_ndx(f_out, NDX_DONE);          // sender 回写
-//       i = read_ndx_and_attrs(...)          // 再读 echo
-//   }
-//   if (i != NDX_DONE) → RERR_PROTOCOL
+//
+//	i = read_ndx_and_attrs(f_in, f_out, ...)
+//	if (proto>=31 && i == NDX_DONE) {
+//	    write_ndx(f_out, NDX_DONE);          // sender 回写
+//	    i = read_ndx_and_attrs(...)          // 再读 echo
+//	}
+//	if (i != NDX_DONE) → RERR_PROTOCOL
 //
 // 数据方向：从 s.mplex 读 generator 的 goodbye，通过 s.writer 回写 DONE。
 // 允许 EOF：generator 写完 goodbye 后 flush 即退出，echo 阶段可能直接 EOF。
@@ -1586,7 +1621,10 @@ func (s *Sender) SendFile(filePath string) error {
 
 	// 获取 uid/gid
 	var uid, gid uint32
-	if stat, ok := info.Sys().(interface{ Uid() uint32; Gid() uint32 }); ok {
+	if stat, ok := info.Sys().(interface {
+		Uid() uint32
+		Gid() uint32
+	}); ok {
 		uid = stat.Uid()
 		gid = stat.Gid()
 	} else {

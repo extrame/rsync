@@ -137,6 +137,25 @@ remote_m="$(remote "stat -c %Y $REMOTE_BASE/push1/t.txt")"
 if [ "$local_m" = "$remote_m" ]; then ok "PUSH-6 mtime 保留 ($local_m)"; else bad "PUSH-6 mtime 不一致 local=$local_m remote=$remote_m"; fi
 
 # -----------------------------------------------------------------------------
+log "PUSH-7: 符号链接保留（-a 含 -l，链接目标字符串校验）"
+rm -rf /tmp/gosync_e2e_local_$$/symsrc
+mkdir -p /tmp/gosync_e2e_local_$$/symsrc/sub
+printf 'symlink target\n' > /tmp/gosync_e2e_local_$$/symsrc/target.txt
+ln -s target.txt /tmp/gosync_e2e_local_$$/symsrc/link.txt
+ln -s ../target.txt /tmp/gosync_e2e_local_$$/symsrc/sub/rel-link.txt
+remote "rm -rf $REMOTE_BASE/push7 && mkdir -p $REMOTE_BASE/push7"
+"$BIN" -a /tmp/gosync_e2e_local_$$/symsrc/ "$RUSER@$HOST:$REMOTE_BASE/push7/" >/dev/null 2>&1 \
+  && check_md5 "PUSH-7 (-a 普通文件)" /tmp/gosync_e2e_local_$$/symsrc "$REMOTE_BASE/push7" \
+  || bad "PUSH-7 (gorsync 退出失败)"
+r_l1="$(remote "readlink $REMOTE_BASE/push7/link.txt" 2>/dev/null)"
+r_l2="$(remote "readlink $REMOTE_BASE/push7/sub/rel-link.txt" 2>/dev/null)"
+if [ "$r_l1" = "target.txt" ] && [ "$r_l2" = "../target.txt" ]; then
+  ok "PUSH-7 符号链接目标一致 ($r_l1 / $r_l2)"
+else
+  bad "PUSH-7 符号链接目标不一致 local=(target.txt, ../target.txt) remote=($r_l1, $r_l2)"
+fi
+
+# -----------------------------------------------------------------------------
 log "PULL-1: 基础 + 嵌套 + 空目录 + 排序敏感目录名"
 remote "rm -rf $REMOTE_BASE/dst1 && mkdir -p $REMOTE_BASE/dst1/aaa_dir $REMOTE_BASE/dst1/zzz_dir/sub $REMOTE_BASE/dst1/emptydir && printf 'pull-a\n' > $REMOTE_BASE/dst1/a.txt && head -c 1048576 /dev/urandom > $REMOTE_BASE/dst1/aaa_dir/big.bin && printf 'leaf\n' > $REMOTE_BASE/dst1/zzz_dir/sub/leaf.txt && printf 'zz\n' > $REMOTE_BASE/dst1/aaa_dir/zzz_file"
 rm -rf /tmp/gosync_e2e_local_$$/pull1
