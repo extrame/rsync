@@ -5,9 +5,9 @@ import (
 	"compress/flate"
 	"encoding/binary"
 	"errors"
-	"sync"
 	"fmt"
 	"io"
+	"sync"
 )
 
 // rsync 压缩 token 流的协议常量（对应 token.c）
@@ -34,7 +34,9 @@ const deflateBlockSize = 8192
 //   - 最后以 END_FLAG 结束
 //
 // DEFLATED_DATA 块格式：
-//   [0x40 + (n>>8), n&0xFF, ...n 字节 raw deflate 数据]
+//
+//	[0x40 + (n>>8), n&0xFF, ...n 字节 raw deflate 数据]
+//
 // 注意：n 字节的 deflate 数据不包含 sync flush 的最后 4 字节 (00 00 ff ff)
 type CompressedTokenWriter struct {
 	inner      io.Writer
@@ -118,6 +120,7 @@ func (cw *CompressedTokenWriter) WriteEnd() error {
 		return err
 	}
 	// 写 END_FLAG
+	debugf("[DEFLATE] writing END_FLAG\n")
 	_, err := cw.inner.Write([]byte{END_FLAG})
 	return err
 }
@@ -127,15 +130,20 @@ func (cw *CompressedTokenWriter) WriteEnd() error {
 func (cw *CompressedTokenWriter) drainOutputBlocks(isFinal bool) error {
 	compressed := cw.outBuf.Bytes()
 	if len(compressed) == 0 {
+		debugf("[DEFLATE] drainOutputBlocks(isFinal=%v): outBuf empty\n", isFinal)
 		return nil
 	}
+	origLen := len(compressed)
 	if isFinal {
 		if len(compressed) < 4 {
 			return errors.New("compressed block too short to strip sync flush tail")
 		}
 		compressed = compressed[:len(compressed)-4]
 	}
+	debugf("[DEFLATE] drainOutputBlocks(isFinal=%v): outBuf=%d bytes, after strip=%d bytes\n",
+		isFinal, origLen, len(compressed))
 
+	blockNum := 0
 	for len(compressed) > 0 {
 		n := len(compressed)
 		if n > MAX_DATA_CNT {
@@ -147,10 +155,13 @@ func (cw *CompressedTokenWriter) drainOutputBlocks(isFinal bool) error {
 		buf := make([]byte, 2+n)
 		copy(buf[0:2], hdr)
 		copy(buf[2:], compressed[:n])
+		debugf("[DEFLATE] writing DEFLATED_DATA block=%d size=%d flag=0x%02x\n",
+			blockNum, n, hdr[0])
 		if _, err := cw.inner.Write(buf); err != nil {
 			return err
 		}
 		compressed = compressed[n:]
+		blockNum++
 	}
 	cw.outBuf.Reset()
 	return nil
