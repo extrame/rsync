@@ -16,6 +16,13 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+// debugf 仅在 GOSYNC_DEBUG 非空时输出调试信息到 stderr。
+var debugf = func(format string, args ...interface{}) {
+	if os.Getenv("GOSYNC_DEBUG") != "" {
+		fmt.Fprintf(os.Stderr, format, args...)
+	}
+}
+
 type SSHConfig struct {
 	User     string
 	Host     string
@@ -67,18 +74,25 @@ func NewSSHConfig(host string) *SSHConfig {
 func (c *SSHConfig) loadSSHConfig() {
 	usr, err := user.Current()
 	if err != nil {
+		debugf("[SSHCFG] user.Current failed: %v — 使用默认端口 %d\n", err, c.Port)
 		return
 	}
 
 	sshConfigPath := filepath.Join(usr.HomeDir, ".ssh", "config")
 	if _, err := os.Stat(sshConfigPath); os.IsNotExist(err) {
+		debugf("[SSHCFG] %s 不存在 — 使用默认端口 %d\n", sshConfigPath, c.Port)
 		return
 	}
 
 	data, err := os.ReadFile(sshConfigPath)
 	if err != nil {
+		// 读取失败（权限/沙箱/HOME 不同）此前被静默吞掉并回退默认 22，
+		// 造成端口"时有时无"。现在显式记录原因，且调用方可用 --port 覆盖。
+		debugf("[SSHCFG] 读取 %s 失败: %v — 使用默认端口 %d（可用 --port 显式指定）\n",
+			sshConfigPath, err, c.Port)
 		return
 	}
+	debugf("[SSHCFG] 已读取 %s (%d 字节)\n", sshConfigPath, len(data))
 
 	currentHost := c.Host
 	isInHost := false

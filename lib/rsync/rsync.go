@@ -13,28 +13,29 @@ import (
 )
 
 type RsyncOptions struct {
-	Archive     bool
-	Recursive   bool
-	Verbose     bool
-	Quiet       bool
-	DryRun      bool
-	Compress    bool
+	Archive       bool
+	Recursive     bool
+	Verbose       bool
+	Quiet         bool
+	DryRun        bool
+	Compress      bool
 	CompressLevel int
-	Delete      bool
-	Update      bool
-	Progress    bool
-	Checksum    bool
-	Stats       bool
-	Links       bool
-	Perms       bool
-	Times       bool
-	Source      []string
-	Destination string
+	Delete        bool
+	Update        bool
+	Progress      bool
+	Checksum      bool
+	Stats         bool
+	Links         bool
+	Perms         bool
+	Times         bool
+	Port          int
+	Source        []string
+	Destination   string
 }
 
 type Rsync struct {
 	options *RsyncOptions
-	stats  *SyncStats
+	stats   *SyncStats
 }
 
 type SyncStats struct {
@@ -53,7 +54,7 @@ type SyncStats struct {
 func NewRsync(opts *RsyncOptions) *Rsync {
 	return &Rsync{
 		options: opts,
-		stats:  &SyncStats{},
+		stats:   &SyncStats{},
 	}
 }
 

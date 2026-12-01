@@ -42,6 +42,12 @@ func (r *Rsync) syncRemote(source, dest string) error {
 	}
 
 	config := remote.NewSSHConfig(remoteHost)
+	// 显式 --port 优先级最高：覆盖 host 里的 :port 和 ~/.ssh/config 里的 Port。
+	// 这是 --port 断裂 bug 的核心修复——此前 CLI 解析了 --port 却从未传到
+	// RsyncOptions，导致端口完全依赖 ssh config；config 读取失败时会静默回退 22。
+	if r.options.Port > 0 {
+		config.Port = r.options.Port
+	}
 
 	r.Printf("connecting to %s:%d via SSH", config.Host, config.Port)
 

@@ -60,20 +60,21 @@ func run(args []string) error {
 	}
 
 	opts := &rsync.RsyncOptions{
-		Verbose:     options.Verbose > 0,
-		Quiet:       options.Quiet,
-		Archive:     options.Archive,
-		Recursive:   options.Recursive,
-		Compress:    options.Compress,
+		Verbose:       options.Verbose > 0,
+		Quiet:         options.Quiet,
+		Archive:       options.Archive,
+		Recursive:     options.Recursive,
+		Compress:      options.Compress,
 		CompressLevel: 6,
-		DryRun:      options.DryRun,
-		Delete:      options.Delete,
-		Update:      options.Update,
-		Progress:    options.Progress,
-		Checksum:    options.Checksum,
-		Stats:      options.Stats,
-		Source:      options.Source,
-		Destination: options.Destination,
+		DryRun:        options.DryRun,
+		Delete:        options.Delete,
+		Update:        options.Update,
+		Progress:      options.Progress,
+		Checksum:      options.Checksum,
+		Stats:         options.Stats,
+		Port:          options.Port,
+		Source:        options.Source,
+		Destination:   options.Destination,
 	}
 
 	sync := rsync.NewRsync(opts)

@@ -11,6 +11,13 @@ import (
 	gossh "gitee.com/extrame/rsync/lib/ssh"
 )
 
+// debugf 仅在 GOSYNC_DEBUG 非空时输出调试信息到 stderr。
+var debugf = func(format string, args ...interface{}) {
+	if os.Getenv("GOSYNC_DEBUG") != "" {
+		fmt.Fprintf(os.Stderr, format, args...)
+	}
+}
+
 type SSHConfig struct {
 	User     string
 	Host     string
@@ -62,18 +69,25 @@ func NewSSHConfig(host string) *SSHConfig {
 func (c *SSHConfig) loadSSHConfig() {
 	usr, err := os.UserHomeDir()
 	if err != nil {
+		debugf("[SSHCFG] UserHomeDir failed: %v — 使用默认端口 %d\n", err, c.Port)
 		return
 	}
 
 	sshConfigPath := filepath.Join(usr, ".ssh", "config")
 	if _, err := os.Stat(sshConfigPath); os.IsNotExist(err) {
+		debugf("[SSHCFG] %s 不存在 — 使用默认端口 %d\n", sshConfigPath, c.Port)
 		return
 	}
 
 	data, err := os.ReadFile(sshConfigPath)
 	if err != nil {
+		// 关键：此前此处静默 return，config 读取失败（权限/沙箱/HOME 不同）
+		// 时无任何提示就回退默认 22，导致"时有时无"的端口错配难以排查。
+		debugf("[SSHCFG] 读取 %s 失败: %v — 使用默认端口 %d（可用 --port 显式指定）\n",
+			sshConfigPath, err, c.Port)
 		return
 	}
+	debugf("[SSHCFG] 已读取 %s (%d 字节)\n", sshConfigPath, len(data))
 
 	currentHost := c.Host
 	isInHost := false
@@ -258,7 +272,7 @@ func (rfl *RemoteFileList) UploadFile(localPath, remotePath string) error {
 type RemoteSync struct {
 	localConfig  *SSHConfig
 	remoteConfig *SSHConfig
-	conn        *Connection
+	conn         *Connection
 }
 
 func NewRemoteSync() *RemoteSync {
