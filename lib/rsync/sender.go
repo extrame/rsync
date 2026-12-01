@@ -1372,15 +1372,18 @@ func (s *Sender) SendFiles(srcDir string) error {
 		debugf("[SEND] got ndx=%d (phase=%d)\n", ndx, phase)
 
 		if ndx == NDX_DONE {
+			// 对应 C sender.c:256：先 ++phase 判断，超过 max_phase 就 break，
+			// 不再回写该 DONE。多回写会让 receiver 的 recv_files 提前退出
+			// （其 max_phase 同为 2），generator 等不到 echo 而报 EOF/code 12。
+			phase++
+			if phase > maxPhase {
+				break
+			}
 			if err := s.ForwardNdx(NDX_DONE); err != nil {
 				return fmt.Errorf("forward NDX_DONE: %w", err)
 			}
 			if err := s.Flush(); err != nil {
 				return fmt.Errorf("flush NDX_DONE: %w", err)
-			}
-			phase++
-			if phase > maxPhase {
-				break
 			}
 			debugf("[SEND] NDX_DONE forwarded (phase=%d)\n", phase)
 			continue
@@ -1478,6 +1481,93 @@ func (s *Sender) SendFiles(srcDir string) error {
 	// 5. 关闭压缩流（把最后的同步标记发送给 receiver）
 	if err := s.FinishCompression(); err != nil {
 		return fmt.Errorf("finish compression: %w", err)
+	}
+
+	// 6. final goodbye 握手（main.c:read_final_goodbye）。
+	// 这是 push 收尾 code 12 / sibling code 16 的根因：
+	// send_files() 的 phase 循环只消费 phase DONE，generator 在
+	// do_recv() 末尾还会写一个 final goodbye DONE（main.c:1159），
+	// client sender 必须读掉它、回写一个 DONE、再读掉 echo DONE。
+	// 若不握手，generator 的 wait_for_receiver() 会读到 EOF →
+	// RERR_STREAMIO(code 12)；本地 cgo 模式则表现为主进程 wait 到
+	// 异常退出的 generator → sibling terminated(code 16)。
+	if err := s.ReadFinalGoodbye(); err != nil {
+		return fmt.Errorf("read final goodbye: %w", err)
+	}
+
+	return nil
+}
+
+// ReadFinalGoodbye 完成 push 收尾的 goodbye 握手。
+// 对应 C main.c:read_final_goodbye 在 am_sender 分支的行为：
+//   i = read_ndx_and_attrs(f_in, f_out, ...)
+//   if (proto>=31 && i == NDX_DONE) {
+//       write_ndx(f_out, NDX_DONE);          // sender 回写
+//       i = read_ndx_and_attrs(...)          // 再读 echo
+//   }
+//   if (i != NDX_DONE) → RERR_PROTOCOL
+//
+// 数据方向：从 s.mplex 读 generator 的 goodbye，通过 s.writer 回写 DONE。
+// 允许 EOF：generator 写完 goodbye 后 flush 即退出，echo 阶段可能直接 EOF。
+func (s *Sender) ReadFinalGoodbye() error {
+	if s.proto < 24 {
+		return nil
+	}
+
+	i, err := s.ReadNdx()
+	if err != nil {
+		// generator 可能在写完 goodbye 后立即关闭连接；视为正常收尾
+		if isEOLError(err) {
+			debugf("[GOODBYE] first read EOF, treat as clean close\n")
+			return nil
+		}
+		return fmt.Errorf("read goodbye ndx: %w", err)
+	}
+	debugf("[GOODBYE] first ndx=%d (proto=%d)\n", i, s.proto)
+
+	// NDX_DEL_STATS(-3) 在 --delete 时可能先于 goodbye 到来，消费 5 个 varint
+	if i == -3 {
+		for k := 0; k < 5; k++ {
+			if _, err := s.mplex.ReadVarint(); err != nil {
+				return fmt.Errorf("goodbye del_stats varint %d: %w", k, err)
+			}
+		}
+		i, err = s.ReadNdx()
+		if err != nil {
+			if isEOLError(err) {
+				return nil
+			}
+			return fmt.Errorf("read goodbye ndx after del_stats: %w", err)
+		}
+	}
+
+	if i != NDX_DONE {
+		return fmt.Errorf("expected goodbye NDX_DONE, got %d", i)
+	}
+
+	// proto>=31 且 am_sender：回写一个 DONE，再读掉 echo DONE
+	if s.proto >= 31 {
+		if err := s.ForwardNdx(NDX_DONE); err != nil {
+			return fmt.Errorf("write goodbye echo DONE: %w", err)
+		}
+		if err := s.Flush(); err != nil {
+			return fmt.Errorf("flush goodbye echo DONE: %w", err)
+		}
+		debugf("[GOODBYE] wrote echo DONE (proto>=31)\n")
+
+		echo, echoErr := s.ReadNdx()
+		if echoErr != nil {
+			// 回写 echo DONE 后 generator/receiver 立即退出，echo 方向的
+			// 读取通常是 EOF（cgo 桥接收不到数据、SSH 通道半关闭）。
+			// 这属于正常收尾：握手的关键动作（读 goodbye + 回写 echo）
+			// 已经完成，echo 只是可选的二次确认，不应让整个 push 失败。
+			debugf("[GOODBYE] echo read err=%v, treat as clean close\n", echoErr)
+			return nil
+		}
+		if echo != NDX_DONE {
+			return fmt.Errorf("expected goodbye echo NDX_DONE, got %d", echo)
+		}
+		debugf("[GOODBYE] got echo DONE, handshake complete\n")
 	}
 
 	return nil

@@ -1,5 +1,6 @@
 # Binaries
 gosync
+gorsync
 gosync.exe
 *.exe
 /rsync

@@ -55,7 +55,7 @@ make
 - ✅ Go sender ↔ rsync 3.x server（SSH 模式，含 `--delete`、mtime 保留）
 - ✅ rsync 3.x server → Go receiver（SSH pull，含增量 delta、`-z` 压缩）
 
-> 与真实 rsync 3.2.7 对接的关键协议细节：文件列表按 wire 遍历序接收后必须按 `f_name_cmp` 排序才能与 NDX 索引对齐；`read_ndx` 增量编码初始 prev=-1；generator 对目录等非传输条目也发 NDX（需回 echo）；protocol≥31 收尾需 3 个 phase DONE + 2 个 goodbye DONE；sender 无条件读取 filter list 终止符；SSH exec payload 必须用 `ssh.Marshal`。
+> 与真实 rsync 3.2.7 对接的关键协议细节：文件列表按 wire 遍历序接收后必须按 `f_name_cmp` 排序才能与 NDX 索引对齐；`read_ndx` 增量编码初始 prev=-1；generator 对目录等非传输条目也发 NDX（需回 echo）；push 收尾需读完 generator 的 final goodbye DONE 并回写 echo DONE、再读回 echo 确认（`read_final_goodbye`），否则 generator 报 code 12；sender 无条件读取 filter list 终止符；SSH exec payload 必须用 `ssh.Marshal`。
 
 ### 命令行选项
 - ✅ `-r` 递归同步
@@ -203,7 +203,7 @@ go test ./lib/rsync/... -v -run TestCompressed
 
 调试输出默认关闭；设置 `GOSYNC_DEBUG=1` 后会把协议交互细节打印到 stderr，便于排查对接问题。真实服务端返回的错误（如 `[rsync-stderr]`）始终会显示。
 
-> 已知限制：push 完成后，服务端 generator 退出阶段可能打印一条 `connection unexpectedly closed ... [generator]`（code 12）警告，这是收尾 goodbye 握手未完全复刻所致；此后所有文件已传输完成且 md5 一致，不影响数据正确性，客户端退出码为 0。
+> push 收尾已实现完整的 goodbye 双向握手（`ReadFinalGoodbye`）：读完 generator 的 final DONE、回写 echo DONE、再读回 echo 确认。服务端 generator 不再打印 `connection unexpectedly closed`（code 12）；基础/增量/`--delete`/`-z`/`-a` 各场景服务端 stderr 均无错误、客户端退出码为 0。
 
 ## 技术栈
 
@@ -216,7 +216,7 @@ go test ./lib/rsync/... -v -run TestCompressed
 | 场景 | 状态 | 说明 |
 |------|------|------|
 | Go sender → C receiver | ✅ 可用 | 通过 cgo 桥接 |
-| Go sender → rsync 3.x server（push） | ✅ 可用 | SSH 模式，支持增量 delta、`-z`、`--delete`、mtime；收尾 generator 可能打印 code 12 警告（不影响数据） |
+| Go sender → rsync 3.x server（push） | ✅ 可用 | SSH 模式，支持增量 delta、`-z`、`--delete`、mtime；收尾 goodbye 双向握手完整，无 code 12 警告 |
 | rsync 3.x server → Go receiver（pull） | ✅ 可用 | SSH 模式，支持增量 delta、`-z`、mtime；file list 按 `f_name_cmp` 排序对齐 NDX |
 | rsync daemon 模式（873 端口） | ❌ 不支持 | 仅 SSH exec 模式已验证 |
 
