@@ -112,6 +112,7 @@ func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.S
 	coordinator.verbose = r.options.Verbose
 	coordinator.archive = r.options.Archive
 	coordinator.SetDelete(r.options.Delete)
+	coordinator.SetBackup(r.options.Backup, r.options.BackupDir, r.options.Suffix)
 	coordinator.SetPreserveMetadata(r.options.Perms, r.options.Owner, r.options.Group)
 	if r.options.Compress {
 		level := r.options.CompressLevel
@@ -193,6 +194,7 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	proto.compress = r.options.Compress
 	proto.deleteMode = false
 	proto.SetPreserveMetadata(r.options.Perms, r.options.Owner, r.options.Group)
+	proto.SetPreserveLinks(r.options.Links || r.options.Archive)
 	if err := proto.Connect(sshConfig, remotePath, false); err != nil {
 		return fmt.Errorf("rsync protocol connection failed: %w", err)
 	}
@@ -205,7 +207,14 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	recv.checksumSeed = proto.ChecksumSeed()
 	recv.SetPreserveUIDGID(r.options.Owner, r.options.Group)
 	recv.SetPreservePerms(r.options.Perms)
+	recv.SetPreserveLinks(r.options.Links || r.options.Archive)
 	recv.SetDelete(r.options.Delete)
+	recv.SetBackup(newBackupMode(r.options.Backup, r.options.BackupDir, r.options.Suffix))
+	// 复刻官方 rsync 88610d3 / 30f649d
+	recv.SetUpdateLinks(r.options.UpdateLinks)
+	if err := recv.SetPlacementLog(r.options.PlacementLog); err != nil {
+		r.Printf("warning: %v (transfers continue without placement log)", err)
+	}
 	if r.options.Compress {
 		recv.SetCompressLevel(6)
 	}

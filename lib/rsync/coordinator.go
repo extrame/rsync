@@ -18,6 +18,9 @@ type SyncCoordinator struct {
 	archive       bool
 	compressLevel int
 	deleteMode    bool
+	backup        bool
+	backupDir     string
+	suffix        string
 	preservePerms bool
 	preserveUID   bool
 	preserveGID   bool
@@ -35,6 +38,7 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 	sc.protocol.archive = sc.archive
 	sc.protocol.compress = sc.compressLevel > 0
 	sc.protocol.deleteMode = sc.deleteMode
+	sc.protocol.SetBackup(sc.backup, sc.backupDir, sc.suffix)
 	sc.protocol.SetPreserveMetadata(sc.preservePerms, sc.preserveUID, sc.preserveGID)
 	if err := sc.protocol.Connect(sc.sshConfig, remotePath, isSender); err != nil {
 		return err
@@ -75,6 +79,13 @@ func (sc *SyncCoordinator) SetCompressLevel(level int) {
 // SetDelete 启用 --delete 模式
 func (sc *SyncCoordinator) SetDelete(v bool) {
 	sc.deleteMode = v
+}
+
+// SetBackup 配置 --backup（push 时由远端 C receiver 执行备份）
+func (sc *SyncCoordinator) SetBackup(enabled bool, dir, suffix string) {
+	sc.backup = enabled
+	sc.backupDir = dir
+	sc.suffix = suffix
 }
 
 // SetPreserveMetadata 设置 -p/-o/-g（对应 archive 的子选项）。

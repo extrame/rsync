@@ -5,10 +5,11 @@
 # 覆盖场景：
 #   push: 基础 / 嵌套目录 / 大文件 / 空文件 / 空目录 / 排序敏感目录名 /
 #         增量同步 / delta 更新 / --delete / -z 压缩 / mtime 保留 /
-#         -p/-o/-g 元数据落盘（chmod/chown）
+#         -p/-o/-g 元数据落盘（chmod/chown）/ --backup 默认 ~ 后缀
 #   pull: 基础 / 嵌套目录 / 大文件 / 排序敏感目录名 / 增量同步 / -z 压缩 /
 #         空目录 / mtime 保留 / --delete (删除多余文件/目录/符号链接) /
-#         -p/-o/-g 元数据落盘（chmod；chown 非 root best-effort）
+#         -p/-o/-g 元数据落盘（chmod；chown 非 root best-effort） /
+#         --backup ~ 后缀 / --backup-dir + --delete（删除项进备份目录）
 #
 # 用法:
 #   ./e2e_ssh.sh            # 使用 test/.e2e_target.sh（本地私有配置，不入库）
@@ -264,6 +265,71 @@ if [ "$p7ec" = "0" ] && [ "$p7m1" = "751" ] && [ "$p7m2" = "700" ] && [ "$p7m3" 
   ok "PULL-7 -p/-o/-g (modes=$p7m1/$p7m2/$p7m3)"
 else
   bad "PULL-7 -p/-o/-g (exit=$p7ec modes=$p7m1/$p7m2/$p7m3, want 751/700/750)"
+fi
+
+# -----------------------------------------------------------------------------
+log "PULL-8: --backup 默认 ~ 后缀（覆盖前旧文件备份为 a.txt~）"
+remote "rm -rf $REMOTE_BASE/src_bak && mkdir -p $REMOTE_BASE/src_bak && printf 'NEW\n' > $REMOTE_BASE/src_bak/a.txt"
+rm -rf /tmp/gosync_e2e_local_$$/pull8
+mkdir -p /tmp/gosync_e2e_local_$$/pull8 && printf 'OLD\n' > /tmp/gosync_e2e_local_$$/pull8/a.txt
+"$BIN" -r --backup --port="$PORT" "$RUSER@$HOST:$REMOTE_BASE/src_bak/" /tmp/gosync_e2e_local_$$/pull8/ >/dev/null 2>&1
+p8ec=$?
+p8new="$(cat /tmp/gosync_e2e_local_$$/pull8/a.txt 2>/dev/null)"
+p8bak="$(cat /tmp/gosync_e2e_local_$$/pull8/a.txt~ 2>/dev/null)"
+if [ "$p8ec" = "0" ] && [ "$p8new" = "NEW" ] && [ "$p8bak" = "OLD" ]; then
+  ok "PULL-8 --backup ~ suffix (new=$p8new backup=$p8bak)"
+else
+  bad "PULL-8 --backup ~ suffix (exit=$p8ec new=$p8new backup=$p8bak)"
+fi
+
+# -----------------------------------------------------------------------------
+log "PULL-9: --backup --backup-dir + --delete（删除项进备份目录、不自我嵌套）"
+remote "rm -rf $REMOTE_BASE/src_bak2 && mkdir -p $REMOTE_BASE/src_bak2 && printf 'V3\n' > $REMOTE_BASE/src_bak2/a.txt"
+rm -rf /tmp/gosync_e2e_local_$$/pull9
+mkdir -p /tmp/gosync_e2e_local_$$/pull9 && printf 'OLD\n' > /tmp/gosync_e2e_local_$$/pull9/a.txt && printf 'KEEP\n' > /tmp/gosync_e2e_local_$$/pull9/extra.txt
+"$BIN" -r --backup --backup-dir=backups --delete --port="$PORT" "$RUSER@$HOST:$REMOTE_BASE/src_bak2/" /tmp/gosync_e2e_local_$$/pull9/ >/dev/null 2>&1
+p9ec=$?
+p9new="$(cat /tmp/gosync_e2e_local_$$/pull9/a.txt 2>/dev/null)"
+p9a="$(cat /tmp/gosync_e2e_local_$$/pull9/backups/a.txt 2>/dev/null)"
+p9e="$(cat /tmp/gosync_e2e_local_$$/pull9/backups/extra.txt 2>/dev/null)"
+p9gone=$([ -e /tmp/gosync_e2e_local_$$/pull9/extra.txt ] && echo NO || echo YES)
+if [ "$p9ec" = "0" ] && [ "$p9new" = "V3" ] && [ "$p9a" = "OLD" ] && [ "$p9e" = "KEEP" ] && [ "$p9gone" = "YES" ]; then
+  ok "PULL-9 --backup-dir + --delete (backup-a=$p9a backup-extra=$p9e)"
+else
+  bad "PULL-9 --backup-dir + --delete (exit=$p9ec new=$p9new a=$p9a extra=$p9e gone=$p9gone)"
+fi
+
+# -----------------------------------------------------------------------------
+log "PUSH-9: --backup 默认 ~ 后缀（远端 C receiver 执行备份）"
+remote "rm -rf $REMOTE_BASE/dst_bak && mkdir -p $REMOTE_BASE/dst_bak && printf 'REMOTE-OLD\n' > $REMOTE_BASE/dst_bak/a.txt"
+rm -rf /tmp/gosync_e2e_local_$$/push9
+mkdir -p /tmp/gosync_e2e_local_$$/push9 && printf 'LOCAL-NEW\n' > /tmp/gosync_e2e_local_$$/push9/a.txt
+"$BIN" -r --backup --port="$PORT" /tmp/gosync_e2e_local_$$/push9/ "$RUSER@$HOST:$REMOTE_BASE/dst_bak/" >/dev/null 2>&1
+q9ec=$?
+q9new="$(remote cat $REMOTE_BASE/dst_bak/a.txt 2>/dev/null)"
+q9bak="$(remote cat $REMOTE_BASE/dst_bak/a.txt~ 2>/dev/null)"
+if [ "$q9ec" = "0" ] && [ "$q9new" = "LOCAL-NEW" ] && [ "$q9bak" = "REMOTE-OLD" ]; then
+  ok "PUSH-9 --backup ~ suffix (new=$q9new backup=$q9bak)"
+else
+  bad "PUSH-9 --backup ~ suffix (exit=$q9ec new=$q9new backup=$q9bak)"
+fi
+
+# -----------------------------------------------------------------------------
+log "PULL-10: 符号链接 pull — -r 跳过 / -a 落盘（file list 解析错位死锁回归）"
+remote "rm -rf $REMOTE_BASE/src_sl && mkdir -p $REMOTE_BASE/src_sl/sub && ln -sf /etc/hostname $REMOTE_BASE/src_sl/link && printf 'n\n' > $REMOTE_BASE/src_sl/a.txt && ln -sf ../a.txt $REMOTE_BASE/src_sl/sub/rel"
+rm -rf /tmp/gosync_e2e_local_$$/pull10r /tmp/gosync_e2e_local_$$/pull10a
+"$BIN" -r --port="$PORT" "$RUSER@$HOST:$REMOTE_BASE/src_sl/" /tmp/gosync_e2e_local_$$/pull10r/ >/dev/null 2>&1
+t0ec=$?
+t0txt="$(cat /tmp/gosync_e2e_local_$$/pull10r/a.txt 2>/dev/null)"
+t0nolink=$([ -e /tmp/gosync_e2e_local_$$/pull10r/link ] && echo NO || echo YES)
+"$BIN" -ra --port="$PORT" "$RUSER@$HOST:$REMOTE_BASE/src_sl/" /tmp/gosync_e2e_local_$$/pull10a/ >/dev/null 2>&1
+t1ec=$?
+t1link="$(readlink /tmp/gosync_e2e_local_$$/pull10a/link 2>/dev/null)"
+t1rel="$(readlink /tmp/gosync_e2e_local_$$/pull10a/sub/rel 2>/dev/null)"
+if [ "$t0ec" = "0" ] && [ "$t0txt" = "n" ] && [ "$t0nolink" = "YES" ] && [ "$t1ec" = "0" ] && [ "$t1link" = "/etc/hostname" ] && [ "$t1rel" = "../a.txt" ]; then
+  ok "PULL-10 symlink pull (-r skip / -a target ok)"
+else
+  bad "PULL-10 symlink pull (-r exit=$t0ec txt=$t0txt nolink=$t0nolink; -a exit=$t1ec link=$t1link rel=$t1rel)"
 fi
 
 # -----------------------------------------------------------------------------

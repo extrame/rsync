@@ -17,6 +17,8 @@ type Options struct {
 	Recursive           bool
 	Relative            bool
 	Update              bool
+	UpdateLinks         bool
+	PlacementLog        string
 	Delete              bool
 	DryRun              bool
 	Compress            bool
@@ -28,6 +30,7 @@ type Options struct {
 	Inplace             bool
 	Backup              bool
 	BackupDir           string
+	Suffix              string
 	Links               bool
 	CopyLinks           bool
 	Perms               bool
@@ -111,6 +114,12 @@ func (p *Parser) setupFlags() {
 	fs.BoolVarP(&p.options.Recursive, "recursive", "r", false, "recurse into directories")
 	fs.BoolVarP(&p.options.Relative, "relative", "R", false, "use relative paths")
 	fs.BoolVarP(&p.options.Update, "update", "u", false, "skip newer files")
+	// 复刻官方 rsync 88610d3：--update-links 独立于 -u，仅作用于符号链接——
+	// 目标端存在 mtime 更新的同名链接时跳过替换。
+	fs.BoolVar(&p.options.UpdateLinks, "update-links", false, "skip newer destination symlinks independently of --update")
+	// 复刻官方 rsync 30f649d：--placement-log 由 receiver 记录已落到最终
+	// 文件名的普通文件清单（每行一个相对路径），供监控进程做后处理。
+	fs.StringVar(&p.options.PlacementLog, "placement-log", "", "log files that reached their final destination name to FILE")
 	fs.BoolVar(&p.options.Delete, "delete", false, "delete extraneous files")
 	fs.BoolVarP(&p.options.Compress, "compress", "z", false, "compress data")
 	fs.BoolVar(&p.options.WholeFile, "whole-file", false, "copy whole file")
@@ -118,8 +127,9 @@ func (p *Parser) setupFlags() {
 	fs.BoolVar(&p.options.Partial, "partial", false, "keep partial files")
 	fs.StringVar(&p.options.PartialDir, "partial-dir", "", "partial file directory")
 	fs.BoolVar(&p.options.Inplace, "inplace", false, "update files in-place")
-	fs.BoolVar(&p.options.Backup, "backup", false, "make backups")
+	fs.BoolVar(&p.options.Backup, "backup", false, "make backups (default suffix ~)")
 	fs.StringVar(&p.options.BackupDir, "backup-dir", "", "backup directory")
+	fs.StringVar(&p.options.Suffix, "suffix", "", "backup suffix (default ~, or empty with --backup-dir)")
 	fs.BoolVarP(&p.options.Links, "links", "l", false, "copy symlinks as symlinks")
 	fs.BoolVar(&p.options.CopyLinks, "copy-links", false, "transform symlinks")
 	fs.BoolVarP(&p.options.Perms, "perms", "p", false, "preserve permissions")
@@ -238,6 +248,9 @@ func BuildArgv(options *Options, source []string, dest string) []string {
 	}
 	if options.BackupDir != "" {
 		argv = append(argv, "--backup-dir="+options.BackupDir)
+	}
+	if options.Suffix != "" {
+		argv = append(argv, "--suffix="+options.Suffix)
 	}
 	if options.CopyLinks {
 		argv = append(argv, "--copy-links")

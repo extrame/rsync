@@ -382,9 +382,12 @@ func (r *FileListReader) readOneFileEntry(xflags uint16) (*FileEntry, error) {
 
 	// ==========================================
 	// 读取 symlink 目标 (符号链接)
-	// 注意：只要是符号链接就必须读取，不取决于 preserve 选项。
+	// 对齐 flist.c:recv_file_entry —— 只有 preserve_links（-l/-a）时 sender
+	// 才在 file entry 内写入链接目标（write_varint30 + buf）；不启用时
+	// sender 根本不写，此处若无条件读取会把下一条目的字节吞掉，导致 file
+	// list 解析错位、流式等待下一帧而死锁。
 	// ==========================================
-	if entry.IsSymlink {
+	if entry.IsSymlink && r.preserveLinks {
 		linkLen, err := r.mplex.ReadVarint30()
 		if err != nil {
 			return nil, fmt.Errorf("reading symlink len: %w", err)

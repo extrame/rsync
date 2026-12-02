@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 )
 
 // deleteExtraneous 实现接收端 --delete：删除本地 outputDir 下存在、
@@ -35,10 +36,28 @@ func (r *Receiver) deleteExtraneous(entries []FileEntry) error {
 		abs  string
 		info fs.FileInfo
 	}
+	// --backup-dir 位于传输目录内部时，备份树不属于传输内容，
+	// 对齐原版 rsync 自动 exclude backup-dir 的行为，避免把旧备份
+	// 当作多余条目再次删除（backup -> backup/backup 自我嵌套）。
+	var skipBackupRoot string
+	if r.backup.Enabled && r.backup.Dir != "" {
+		bd := r.backup.Dir
+		if !filepath.IsAbs(bd) {
+			bd = filepath.Join(r.outputDir, bd)
+		}
+		bd = filepath.Clean(bd)
+		root := filepath.Clean(r.outputDir)
+		if bd != root && strings.HasPrefix(bd, root+string(os.PathSeparator)) {
+			skipBackupRoot = bd
+		}
+	}
 	var items []item
 	err := filepath.WalkDir(r.outputDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if skipBackupRoot != "" && path == skipBackupRoot && d.IsDir() {
+			return fs.SkipDir
 		}
 		rel, err := filepath.Rel(r.outputDir, path)
 		if err != nil {
@@ -84,6 +103,16 @@ func (r *Receiver) deleteExtraneous(entries []FileEntry) error {
 			} else {
 				r.deletedFiles++
 			}
+		}
+		// --backup --delete：删除前先把条目移到备份位置（对齐原版
+		// --backup 与 --delete 组合语义：被删文件进备份而非彻底消失）。
+		backedUp, err := r.backupExisting(it.rel, it.abs)
+		if err != nil {
+			return err
+		}
+		if backedUp {
+			debugf("[DELETE] backed up %s (%s) instead of removing\n", it.rel, modeType(mode))
+			continue
 		}
 		debugf("[DELETE] remove %s (%s)\n", it.rel, modeType(mode))
 		if err := os.RemoveAll(it.abs); err != nil {

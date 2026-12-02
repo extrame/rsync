@@ -31,7 +31,7 @@ make
 
 本项目处于**开发阶段**，核心协议栈已通过真实 rsync 3.2.7 服务端（SSH 模式）的端到端测试：push 与 pull 两个方向、增量 delta、压缩、`--delete`、符号链接、mtime、权限/属主落盘（`-p/-o/-g`）均可用；功能尚不完整，不建议用于生产环境。
 
-已通过 `test/e2e_ssh.sh` 对一台运行 rsync 3.2.7 的真实服务端完成 21/21 场景回归（详见「测试」章节）。
+已通过 `test/e2e_ssh.sh` 对一台运行 rsync 3.2.7 的真实服务端完成 25/25 场景回归（详见「测试」章节）。
 
 ## 已实现功能
 
@@ -52,7 +52,6 @@ make
 - ✅ 本地文件同步
 - ✅ SSH 远程同步（push 本地→远程、pull 远程→本地双向打通）
 - ✅ 符号链接保留（`-l` / `-a`，push 与 pull 双向；链接目标按协议精确传输）
-- ✅ Go sender ↔ C receiver（cgo 桥接）
 - ✅ Go sender ↔ rsync 3.x server（SSH 模式，含 `--delete`、mtime 保留）
 - ✅ rsync 3.x server → Go receiver（SSH pull，含增量 delta、`-z` 压缩）
 
@@ -70,6 +69,7 @@ make
 - ✅ `-p` 权限保留（chmod 落盘，含 setuid/setgid/sticky 位）
 - ✅ `-o` / `-g` 属主/属组保留（chown/lchown 落盘；非 root 下 best-effort 降级，不致命）
 - ✅ `--port` 显式指定 SSH 端口（优先级最高，覆盖 `~/.ssh/config`）
+- ✅ `--backup` / `--backup-dir` / `--suffix` 备份（覆盖前备份旧文件，默认 `~` 后缀；`--backup-dir` 保留相对路径；`--backup --delete` 时删除项进备份目录）
 
 ## 未实现功能
 
@@ -100,7 +100,6 @@ make
 
 ### 高级选项
 - ❌ 包含/排除规则的完整语法（filter rules）
-- ❌ 备份选项（--backup, --backup-dir）
 - ❌ inplace 更新
 - ✅ 符号链接保留（`-l` / `-a`）：push 与 pull 双向均按 `S_IFLNK` 协议写入/读取链接目标（varint30 + 目标字节）
 - ❌ `--copy-links` / `--safe-links` 等链接策略选项
@@ -122,10 +121,7 @@ make
 ```
 rsync/
 ├── cmd/
-│   ├── rsync/             # 主 CLI 入口
-│   ├── cgo_reverse_test/  # cgo 反向测试
-│   ├── ssh_test/          # SSH 模式测试
-│   └── ...                # 其他测试入口
+│   └── rsync/             # 主 CLI 入口
 ├── lib/
 │   ├── cli/               # 命令行解析
 │   ├── checksum/          # 校验和实现（MD4/MD5）
@@ -141,7 +137,6 @@ rsync/
 │   │   ├── sender.go       # 发送端
 │   │   └── ...
 │   └── ssh/               # SSH 连接库
-├── cgo/                   # C 代码桥接
 └── Makefile
 ```
 
@@ -196,11 +191,11 @@ go test ./lib/rsync/... -v -run TestCompressed
 
 ### 与真实 rsync 的端到端测试
 
-`test/e2e_ssh.sh` 会连接一台运行 rsync 3.2.7 的 SSH 主机（连接目标通过脚本顶部 `HOST` / `PORT` / `USER` 环境变量或脚本内默认值指定，使用自有服务器时请自行替换），覆盖 push/pull 双向、增量 delta、压缩、`--delete`（push 与 pull 双向）、符号链接、mtime、`-p/-o/-g` 元数据落盘、dry-run 等场景（共 21 个断言），并以 md5 校验文件一致性：
+`test/e2e_ssh.sh` 会连接一台运行 rsync 3.2.7 的 SSH 主机（连接目标通过脚本顶部 `HOST` / `PORT` / `USER` 环境变量或脚本内默认值指定，使用自有服务器时请自行替换），覆盖 push/pull 双向、增量 delta、压缩、`--delete`（push 与 pull 双向）、符号链接（push 保留 + pull 的 `-r` 跳过 / `-a` 落盘）、mtime、`-p/-o/-g` 元数据落盘、`--backup`（含 `--backup-dir` + `--delete`）、dry-run 等场景（共 25 个断言），并以 md5 校验文件一致性：
 
 ```bash
 ./test/e2e_ssh.sh
-# 最近一次结果：PASS=21 FAIL=0
+# 最近一次结果：PASS=25 FAIL=0
 ```
 
 测试目标优先从 `test/.e2e_target.sh`（本地私有配置，不入库，内容如 `HOST=1.2.3.4 PORT=22 RUSER=root`）读取，也可用环境变量 `HOST` / `PORT` / `USER` 覆盖。
@@ -219,7 +214,6 @@ go test ./lib/rsync/... -v -run TestCompressed
 
 | 场景 | 状态 | 说明 |
 |------|------|------|
-| Go sender → C receiver | ✅ 可用 | 通过 cgo 桥接 |
 | Go sender → rsync 3.x server（push） | ✅ 可用 | SSH 模式，支持增量 delta、`-z`、`--delete`、mtime、`-p/-o/-g` 元数据落盘（远端 root 时 uid/gid 正确 chown）；收尾 goodbye 双向握手完整，无 code 12 警告 |
 | rsync 3.x server → Go receiver（pull） | ✅ 可用 | SSH 模式，支持增量 delta、`-z`、`--delete`、mtime、`-p/-o/-g` 元数据落盘；file list 按 `f_name_cmp` 排序对齐 NDX |
 | rsync daemon 模式（873 端口） | ❌ 不支持 | 仅 SSH exec 模式已验证 |
@@ -236,8 +230,8 @@ go test ./lib/rsync/... -v -run TestCompressed
 
 1. **v0.1** ✅ — 核心协议栈 + 真实 rsync 3.2.7 双向对接（delta transfer、压缩、SSH push/pull）
 2. **v0.2** ✅ — 对齐原生 rsync 常用特性（`--delete` 接收端、符号链接、`-p/-o/-g` 元数据落盘、原版风格传输报告）
-3. **v0.3** — 压缩算法协商（zstd/lz4）与校验和选择（xxhash）
-4. **v0.4** — rsyncd daemon 模式与高级选项（备份、filter 完整语法、带宽限制）
+3. **v0.3** ✅ — 备份选项（`--backup` / `--backup-dir` / `--suffix`，push/pull 双向）
+4. **v0.4** — 压缩算法协商（zstd/lz4）、校验和选择（xxhash）与 filter 完整语法
 5. **v0.5** — 性能优化与元数据完整性（硬链接、ACL、xattr）
 
 变更历史详见 [CHANGELOG.md](CHANGELOG.md)。

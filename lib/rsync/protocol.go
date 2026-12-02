@@ -59,9 +59,13 @@ type Protocol struct {
 	archive      bool
 	compress     bool
 	deleteMode   bool
+	backup       bool
+	backupDir    string
+	suffix       string
 	preservePerms bool
 	preserveUID   bool
 	preserveGID   bool
+	preserveLinks bool
 }
 
 func NewProtocol() *Protocol {
@@ -71,6 +75,21 @@ func NewProtocol() *Protocol {
 func (p *Protocol) SetArchive(v bool) { p.archive = v }
 func (p *Protocol) SetCompress(v bool) { p.compress = v }
 func (p *Protocol) SetDelete(v bool)   { p.deleteMode = v }
+func (p *Protocol) SetBackup(enabled bool, dir, suffix string) {
+	p.backup = enabled
+	p.backupDir = dir
+	p.suffix = suffix
+}
+
+// SetPreserveLinks 设置 -l（符号链接）选项。pull 时远端 sender 据此
+// 在 file entry 内写链接目标，必须与本地 FileListReader 的 preserveLinks 一致。
+func (p *Protocol) SetPreserveLinks(v bool) { p.preserveLinks = v }
+
+// shellQuote 用单引号包裹参数供远端 shell 解析，防止 ~ 被展开、
+// 空格被拆词。内部的单引号按 POSIX 惯例转义为 '\''。
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
 func (p *Protocol) SetPreserveMetadata(perms, uid, gid bool) {
 	p.preservePerms = perms
 	p.preserveUID = uid
@@ -223,12 +242,27 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		if p.deleteMode {
 			deleteArg = " --delete"
 		}
-		rsyncCmd = fmt.Sprintf("rsync %s%s --server . %s", opts, deleteArg, remotePath)
+		// --backup 由远端 C receiver 执行：把将被覆盖/删除的旧文件备份。
+		backupArg := ""
+		if p.backup {
+			backupArg = " --backup"
+			if p.backupDir != "" {
+				backupArg += " --backup-dir=" + shellQuote(p.backupDir)
+			}
+			if p.suffix != "" {
+				backupArg += " --suffix=" + shellQuote(p.suffix)
+			}
+		}
+		rsyncCmd = fmt.Sprintf("rsync %s%s%s --server . %s", opts, deleteArg, backupArg, remotePath)
 	} else {
 		// 本地是 receiver，远程启动 sender 模式
 		opts := "-rt"
 		if p.archive {
 			opts += "a"
+		} else if p.preserveLinks {
+			// -a 已隐含 -l；单独 -l 时必须显式加，否则 sender 不写链接目标，
+			// 而本地 FileListReader 会在 preserveLinks 时读取，导致流错位死锁。
+			opts += "l"
 		}
 		// -o/-g：远端 sender 据此发送 uid/gid 字段与 id lists，
 		// 本地 receiver 才能拿到数字 id 落盘 chown。-p 对 sender 无副作用，

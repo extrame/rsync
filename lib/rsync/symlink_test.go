@@ -34,6 +34,8 @@ func TestFileListReaderSymlinkTarget(t *testing.T) {
 	}
 
 	r := NewFileListReader(NewMultiplexedReader(&wire), 0)
+	// sender 以 -a 编码（含链接目标），reader 必须同步开启 preserveLinks。
+	r.SetPreserveFlags(false, false, true, false, false)
 	list, err := r.ReadFileList()
 	if err != nil {
 		t.Fatalf("ReadFileList: %v", err)

@@ -29,6 +29,12 @@ type Receiver struct {
 	preserveUID   bool
 	preserveGID   bool
 	preservePerms bool
+	// preserveLinks 决定 sender 是否在 file entry 内写符号链接目标；
+	// receiver 据此决定是否读取，缺失会导致 file list 解析错位死锁。
+	preserveLinks bool
+
+	// --backup 选项：覆盖/删除前把旧条目移到备份位置
+	backup BackupMode
 
 	// --delete 选项：删除本地存在但 server file list 中没有的条目
 	deleteMode bool
@@ -47,6 +53,14 @@ type Receiver struct {
 	// 用于生成 (xfr#N, to-chk=X/Y) 进度计数。
 	totalEntries int
 	entriesSeen  int
+
+	// 复刻官方 rsync 88610d3：--update-links —— 目标端存在 mtime 更新的
+	// 同名符号链接时独立跳过替换（不依赖 --update）。
+	updateLinks bool
+
+	// 复刻官方 rsync 30f649d：--placement-log —— 已落到最终文件名的
+	// 普通文件清单（每行一个相对路径），供监控进程后处理。
+	placementLog *os.File
 
 	// NDX 增量编码状态（发送给 sender 时使用）
 	prevNdxPositive int32
@@ -203,9 +217,52 @@ func (r *Receiver) SetPreservePerms(v bool) {
 	r.preservePerms = v
 }
 
+// SetPreserveLinks 设置 preserve links 选项（对应 -l 或 -a）。
+// 决定 file list 中符号链接目标字段是否被读取，必须与 sender 端选项一致。
+func (r *Receiver) SetPreserveLinks(v bool) {
+	r.preserveLinks = v
+}
+
 // SetDelete 启用 --delete：删除本地存在但 sender file list 中没有的条目。
 func (r *Receiver) SetDelete(v bool) {
 	r.deleteMode = v
+}
+
+// SetBackup 配置 --backup 策略（对齐 rsync 原版：backup-dir 优先，
+// 否则用 suffix 后缀；两者可叠加）。由 Sync 层按选项构造后传入。
+func (r *Receiver) SetBackup(mode BackupMode) {
+	r.backup = mode
+}
+
+// SetUpdateLinks 复刻官方 rsync 88610d3：目标端存在 mtime 更新的同名
+// 符号链接时独立跳过替换（不依赖 --update）。
+func (r *Receiver) SetUpdateLinks(v bool) {
+	r.updateLinks = v
+}
+
+// SetPlacementLog 复刻官方 rsync 30f649d：打开用于记录已落盘文件的
+// 追加日志。打开失败降级为关闭（不影响传输），返回错误供上层提示。
+func (r *Receiver) SetPlacementLog(path string) error {
+	if path == "" {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return fmt.Errorf("open placement log %s: %w", path, err)
+	}
+	r.placementLog = f
+	return nil
+}
+
+// recordPlacement 在文件成功落到最终名字后追加一行相对路径。
+// 对应 C 版 --placement-log 只记录 verified regular files。
+func (r *Receiver) recordPlacement(name string) {
+	if r.placementLog == nil {
+		return
+	}
+	if _, err := r.placementLog.WriteString(name + "\n"); err != nil {
+		debugf("[PULL] warning: write placement log: %v\n", err)
+	}
 }
 
 // SendCompressNotify 发送压缩级别通知给 sender（CF_COMPRESS_LEVEL 协商路径）
@@ -434,6 +491,7 @@ func (r *Receiver) receiveCompressedTokens(basisPath string, blength int) ([]byt
 func (r *Receiver) ReceiveFileList() ([]FileToSend, error) {
 	var files []FileToSend
 	flReader := NewFileListReader(r.mplex, r.compatFlags)
+	flReader.SetPreserveFlags(r.preserveUID, r.preserveGID, r.preserveLinks, false, false)
 
 	flist, err := flReader.ReadFileList()
 	if err != nil {
@@ -484,6 +542,15 @@ func (r *Receiver) ReceiveFiles() error {
 		// 但仍需发 NDX(i) + 无 ITEM_TRANSFER 的 iflags，并消费 sender 回写的
 		// ndx+iflags echo（无 sum_head），否则响应流与后续文件错位。
 		if file.IsSymlink {
+			if !r.preserveLinks {
+				// 对齐原版：未启用 -l/-a 时不落地符号链接（file list 中
+				// 也没有链接目标字段）；仍回 NDX echo 保持流一致。
+				debugf("[RECV] skipping non-regular file %s\n", file.Name)
+				if err := r.sendNonTransferRequest(i, file.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW); err != nil {
+					return err
+				}
+				continue
+			}
 			linkPath := filepath.Join(r.outputDir, file.Name)
 			if err := os.MkdirAll(filepath.Dir(linkPath), 0755); err != nil {
 				return fmt.Errorf("create dir for symlink %s: %w", file.Name, err)
@@ -545,6 +612,10 @@ func (r *Receiver) ReceiveFiles() error {
 			return fmt.Errorf("receive tokens for %s: %w", file.Name, err)
 		}
 
+		// --backup：覆盖前先备份旧文件
+		if _, err := r.backupExisting(file.Name, localPath); err != nil {
+			return err
+		}
 		if err := os.WriteFile(localPath, data, os.FileMode(file.Mode&0777)); err != nil {
 			return fmt.Errorf("write %s: %w", file.Name, err)
 		}
@@ -623,6 +694,11 @@ func (r *Receiver) readIDLists() error {
 //  4. 目录/符号链接：本地直接创建（不发 NDX）
 //  5. 结束时发 NDX_DONE，server sender 收到后退出
 func (r *Receiver) PullFromRemote() error {
+	// 复刻官方 rsync 30f649d：placement log 在整个传输结束后关闭。
+	if r.placementLog != nil {
+		defer r.placementLog.Close()
+	}
+
 	// 0. 发送 filter list 终止标记：server sender 在 do_server_sender 之前
 	// 会无条件调用 recv_filter_list(f_in)（exclude.c 中 am_sender 条件恒成立），
 	// 必须发送 write_int(0)（multiplexed 帧）终止标记，否则 server 永远阻塞。
@@ -632,6 +708,7 @@ func (r *Receiver) PullFromRemote() error {
 
 	// 1. 读取 file list
 	flReader := NewFileListReader(r.mplex, r.compatFlags)
+	flReader.SetPreserveFlags(r.preserveUID, r.preserveGID, r.preserveLinks, false, false)
 	fl, err := flReader.ReadFileList()
 	if err != nil {
 		return fmt.Errorf("read file list: %w", err)
@@ -726,8 +803,30 @@ func (r *Receiver) PullFromRemote() error {
 
 		case entry.IsSymlink:
 			linkPath := filepath.Join(r.outputDir, entry.Name)
-			_, statErr := os.Lstat(linkPath)
+			destInfo, statErr := os.Lstat(linkPath)
 			isNew := statErr != nil
+			if !r.preserveLinks {
+				// 对齐原版：未启用 -l/-a 时不落地符号链接（sender 端也不发
+				// 链接目标，LinkName 为空）；但 isNew 时仍回 NDX echo，
+				// 保持响应流与 sender 侧 itemize 序列一致。
+				debugf("[PULL] skipping non-regular file %s\n", entry.Name)
+				if isNew {
+					if err := r.sendNonTransferRequest(i, entry.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			// 复刻官方 rsync 88610d3（generator.c destination_link_is_newer）：
+			// --update-links 时，若目标端同名条目存在、类型为符号链接（dest 是
+			// 目录则不适用）且其 mtime 比源条目新，则跳过替换、不发 NDX
+			// （对应 C 中在 itemize 之前 goto cleanup）。
+			if statErr == nil && r.updateLinks &&
+				destInfo.Mode()&os.ModeSymlink != 0 &&
+				destInfo.ModTime().After(time.Unix(entry.ModTime, 0)) {
+				fmt.Printf("%s is newer\n", entry.Name)
+				continue
+			}
 			os.Remove(linkPath) // 已存在则先删除
 			if err := os.Symlink(entry.LinkName, linkPath); err != nil {
 				debugf("[PULL] warning: symlink %s -> %s: %v\n", linkPath, entry.LinkName, err)
@@ -976,6 +1075,11 @@ func (r *Receiver) pullOneFile(ndx int, entry *FileEntry) error {
 		return fmt.Errorf("size mismatch for %s: got %d, want %d", entry.Name, len(data), entry.Size)
 	}
 
+	// --backup：覆盖前先把旧文件移到备份位置（不影响已算好的 basisData）。
+	if _, err := r.backupExisting(entry.Name, localPath); err != nil {
+		return err
+	}
+
 	// 写入文件（临时文件 + rename，避免半成品）
 	tmpPath := localPath + ".gosync-tmp"
 	if err := os.WriteFile(tmpPath, data, os.FileMode(entry.Mode&0777)); err != nil {
@@ -985,6 +1089,9 @@ func (r *Receiver) pullOneFile(ndx int, entry *FileEntry) error {
 		os.Remove(tmpPath)
 		return fmt.Errorf("rename %s: %w", entry.Name, err)
 	}
+	// 复刻官方 rsync 30f649d：文件已到达最终名字，记录到 placement log
+	// （只记录普通文件；目录/符号链接不记）。
+	r.recordPlacement(entry.Name)
 	if err := os.Chtimes(localPath, time.Unix(entry.ModTime, 0), time.Unix(entry.ModTime, 0)); err != nil {
 		return fmt.Errorf("set mtime for %s: %w", entry.Name, err)
 	}
