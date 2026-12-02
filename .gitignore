@@ -11,6 +11,9 @@ gosync.exe
 # Test binary
 *.test
 
+# e2e 测试目标（含真实服务器信息，本地私有）
+test/.e2e_target.sh
+
 # Output of the go coverage tool
 *.out
 

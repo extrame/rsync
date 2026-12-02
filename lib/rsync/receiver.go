@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"gitee.com/extrame/rsync/lib/checksum"
@@ -24,9 +25,10 @@ type Receiver struct {
 	blockSize    int
 	outputDir    string
 
-	// preserve 选项（决定是否读取 server 发来的 id lists）
-	preserveUID bool
-	preserveGID bool
+	// preserve 选项（决定是否读取 server 发来的 id lists，以及是否落盘）
+	preserveUID   bool
+	preserveGID   bool
+	preservePerms bool
 
 	// --delete 选项：删除本地存在但 server file list 中没有的条目
 	deleteMode bool
@@ -40,6 +42,11 @@ type Receiver struct {
 	// 拉取统计
 	filesPulled int
 	bytesPulled int64
+
+	// 传输报告（对齐原版 rsync 输出）：文件列表总条目与已处理条目数，
+	// 用于生成 (xfr#N, to-chk=X/Y) 进度计数。
+	totalEntries int
+	entriesSeen  int
 
 	// NDX 增量编码状态（发送给 sender 时使用）
 	prevNdxPositive int32
@@ -184,10 +191,16 @@ func (r *Receiver) SetCompressLevel(level int) {
 }
 
 // SetPreserveUIDGID 设置 preserve uid/gid 选项（对应 -o/-g 或 -a）。
-// 决定是否读取 server 发来的 uid/gid id lists。
+// 决定是否读取 server 发来的 uid/gid id lists，以及落盘时是否 chown。
 func (r *Receiver) SetPreserveUIDGID(uid, gid bool) {
 	r.preserveUID = uid
 	r.preserveGID = gid
+}
+
+// SetPreservePerms 设置 preserve permissions 选项（对应 -p 或 -a）。
+// 决定落盘时是否 chmod 还原 mode（含 setuid/setgid/sticky 位）。
+func (r *Receiver) SetPreservePerms(v bool) {
+	r.preservePerms = v
 }
 
 // SetDelete 启用 --delete：删除本地存在但 sender file list 中没有的条目。
@@ -479,6 +492,7 @@ func (r *Receiver) ReceiveFiles() error {
 			if err := os.Symlink(file.LinkTarget, linkPath); err != nil {
 				return fmt.Errorf("create symlink %s -> %s: %w", file.Name, file.LinkTarget, err)
 			}
+			r.applyFileMetadata(linkPath, file.Mode, file.UID, file.GID, true)
 			if err := r.sendNonTransferRequest(i, file.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW); err != nil {
 				return err
 			}
@@ -538,6 +552,7 @@ func (r *Receiver) ReceiveFiles() error {
 		if err := os.Chtimes(localPath, time.Unix(file.ModTime, 0), time.Unix(file.ModTime, 0)); err != nil {
 			return fmt.Errorf("set mtime for %s: %w", file.Name, err)
 		}
+		r.applyFileMetadata(localPath, file.Mode, file.UID, file.GID, false)
 
 		fmt.Printf("received: %s (%d bytes)\n", file.Name, len(data))
 	}
@@ -622,6 +637,8 @@ func (r *Receiver) PullFromRemote() error {
 		return fmt.Errorf("read file list: %w", err)
 	}
 	debugf("[PULL] received %d file list entries\n", len(fl.Entries))
+	r.totalEntries = len(fl.Entries)
+	r.entriesSeen = 0
 
 	// 2. 读取 id lists（server 选项含 -a/-o/-g 时发送）
 	debugf("[PULL] after flist: mplex remaining=%d\n", r.mplex.BufRemaining())
@@ -648,6 +665,16 @@ func (r *Receiver) PullFromRemote() error {
 		}
 	}
 
+	// -p/-o/-g 落盘：目录权限统一延后到所有文件传输完成后再应用，
+	// 否则把目录 chmod 成只读（如 0555）会导致后续子项写入失败。
+	// 对应 rsync 对目录 set_file_attrs 的延后处理；按深度递减应用。
+	type pendingDirMeta struct {
+		path       string
+		mode       uint32
+		uid, gid   uint32
+	}
+	var pendingDirs []pendingDirMeta
+
 	// 4. generator + receiver 循环
 	// 注意：fl.Entries 已按 rsync 排序语义排好序（SortAndClean），
 	// 槽位（含去重失活的槽位）与 server 端排序后的数组一一对应，
@@ -663,19 +690,24 @@ func (r *Receiver) PullFromRemote() error {
 		if !entry.Active {
 			continue
 		}
+		r.entriesSeen++
 
 		switch {
 		case entry.IsDir:
 			dirPath := filepath.Join(r.outputDir, entry.Name)
 			_, statErr := os.Lstat(dirPath)
 			isNew := statErr != nil
-			if err := os.MkdirAll(dirPath, os.FileMode(entry.Mode&0777)); err != nil {
+			// 目录权限延后应用：先用属主可写模式创建，避免只读 mode 阻断子项写入。
+			if err := os.MkdirAll(dirPath, 0700); err != nil {
 				return fmt.Errorf("mkdir %s: %w", entry.Name, err)
 			}
 			ctimeErr := os.Chtimes(dirPath, time.Unix(entry.ModTime, 0), time.Unix(entry.ModTime, 0))
 			if ctimeErr != nil {
 				return fmt.Errorf("chtimes dir %s: %w", entry.Name, err)
 			}
+			pendingDirs = append(pendingDirs, pendingDirMeta{
+				path: dirPath, mode: entry.Mode, uid: entry.UID, gid: entry.GID,
+			})
 			// 对应 itemize(): 新目录 ITEM_IS_NEW；已存在但 mtime 变化 ITEM_REPORT_TIME；
 			// 完全一致则不发 NDX（真实 generator 行为）
 			var iflags uint16
@@ -700,6 +732,8 @@ func (r *Receiver) PullFromRemote() error {
 			if err := os.Symlink(entry.LinkName, linkPath); err != nil {
 				debugf("[PULL] warning: symlink %s -> %s: %v\n", linkPath, entry.LinkName, err)
 			} else {
+				// 符号链接只 chown（lchown，不改目标），不做 chmod。
+				r.applyFileMetadata(linkPath, entry.Mode, entry.UID, entry.GID, true)
 				fmt.Printf("created symlink: %s -> %s\n", entry.Name, entry.LinkName)
 			}
 			if isNew {
@@ -721,6 +755,17 @@ func (r *Receiver) PullFromRemote() error {
 			if err := r.pullOneFile(i, entry); err != nil {
 				return err
 			}
+		}
+	}
+
+	// 4b. 目录元数据延后应用：按深度递减，保证子目录先于父目录应用。
+	// 这样即使父目录最终是只读 mode，子目录/文件的写入也都已在此前完成。
+	if len(pendingDirs) > 0 {
+		sort.Slice(pendingDirs, func(i, j int) bool {
+			return depthOf(pendingDirs[i].path) > depthOf(pendingDirs[j].path)
+		})
+		for _, d := range pendingDirs {
+			r.applyFileMetadata(d.path, d.mode, d.uid, d.gid, false)
 		}
 	}
 
@@ -872,6 +917,7 @@ func dirMtime(path string) int64 {
 // 发送 generator 请求（NDX+iflags+sum_head+块校验和），
 // 读取 sender 响应，接收 token 流并重建本地文件。
 func (r *Receiver) pullOneFile(ndx int, entry *FileEntry) error {
+	startTime := time.Now()
 	localPath := filepath.Join(r.outputDir, entry.Name)
 
 	// 确保父目录存在
@@ -943,9 +989,15 @@ func (r *Receiver) pullOneFile(ndx int, entry *FileEntry) error {
 		return fmt.Errorf("set mtime for %s: %w", entry.Name, err)
 	}
 
+	// -p/-o/-g 落盘：chown 先行、chmod 随后（chown 会清掉 setuid/setgid），
+	// 顺序对应 rsync.c:set_file_attrs。错误在 applyFileMetadata 内部降级处理。
+	r.applyFileMetadata(localPath, entry.Mode, entry.UID, entry.GID, false)
+
 	r.filesPulled++
 	r.bytesPulled += int64(len(data))
-	fmt.Printf("pulled: %s (%d bytes, basis=%d bytes)\n", entry.Name, len(data), len(basisData))
+	// 对齐原版 rsync 输出：文件名 + 大小/百分比/速度/耗时/(xfr#, to-chk) 统计行。
+	PrintFileTransfer(entry.Name, int64(len(data)),
+		time.Since(startTime), r.filesPulled, r.totalEntries-r.entriesSeen, r.totalEntries)
 	_ = respCount
 	_ = respS2length
 	return nil

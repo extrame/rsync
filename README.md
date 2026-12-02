@@ -29,9 +29,9 @@ make
 
 ## 当前状态
 
-本项目处于**开发阶段**，核心协议栈已通过真实 rsync 3.2.7 服务端（SSH 模式）的端到端测试：push 与 pull 两个方向、增量 delta、压缩、`--delete`、mtime 保留均可用；功能尚不完整，不建议用于生产环境。
+本项目处于**开发阶段**，核心协议栈已通过真实 rsync 3.2.7 服务端（SSH 模式）的端到端测试：push 与 pull 两个方向、增量 delta、压缩、`--delete`、符号链接、mtime、权限/属主落盘（`-p/-o/-g`）均可用；功能尚不完整，不建议用于生产环境。
 
-已通过 `test/e2e_ssh.sh` 对 39.97.250.227 上的 rsync 3.2.7 完成 14/14 场景回归（详见「测试」章节）。
+已通过 `test/e2e_ssh.sh` 对一台运行 rsync 3.2.7 的真实服务端完成 21/21 场景回归（详见「测试」章节）。
 
 ## 已实现功能
 
@@ -67,6 +67,9 @@ make
 - ✅ `-n` 干运行模式
 - ✅ `--delete` 删除多余文件（push 由远程 server 执行；pull 由本地 receiver 执行，双向均可用）
 - ✅ `--checksum` 基于校验和跳过
+- ✅ `-p` 权限保留（chmod 落盘，含 setuid/setgid/sticky 位）
+- ✅ `-o` / `-g` 属主/属组保留（chown/lchown 落盘；非 root 下 best-effort 降级，不致命）
+- ✅ `--port` 显式指定 SSH 端口（优先级最高，覆盖 `~/.ssh/config`）
 
 ## 未实现功能
 
@@ -102,8 +105,8 @@ make
 - ✅ 符号链接保留（`-l` / `-a`）：push 与 pull 双向均按 `S_IFLNK` 协议写入/读取链接目标（varint30 + 目标字节）
 - ❌ `--copy-links` / `--safe-links` 等链接策略选项
 - ❌ 设备文件和特殊文件支持
-- ❌ 统计信息（--stats）
-- ❌ 进度条（--progress 已声明但未实现）
+- ✅ 传输报告（默认按原版 rsync 样式打印每个文件的大小/速度/耗时/进度：`1.43M 100% 339.02kB/s 0:00:04 (xfr#1, to-chk=3/5)`）
+- ❌ `--stats` / `--progress` 显式选项（基础统计与传输报告已默认输出）
 
 ### `--delete` 功能说明
 
@@ -193,7 +196,7 @@ go test ./lib/rsync/... -v -run TestCompressed
 
 ### 与真实 rsync 的端到端测试
 
-`test/e2e_ssh.sh` 会连接一台运行 rsync 3.2.7 的 SSH 主机（默认 `root@39.97.250.227:4322`，可通过脚本顶部变量修改），覆盖 push/pull 双向、增量 delta、压缩、`--delete`（push 与 pull 双向）、符号链接、mtime、dry-run 等场景，并以 md5 校验文件一致性：
+`test/e2e_ssh.sh` 会连接一台运行 rsync 3.2.7 的 SSH 主机（连接目标通过脚本顶部 `HOST` / `PORT` / `USER` 环境变量或脚本内默认值指定，使用自有服务器时请自行替换），覆盖 push/pull 双向、增量 delta、压缩、`--delete`（push 与 pull 双向）、符号链接、mtime、`-p/-o/-g` 元数据落盘、dry-run 等场景（共 21 个断言），并以 md5 校验文件一致性：
 
 ```bash
 ./test/e2e_ssh.sh

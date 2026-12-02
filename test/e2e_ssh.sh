@@ -4,21 +4,31 @@
 #
 # 覆盖场景：
 #   push: 基础 / 嵌套目录 / 大文件 / 空文件 / 空目录 / 排序敏感目录名 /
-#         增量同步 / delta 更新 / --delete / -z 压缩 / mtime 保留
+#         增量同步 / delta 更新 / --delete / -z 压缩 / mtime 保留 /
+#         -p/-o/-g 元数据落盘（chmod/chown）
 #   pull: 基础 / 嵌套目录 / 大文件 / 排序敏感目录名 / 增量同步 / -z 压缩 /
-#         空目录 / mtime 保留 / --delete (删除多余文件/目录/符号链接)
+#         空目录 / mtime 保留 / --delete (删除多余文件/目录/符号链接) /
+#         -p/-o/-g 元数据落盘（chmod；chown 非 root best-effort）
 #
 # 用法:
-#   ./e2e_ssh.sh            # 使用默认目标 root@39.97.250.227:4322
+#   ./e2e_ssh.sh            # 使用 test/.e2e_target.sh（本地私有配置，不入库）
 #   HOST=... PORT=... USER=... ./e2e_ssh.sh
 #
 # 依赖: go (构建 gosync)、md5sum/md5、ssh、scp
 # =============================================================================
 set -u
 
-HOST="${HOST:-39.97.250.227}"
-PORT="${PORT:-4322}"
-RUSER="${RUSER:-root}"
+# 测试目标优先级：环境变量 > test/.e2e_target.sh（本地私有配置，不入库）> 报错退出。
+# 把真实服务器信息写进本地配置文件（见下方提示），不要提交到仓库。
+TARGET_FILE="$(cd "$(dirname "$0")" && pwd)/.e2e_target.sh"
+if [ -f "$TARGET_FILE" ]; then
+  # shellcheck disable=SC1090
+  . "$TARGET_FILE"
+fi
+if [ -z "${HOST:-}" ]; then
+  echo "错误: 未指定测试目标。请创建 test/.e2e_target.sh（内容如 HOST=1.2.3.4 PORT=22 RUSER=root），或用环境变量: HOST=... PORT=... USER=... $0"
+  exit 1
+fi
 REMOTE_BASE="${REMOTE_BASE:-/tmp/gosync_e2e_$$}"
 
 GOSYNC_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -45,6 +55,9 @@ manifest() {
 }
 
 mtime_of() { stat -f %m "$1" 2>/dev/null || stat -c %Y "$1"; }
+mode_of()  { stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1"; }
+uid_of()   { stat -f %u "$1" 2>/dev/null || stat -c %u "$1"; }
+gid_of()   { stat -f %g "$1" 2>/dev/null || stat -c %g "$1"; }
 
 build() {
   log "building gosync..."
@@ -156,6 +169,27 @@ else
 fi
 
 # -----------------------------------------------------------------------------
+log "PUSH-8: -p/-o/-g 元数据落盘（远端 root chmod/chown 到本地 mode/uid/gid）"
+remote "rm -rf $REMOTE_BASE/dst_meta && mkdir -p $REMOTE_BASE/dst_meta"
+mkdir -p /tmp/gosync_e2e_local_$$/metasrc
+printf 'meta\n' > /tmp/gosync_e2e_local_$$/metasrc/a.txt
+chmod 0640 /tmp/gosync_e2e_local_$$/metasrc/a.txt
+"$BIN" -r -p -o -g --port="$PORT" /tmp/gosync_e2e_local_$$/metasrc/ "$RUSER@$HOST:$REMOTE_BASE/dst_meta/" >/dev/null 2>&1
+p8ec=$?
+p8mode="$(remote "stat -c %a $REMOTE_BASE/dst_meta/a.txt" 2>/dev/null)"
+p8uid="$(remote "stat -c %u $REMOTE_BASE/dst_meta/a.txt" 2>/dev/null)"
+p8gid="$(remote "stat -c %g $REMOTE_BASE/dst_meta/a.txt" 2>/dev/null)"
+# 断言对齐源文件的实际 uid/gid（macOS /tmp 为 sticky 目录，新建文件继承 wheel(0)，
+# 不能用 id -g 断言；在用户目录下源文件 gid 为 staff(20)）
+p8srcuid="$(stat -f %u /tmp/gosync_e2e_local_$$/metasrc/a.txt 2>/dev/null || stat -c %u /tmp/gosync_e2e_local_$$/metasrc/a.txt)"
+p8srcgid="$(stat -f %g /tmp/gosync_e2e_local_$$/metasrc/a.txt 2>/dev/null || stat -c %g /tmp/gosync_e2e_local_$$/metasrc/a.txt)"
+if [ "$p8ec" = "0" ] && [ "$p8mode" = "640" ] && [ "$p8uid" = "$p8srcuid" ] && [ "$p8gid" = "$p8srcgid" ]; then
+  ok "PUSH-8 -p/-o/-g (mode=$p8mode uid=$p8uid gid=$p8gid)"
+else
+  bad "PUSH-8 -p/-o/-g (exit=$p8ec mode=$p8mode uid=$p8uid gid=$p8gid, want 640/$p8srcuid/$p8srcgid)"
+fi
+
+# -----------------------------------------------------------------------------
 log "PULL-1: 基础 + 嵌套 + 空目录 + 排序敏感目录名"
 remote "rm -rf $REMOTE_BASE/dst1 && mkdir -p $REMOTE_BASE/dst1/aaa_dir $REMOTE_BASE/dst1/zzz_dir/sub $REMOTE_BASE/dst1/emptydir && printf 'pull-a\n' > $REMOTE_BASE/dst1/a.txt && head -c 1048576 /dev/urandom > $REMOTE_BASE/dst1/aaa_dir/big.bin && printf 'leaf\n' > $REMOTE_BASE/dst1/zzz_dir/sub/leaf.txt && printf 'zz\n' > $REMOTE_BASE/dst1/aaa_dir/zzz_file"
 rm -rf /tmp/gosync_e2e_local_$$/pull1
@@ -216,6 +250,21 @@ fi
 check_md5 "PULL-6 内容一致" /tmp/gosync_e2e_local_$$/pull6 "$REMOTE_BASE/dst_del"
 p6link="$(readlink /tmp/gosync_e2e_local_$$/pull6/link.txt 2>/dev/null)"
 [ "$p6link" = "a.txt" ] && ok "PULL-6 符号链接目标一致" || bad "PULL-6 符号链接目标不一致 ($p6link)"
+
+# -----------------------------------------------------------------------------
+log "PULL-7: -p/-o/-g 元数据落盘（本地 chmod；chown 非 root 为 best-effort 不致命）"
+remote "rm -rf $REMOTE_BASE/src_meta && mkdir -p $REMOTE_BASE/src_meta/sub && printf 'm\n' > $REMOTE_BASE/src_meta/a.txt && printf 'n\n' > $REMOTE_BASE/src_meta/sub/b.txt && chmod 0751 $REMOTE_BASE/src_meta/a.txt && chmod 0700 $REMOTE_BASE/src_meta/sub/b.txt && chmod 0750 $REMOTE_BASE/src_meta/sub"
+rm -rf /tmp/gosync_e2e_local_$$/pull7
+"$BIN" -r -p -o -g --port="$PORT" "$RUSER@$HOST:$REMOTE_BASE/src_meta/" /tmp/gosync_e2e_local_$$/pull7/ >/dev/null 2>&1
+p7ec=$?
+p7m1="$(mode_of /tmp/gosync_e2e_local_$$/pull7/a.txt 2>/dev/null)"
+p7m2="$(mode_of /tmp/gosync_e2e_local_$$/pull7/sub/b.txt 2>/dev/null)"
+p7m3="$(mode_of /tmp/gosync_e2e_local_$$/pull7/sub 2>/dev/null)"
+if [ "$p7ec" = "0" ] && [ "$p7m1" = "751" ] && [ "$p7m2" = "700" ] && [ "$p7m3" = "750" ]; then
+  ok "PULL-7 -p/-o/-g (modes=$p7m1/$p7m2/$p7m3)"
+else
+  bad "PULL-7 -p/-o/-g (exit=$p7ec modes=$p7m1/$p7m2/$p7m3, want 751/700/750)"
+fi
 
 # -----------------------------------------------------------------------------
 log "DRYRUN-1: --dry-run 不产生传输"

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	"crypto/md5"
 
@@ -65,6 +66,9 @@ type Sender struct {
 	// 传输统计（SendFiles 成功后填充，供上层展示）
 	filesSent int
 	bytesSent int64
+	// bytesTotal 是本次 file list 的文件总大小（对应原版 "total size is N"），
+	// 供收尾统计使用。
+	bytesTotal int64
 }
 
 // FilesSent 返回本轮成功发送 token 的文件数
@@ -1313,18 +1317,8 @@ func CollectFilesToSend(srcDir string) ([]FileToSend, error) {
 			}
 		}
 
-		// 获取 uid/gid
-		var uid, gid uint32
-		if stat, ok := info.Sys().(interface {
-			Uid() uint32
-			Gid() uint32
-		}); ok {
-			uid = stat.Uid()
-			gid = stat.Gid()
-		} else {
-			// 回退：使用 syscall.Stat（macOS/Linux）
-			uid, gid = getFileOwner(path)
-		}
+		// 获取 uid/gid（平台相关，见 owner_unix.go / owner_windows.go）
+		uid, gid, _ := statFileOwner(info)
 
 		files = append(files, FileToSend{
 			Name:       relPath,
@@ -1364,6 +1358,9 @@ func (s *Sender) SendFiles(srcDir string) error {
 		return fmt.Errorf("collect files: %w", err)
 	}
 	debugf("[SEND] collected %d files\n", len(files))
+	for _, f := range files {
+		s.bytesTotal += f.Size
+	}
 
 	// 1. 发送 filter rules（仅 --delete 时 server receiver 才读取）
 	if err := s.SendFilterRules(); err != nil {
@@ -1470,6 +1467,7 @@ func (s *Sender) SendFiles(srcDir string) error {
 			file := files[fileIdx-1]
 
 			// 4b. 读 sum_head（count==0 也必须读 4 个 int32）
+			fileStartTime := time.Now()
 			meta, err := s.ReadBlockMetadata()
 			if err != nil {
 				return fmt.Errorf("read block metadata for %s: %w", file.Name, err)
@@ -1493,6 +1491,9 @@ func (s *Sender) SendFiles(srcDir string) error {
 			}
 			s.filesSent++
 			s.bytesSent += int64(len(file.Data))
+			// 对齐原版 rsync 输出：文件名 + 大小/百分比/速度/耗时/(xfr#, to-chk)。
+			PrintFileTransfer(file.Name, int64(len(file.Data)),
+				time.Since(fileStartTime), s.filesSent, len(files)-fileIdx, len(files))
 			debugf("[SEND] sent tokens for %s (%d bytes)\n",
 				file.Name, len(file.Data))
 		} else {
@@ -1623,17 +1624,8 @@ func (s *Sender) SendFile(filePath string) error {
 		return fmt.Errorf("read file: %w", err)
 	}
 
-	// 获取 uid/gid
-	var uid, gid uint32
-	if stat, ok := info.Sys().(interface {
-		Uid() uint32
-		Gid() uint32
-	}); ok {
-		uid = stat.Uid()
-		gid = stat.Gid()
-	} else {
-		uid, gid = getFileOwner(filePath)
-	}
+	// 获取 uid/gid（平台相关，见 owner_unix.go / owner_windows.go）
+	uid, gid, _ := statFileOwner(info)
 
 	file := FileToSend{
 		Name:    filepath.Base(filePath),
@@ -1661,12 +1653,4 @@ func (s *Sender) SendFile(filePath string) error {
 	}
 
 	return s.SendTokens(meta, data)
-}
-
-// getFileOwner 获取文件的 uid/gid
-// 使用 syscall.Stat 作为回退方案（macOS/Linux）
-func getFileOwner(path string) (uint32, uint32) {
-	// 简化实现：返回 0（root）
-	// 实际项目中应该使用 syscall.Stat 获取
-	return 0, 0
 }

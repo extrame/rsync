@@ -112,6 +112,7 @@ func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.S
 	coordinator.verbose = r.options.Verbose
 	coordinator.archive = r.options.Archive
 	coordinator.SetDelete(r.options.Delete)
+	coordinator.SetPreserveMetadata(r.options.Perms, r.options.Owner, r.options.Group)
 	if r.options.Compress {
 		level := r.options.CompressLevel
 		if level <= 0 {
@@ -135,6 +136,10 @@ func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.S
 	r.stats.FilesScanned = coordinator.stats.FilesScanned
 	r.stats.FilesCopied = coordinator.stats.FilesCopied
 	r.stats.BytesCopied = coordinator.stats.BytesCopied
+	// Total size 为 file list 的文件总大小（对应原版 "total size is N"）
+	if coordinator.sender != nil {
+		r.stats.TotalSize = coordinator.sender.bytesTotal
+	}
 	r.stats.BlocksMatched = coordinator.stats.BlocksMatched
 	r.stats.BlocksSent = coordinator.stats.BlocksSent
 
@@ -187,6 +192,7 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	proto.archive = r.options.Archive
 	proto.compress = r.options.Compress
 	proto.deleteMode = false
+	proto.SetPreserveMetadata(r.options.Perms, r.options.Owner, r.options.Group)
 	if err := proto.Connect(sshConfig, remotePath, false); err != nil {
 		return fmt.Errorf("rsync protocol connection failed: %w", err)
 	}
@@ -197,7 +203,8 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	recv.proto = proto.Proto()
 	recv.compatFlags = proto.CompatFlags()
 	recv.checksumSeed = proto.ChecksumSeed()
-	recv.SetPreserveUIDGID(r.options.Archive, r.options.Archive)
+	recv.SetPreserveUIDGID(r.options.Owner, r.options.Group)
+	recv.SetPreservePerms(r.options.Perms)
 	recv.SetDelete(r.options.Delete)
 	if r.options.Compress {
 		recv.SetCompressLevel(6)

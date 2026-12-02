@@ -59,6 +59,9 @@ type Protocol struct {
 	archive      bool
 	compress     bool
 	deleteMode   bool
+	preservePerms bool
+	preserveUID   bool
+	preserveGID   bool
 }
 
 func NewProtocol() *Protocol {
@@ -68,6 +71,11 @@ func NewProtocol() *Protocol {
 func (p *Protocol) SetArchive(v bool) { p.archive = v }
 func (p *Protocol) SetCompress(v bool) { p.compress = v }
 func (p *Protocol) SetDelete(v bool)   { p.deleteMode = v }
+func (p *Protocol) SetPreserveMetadata(perms, uid, gid bool) {
+	p.preservePerms = perms
+	p.preserveUID = uid
+	p.preserveGID = gid
+}
 func (p *Protocol) Archive() bool      { return p.archive }
 func (p *Protocol) Compress() bool     { return p.compress }
 func (p *Protocol) Delete() bool       { return p.deleteMode }
@@ -195,6 +203,17 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		if p.archive {
 			opts += "a"
 		}
+		// -p/-o/-g：远端 receiver 据此决定是否 chmod/chown 落盘。
+		// 必须与本地选项一致，否则远端只收数据不落盘元数据。
+		if p.preservePerms {
+			opts += "p"
+		}
+		if p.preserveUID {
+			opts += "o"
+		}
+		if p.preserveGID {
+			opts += "g"
+		}
 		if p.compress {
 			opts += "z"
 		}
@@ -210,6 +229,18 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		opts := "-rt"
 		if p.archive {
 			opts += "a"
+		}
+		// -o/-g：远端 sender 据此发送 uid/gid 字段与 id lists，
+		// 本地 receiver 才能拿到数字 id 落盘 chown。-p 对 sender 无副作用，
+		// 但保持命令与用户选项一致。
+		if p.preservePerms {
+			opts += "p"
+		}
+		if p.preserveUID {
+			opts += "o"
+		}
+		if p.preserveGID {
+			opts += "g"
 		}
 		if p.compress {
 			opts += "z"

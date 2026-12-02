@@ -27,6 +27,8 @@ type RsyncOptions struct {
 	Stats         bool
 	Links         bool
 	Perms         bool
+	Owner         bool
+	Group         bool
 	Times         bool
 	Port          int
 	Source        []string
@@ -80,6 +82,8 @@ func (r *Rsync) Sync() error {
 		r.options.Recursive = true
 		r.options.Links = true
 		r.options.Perms = true
+		r.options.Owner = true
+		r.options.Group = true
 		r.options.Times = true
 	}
 

@@ -18,6 +18,9 @@ type SyncCoordinator struct {
 	archive       bool
 	compressLevel int
 	deleteMode    bool
+	preservePerms bool
+	preserveUID   bool
+	preserveGID   bool
 }
 
 func NewSyncCoordinator(sshConfig *SSHConfig) *SyncCoordinator {
@@ -32,6 +35,7 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 	sc.protocol.archive = sc.archive
 	sc.protocol.compress = sc.compressLevel > 0
 	sc.protocol.deleteMode = sc.deleteMode
+	sc.protocol.SetPreserveMetadata(sc.preservePerms, sc.preserveUID, sc.preserveGID)
 	if err := sc.protocol.Connect(sc.sshConfig, remotePath, isSender); err != nil {
 		return err
 	}
@@ -47,6 +51,11 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 		sc.sender.checksumSeed = sc.protocol.ChecksumSeed()
 		sc.sender.deleteMode = sc.deleteMode
 		sc.sender.SetArchive(sc.archive)
+		// 非 archive 模式下显式 -p/-o/-g 也要让 sender 发送对应元数据。
+		if !sc.archive {
+			sc.sender.SetPreserveUID(sc.preserveUID)
+			sc.sender.SetPreserveGID(sc.preserveGID)
+		}
 		if sc.compressLevel > 0 {
 			sc.sender.SetCompressLevel(sc.compressLevel)
 		}
@@ -66,6 +75,13 @@ func (sc *SyncCoordinator) SetCompressLevel(level int) {
 // SetDelete 启用 --delete 模式
 func (sc *SyncCoordinator) SetDelete(v bool) {
 	sc.deleteMode = v
+}
+
+// SetPreserveMetadata 设置 -p/-o/-g（对应 archive 的子选项）。
+func (sc *SyncCoordinator) SetPreserveMetadata(perms, uid, gid bool) {
+	sc.preservePerms = perms
+	sc.preserveUID = uid
+	sc.preserveGID = gid
 }
 
 func (sc *SyncCoordinator) Close() error {
