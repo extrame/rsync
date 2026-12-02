@@ -7,12 +7,14 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"gitee.com/extrame/rsync/lib/syscompat"
 )
 
 // chown 需要 root。在 root 环境下验证数字 uid/gid 确实落盘；非 root 下
 // applyFileMetadata 会降级处理（chown 失败只记 debug、不返回错误）。
 func TestApplyFileMetadataChown(t *testing.T) {
-	if currentUID() != 0 {
+	if syscompat.Euid() != 0 {
 		t.Skip("chown requires root")
 	}
 	dir := t.TempDir()
@@ -42,7 +44,7 @@ func TestApplyFileMetadataChown(t *testing.T) {
 
 // 符号链接的 chown 必须用 lchown（改链接自身，不跟随到目标）。
 func TestApplyFileMetadataLchownSymlink(t *testing.T) {
-	if currentUID() != 0 {
+	if syscompat.Euid() != 0 {
 		t.Skip("lchown requires root")
 	}
 	dir := t.TempDir()

@@ -111,6 +111,7 @@ func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.S
 	coordinator := NewSyncCoordinator(sshConfig)
 	coordinator.verbose = r.options.Verbose
 	coordinator.archive = r.options.Archive
+	coordinator.progressMode = r.options.ProgressMode
 	coordinator.SetDelete(r.options.Delete)
 	coordinator.SetBackup(r.options.Backup, r.options.BackupDir, r.options.Suffix)
 	coordinator.SetPreserveMetadata(r.options.Perms, r.options.Owner, r.options.Group)
@@ -202,6 +203,8 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 
 	// 构建 Go receiver（generator + receiver 双角色）
 	recv := NewReceiver(proto.GetReader(), proto.GetWriter(), localPath)
+	// 实时进度：--progress / --info=progress2（client 侧才注入）
+	recv.SetProgressReporter(NewProgressReporter(r.options.ProgressMode))
 	recv.proto = proto.Proto()
 	recv.compatFlags = proto.CompatFlags()
 	recv.checksumSeed = proto.ChecksumSeed()

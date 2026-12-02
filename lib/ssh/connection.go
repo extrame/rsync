@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"gitee.com/extrame/rsync/lib/syscompat"
 )
 
 // debugf 仅在 GOSYNC_DEBUG 非空时输出调试信息到 stderr。
@@ -147,7 +149,7 @@ func (c *SSHConfig) Connect() (*Connection, error) {
 		}
 	}
 
-	if agentClient, err := getSSHAgent(); err == nil && agentClient != nil {
+	if agentClient, err := syscompat.SSHAgent(); err == nil && agentClient != nil {
 		signers, sErr := agentClient.Signers()
 		if sErr == nil && len(signers) > 0 {
 			authMethods = append(authMethods, ssh.PublicKeys(signers...))

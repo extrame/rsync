@@ -23,6 +23,9 @@ type Options struct {
 	DryRun              bool
 	Compress            bool
 	Progress            bool
+	// --info=... 细粒度信息开关；目前支持 progress2（全局全量进度行）
+	Info          string
+	InfoProgress2 bool
 	Partial             bool
 	PartialDir          string
 	WholeFile           bool
@@ -109,7 +112,9 @@ func (p *Parser) setupFlags() {
 	fs.CountVarP(&p.options.Verbose, "verbose", "v", "increase verbosity")
 	fs.BoolVarP(&p.options.Quiet, "quiet", "q", false, "suppress non-error messages")
 	fs.BoolVarP(&p.options.DryRun, "dry-run", "n", false, "perform a trial run")
-	fs.BoolVarP(&p.options.Progress, "progress", "P", false, "show progress")
+	fs.BoolVarP(&p.options.Progress, "progress", "P", false, "show progress during transfer")
+	// 复刻原版 rsync --info=progress2：全局单行全量进度（总字节/百分比/速率/xfr#/to-chk）
+	fs.StringVar(&p.options.Info, "info", "", "fine-grained informational verbosity (supported: progress2)")
 	fs.BoolVarP(&p.options.Archive, "archive", "a", false, "archive mode")
 	fs.BoolVarP(&p.options.Recursive, "recursive", "r", false, "recurse into directories")
 	fs.BoolVarP(&p.options.Relative, "relative", "R", false, "use relative paths")
@@ -171,6 +176,21 @@ func (p *Parser) Parse() (*Options, error) {
 		p.options.Owner = true
 		p.options.Devices = true
 		p.options.Specials = true
+	}
+
+	// 解析 --info=progress2（逗号/空格分隔，兼容原版语法）。
+	// progress2 优先于 --progress（对齐原版：progress2 覆盖 progress1 行为）。
+	if p.options.Info != "" {
+		for _, tok := range strings.FieldsFunc(p.options.Info, func(r rune) bool {
+			return r == ',' || r == ' '
+		}) {
+			switch tok {
+			case "progress2":
+				p.options.InfoProgress2 = true
+			case "progress":
+				p.options.Progress = true
+			}
+		}
 	}
 
 	return p.options, nil

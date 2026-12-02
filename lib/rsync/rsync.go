@@ -28,6 +28,9 @@ type RsyncOptions struct {
 	UpdateLinks   bool
 	PlacementLog  string
 	Progress      bool
+	// ProgressMode 由 --progress / --info=progress2 决定：
+	// PerFile（单文件实时行）、Total（全局全量进度行）、Off。
+	ProgressMode  ProgressMode
 	Checksum      bool
 	Stats         bool
 	Links         bool

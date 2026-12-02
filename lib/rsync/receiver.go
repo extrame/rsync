@@ -73,7 +73,14 @@ type Receiver struct {
 	// 压缩相关
 	compressLevel    int
 	compressedReader *CompressedTokenReader // 持久压缩 token reader，跨文件复用
+
+	// 实时进度（--progress / --info=progress2）。仅 client pull 侧注入；
+	// server.go 创建的 receiver 不设置，避免打印污染协议流。
+	progress *ProgressReporter
 }
+
+// SetProgressReporter 注入实时进度报告器（client 侧 opt-in）。
+func (r *Receiver) SetProgressReporter(p *ProgressReporter) { r.progress = p }
 
 func NewReceiver(r io.Reader, w io.Writer, outputDir string) *Receiver {
 	return &Receiver{
@@ -716,6 +723,7 @@ func (r *Receiver) PullFromRemote() error {
 	debugf("[PULL] received %d file list entries\n", len(fl.Entries))
 	r.totalEntries = len(fl.Entries)
 	r.entriesSeen = 0
+	r.progress.Init(r.totalEntries)
 
 	// 2. 读取 id lists（server 选项含 -a/-o/-g 时发送）
 	debugf("[PULL] after flist: mplex remaining=%d\n", r.mplex.BufRemaining())
@@ -768,6 +776,8 @@ func (r *Receiver) PullFromRemote() error {
 			continue
 		}
 		r.entriesSeen++
+		// generator 每检查完一个条目（传输或跳过）都递减 progress2 的 to-chk
+		r.progress.MarkChecked()
 
 		switch {
 		case entry.IsDir:
@@ -867,6 +877,9 @@ func (r *Receiver) PullFromRemote() error {
 			r.applyFileMetadata(d.path, d.mode, d.uid, d.gid, false)
 		}
 	}
+
+	// progress2：传输全部结束后打印最终全局行。
+	r.progress.Finish()
 
 	// 5. 生成器收尾 NDX_DONE 序列（对应 generator.c:generate_files 末尾，
 	// proto 31、无 --delay-updates、--delete during/无删除的选项组合）：
@@ -1017,6 +1030,12 @@ func dirMtime(path string) int64 {
 // 读取 sender 响应，接收 token 流并重建本地文件。
 func (r *Receiver) pullOneFile(ndx int, entry *FileEntry) error {
 	startTime := time.Now()
+	// 官方 1915782 语义：只有确认传输的文件才计入 progress2 总量。
+	// --progress 模式下传输开始即打印文件名行（对齐原版 progress.c）。
+	if r.progress.Enabled() {
+		r.progress.ExpectFile(entry.Size)
+		r.progress.FileStart(entry.Name, entry.Size)
+	}
 	localPath := filepath.Join(r.outputDir, entry.Name)
 
 	// 确保父目录存在
@@ -1103,8 +1122,14 @@ func (r *Receiver) pullOneFile(ndx int, entry *FileEntry) error {
 	r.filesPulled++
 	r.bytesPulled += int64(len(data))
 	// 对齐原版 rsync 输出：文件名 + 大小/百分比/速度/耗时/(xfr#, to-chk) 统计行。
-	PrintFileTransfer(entry.Name, int64(len(data)),
-		time.Since(startTime), r.filesPulled, r.totalEntries-r.entriesSeen, r.totalEntries)
+	// --progress 模式下文件名行已在传输开始时打印，这里只落最终统计行。
+	if r.progress.Enabled() {
+		r.progress.FileDone(int64(len(data)),
+			time.Since(startTime), r.filesPulled, r.totalEntries-r.entriesSeen, r.totalEntries)
+	} else {
+		PrintFileTransfer(entry.Name, int64(len(data)),
+			time.Since(startTime), r.filesPulled, r.totalEntries-r.entriesSeen, r.totalEntries)
+	}
 	_ = respCount
 	_ = respS2length
 	return nil
@@ -1160,6 +1185,7 @@ func (r *Receiver) receiveTokensForPull(basisData []byte, blength, remainder int
 				return nil, fmt.Errorf("read literal data: %w", err)
 			}
 			result = append(result, data...)
+			r.progress.AddFileBytes(int64(token))
 		} else {
 			// match token: -(blockIdx+1)，从 basis 数据复制对应块
 			blockIdx := int(-token) - 1
@@ -1173,6 +1199,7 @@ func (r *Receiver) receiveTokensForPull(basisData []byte, blength, remainder int
 					token, len(basisData), off, blockLen)
 			}
 			result = append(result, basisData[off:off+blockLen]...)
+			r.progress.AddFileBytes(int64(blockLen))
 		}
 	}
 

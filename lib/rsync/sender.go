@@ -13,6 +13,7 @@ import (
 	"crypto/md5"
 
 	"gitee.com/extrame/rsync/lib/checksum"
+	"gitee.com/extrame/rsync/lib/syscompat"
 )
 
 type Sender struct {
@@ -69,7 +70,14 @@ type Sender struct {
 	// bytesTotal 是本次 file list 的文件总大小（对应原版 "total size is N"），
 	// 供收尾统计使用。
 	bytesTotal int64
+
+	// 实时进度（--progress / --info=progress2）。仅 client push 侧注入；
+	// server.go 创建的 sender 不设置，避免打印污染协议流。
+	progress *ProgressReporter
 }
+
+// SetProgressReporter 注入实时进度报告器（client 侧 opt-in）。
+func (s *Sender) SetProgressReporter(p *ProgressReporter) { s.progress = p }
 
 // FilesSent 返回本轮成功发送 token 的文件数
 func (s *Sender) FilesSent() int { return s.filesSent }
@@ -548,6 +556,7 @@ func (s *Sender) writeSumTokensAllLiteral(data []byte) error {
 			if err := s.compressedWriter.WriteLiteral(data[pos : pos+n]); err != nil {
 				return err
 			}
+			s.progress.AddFileBytes(int64(n))
 			pos += n
 		}
 		// end marker: WriteEnd 写 END_FLAG
@@ -570,6 +579,7 @@ func (s *Sender) writeSumTokensAllLiteral(data []byte) error {
 			if _, err := s.writeRaw(hdrAndData); err != nil {
 				return err
 			}
+			s.progress.AddFileBytes(int64(n))
 			pos += n
 		}
 		// end marker: write_int(f, 0) — 固定 4 字节 LE 0x00000000
@@ -591,7 +601,13 @@ func (s *Sender) writeSumTokensAllLiteral(data []byte) error {
 func (s *Sender) SendToken(token int, data []byte, blockIdx int) error {
 	// 压缩模式：使用 CompressedTokenWriter
 	if s.compressLevel > 0 {
-		return s.sendTokenCompressed(token, data, blockIdx)
+		err := s.sendTokenCompressed(token, data, blockIdx)
+		if err == nil && token != 0 {
+			// token=0 是结束标记不携带数据；literal/match 的原始字节数
+			// 等于文件字节数，直接计数
+			s.progress.AddFileBytes(int64(len(data)))
+		}
+		return err
 	}
 
 	// 非压缩模式：使用原始 write_int 格式
@@ -625,6 +641,9 @@ func (s *Sender) SendToken(token int, data []byte, blockIdx int) error {
 	}
 
 	_, err := s.writeRaw(buf)
+	if err == nil {
+		s.progress.AddFileBytes(int64(len(data)))
+	}
 	return err
 }
 
@@ -1317,8 +1336,8 @@ func CollectFilesToSend(srcDir string) ([]FileToSend, error) {
 			}
 		}
 
-		// 获取 uid/gid（平台相关，见 owner_unix.go / owner_windows.go）
-		uid, gid, _ := statFileOwner(info)
+		// 获取 uid/gid（平台差异收敛在 syscompat 适配层）
+		uid, gid, _ := syscompat.StatOwner(info)
 
 		files = append(files, FileToSend{
 			Name:       relPath,
@@ -1361,6 +1380,7 @@ func (s *Sender) SendFiles(srcDir string) error {
 	for _, f := range files {
 		s.bytesTotal += f.Size
 	}
+	s.progress.Init(len(files))
 
 	// 1. 发送 filter rules（仅 --delete 时 server receiver 才读取）
 	if err := s.SendFilterRules(); err != nil {
@@ -1468,6 +1488,11 @@ func (s *Sender) SendFiles(srcDir string) error {
 
 			// 4b. 读 sum_head（count==0 也必须读 4 个 int32）
 			fileStartTime := time.Now()
+			// 官方 1915782 语义：只有确认传输的文件才计入 progress2 总量。
+			if s.progress.Enabled() {
+				s.progress.ExpectFile(int64(len(file.Data)))
+				s.progress.FileStart(file.Name, int64(len(file.Data)))
+			}
 			meta, err := s.ReadBlockMetadata()
 			if err != nil {
 				return fmt.Errorf("read block metadata for %s: %w", file.Name, err)
@@ -1492,8 +1517,14 @@ func (s *Sender) SendFiles(srcDir string) error {
 			s.filesSent++
 			s.bytesSent += int64(len(file.Data))
 			// 对齐原版 rsync 输出：文件名 + 大小/百分比/速度/耗时/(xfr#, to-chk)。
-			PrintFileTransfer(file.Name, int64(len(file.Data)),
-				time.Since(fileStartTime), s.filesSent, len(files)-fileIdx, len(files))
+			// --progress 模式下传输开始时已打印文件名行，这里只落最终统计行。
+			if s.progress.Enabled() {
+				s.progress.FileDone(int64(len(file.Data)),
+					time.Since(fileStartTime), s.filesSent, len(files)-fileIdx, len(files))
+			} else {
+				PrintFileTransfer(file.Name, int64(len(file.Data)),
+					time.Since(fileStartTime), s.filesSent, len(files)-fileIdx, len(files))
+			}
 			debugf("[SEND] sent tokens for %s (%d bytes)\n",
 				file.Name, len(file.Data))
 		} else {
@@ -1506,10 +1537,14 @@ func (s *Sender) SendFiles(srcDir string) error {
 			}
 			debugf("[SEND] skip transfer for ndx=%d (no ITEM_TRANSFER)\n", ndx)
 		}
+		// generator 每检查完一个条目（传输或跳过）都递减 progress2 的 to-chk
+		s.progress.MarkChecked()
 	}
 
 	// 4z. 发送最终 NDX_DONE 给 receiver（对应 sender.c 末尾的
 	// write_ndx(f_out, NDX_DONE)：receiver 用它结束自己的接收循环）
+	// progress2：传输全部结束后打印最终全局行。
+	s.progress.Finish()
 	if err := s.ForwardNdx(NDX_DONE); err != nil {
 		return fmt.Errorf("forward final NDX_DONE: %w", err)
 	}
@@ -1624,8 +1659,8 @@ func (s *Sender) SendFile(filePath string) error {
 		return fmt.Errorf("read file: %w", err)
 	}
 
-	// 获取 uid/gid（平台相关，见 owner_unix.go / owner_windows.go）
-	uid, gid, _ := statFileOwner(info)
+	// 获取 uid/gid（平台差异收敛在 syscompat 适配层）
+	uid, gid, _ := syscompat.StatOwner(info)
 
 	file := FileToSend{
 		Name:    filepath.Base(filePath),

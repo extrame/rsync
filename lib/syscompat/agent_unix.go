@@ -1,6 +1,6 @@
 //go:build !windows
 
-package rsync
+package syscompat
 
 import (
 	"net"
@@ -9,7 +9,9 @@ import (
 	"golang.org/x/crypto/ssh/agent"
 )
 
-func getSSHAgent() (agent.Agent, error) {
+// SSHAgent 连接本机 ssh-agent（Unix socket，由 SSH_AUTH_SOCK 指定）。
+// 未设置环境变量或连接失败时返回 (nil, nil)——调用方按"无 agent"处理。
+func SSHAgent() (agent.Agent, error) {
 	sock := os.Getenv("SSH_AUTH_SOCK")
 	if sock == "" {
 		return nil, nil

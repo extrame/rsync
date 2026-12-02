@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	version         = "0.1.0"
+	version         = "0.4.0"
 	protocolVersion = 32
 )
 
@@ -75,6 +75,7 @@ func run(args []string) error {
 		UpdateLinks:   options.UpdateLinks,
 		PlacementLog:  options.PlacementLog,
 		Progress:      options.Progress,
+		ProgressMode:  progressMode(options),
 		Checksum:      options.Checksum,
 		Stats:         options.Stats,
 		Perms:         options.Perms,
@@ -89,6 +90,19 @@ func run(args []string) error {
 
 	sync := rsync.NewRsync(opts)
 	return sync.Sync()
+}
+
+// progressMode 决定实时进度模式：
+// --info=progress2 优先（全局全量进度行），其次 --progress（单文件实时行）。
+// 对齐原版语义：progress2 覆盖 progress1 的逐文件行为。
+func progressMode(options *cli.Options) rsync.ProgressMode {
+	if options.InfoProgress2 {
+		return rsync.ProgressTotal
+	}
+	if options.Progress {
+		return rsync.ProgressPerFile
+	}
+	return rsync.ProgressOff
 }
 
 func printVersion() error {

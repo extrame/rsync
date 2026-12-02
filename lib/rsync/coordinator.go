@@ -24,6 +24,8 @@ type SyncCoordinator struct {
 	preservePerms bool
 	preserveUID   bool
 	preserveGID   bool
+	// 实时进度模式（--progress / --info=progress2），client push 侧传入
+	progressMode ProgressMode
 }
 
 func NewSyncCoordinator(sshConfig *SSHConfig) *SyncCoordinator {
@@ -50,6 +52,8 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 		// 然后把协商结果传给 Sender。
 		// Sender 负责 handshake 之后的所有协议逻辑（file list、NDX loop 等）。
 		sc.sender = NewSender(sc.protocol.GetReader(), sc.protocol.GetWriter())
+		// 实时进度：--progress / --info=progress2（client 侧才注入）
+		sc.sender.SetProgressReporter(NewProgressReporter(sc.progressMode))
 		sc.sender.proto = sc.protocol.Proto()
 		sc.sender.compatFlags = sc.protocol.CompatFlags()
 		sc.sender.checksumSeed = sc.protocol.ChecksumSeed()

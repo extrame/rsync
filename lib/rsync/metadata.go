@@ -1,6 +1,10 @@
 package rsync
 
-import "os"
+import (
+	"os"
+
+	"gitee.com/extrame/rsync/lib/syscompat"
+)
 
 // unixModeToOSFileMode 把 rsync file list 里的 Unix mode_t 权限位转换成 Go 的
 // os.FileMode。低 9 位权限直接映射，setuid/setgid/sticky 特殊位映射到
@@ -39,7 +43,7 @@ func (r *Receiver) applyFileMetadata(path string, mode uint32, uid, gid uint32, 
 		if r.preserveGID {
 			g = int(gid)
 		}
-		if err := chownPath(path, u, g, isSymlink); err != nil {
+		if err := syscompat.ChownPath(path, u, g, isSymlink); err != nil {
 			debugf("[META] chown %s uid=%d gid=%d failed (root required?): %v\n", path, u, g, err)
 		} else {
 			debugf("[META] chown %s uid=%d gid=%d OK\n", path, u, g)
@@ -47,7 +51,7 @@ func (r *Receiver) applyFileMetadata(path string, mode uint32, uid, gid uint32, 
 	}
 	if r.preservePerms && !isSymlink {
 		fm := unixModeToOSFileMode(mode)
-		if err := chmodPath(path, fm); err != nil {
+		if err := syscompat.ChmodPath(path, fm); err != nil {
 			debugf("[META] chmod %s mode=%04o failed: %v\n", path, mode&07777, err)
 		} else {
 			debugf("[META] chmod %s mode=%04o OK\n", path, mode&07777)

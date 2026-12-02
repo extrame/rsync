@@ -70,6 +70,8 @@ make
 - ✅ `-o` / `-g` 属主/属组保留（chown/lchown 落盘；非 root 下 best-effort 降级，不致命）
 - ✅ `--port` 显式指定 SSH 端口（优先级最高，覆盖 `~/.ssh/config`）
 - ✅ `--backup` / `--backup-dir` / `--suffix` 备份（覆盖前备份旧文件，默认 `~` 后缀；`--backup-dir` 保留相对路径；`--backup --delete` 时删除项进备份目录）
+- ✅ `--progress` 单文件实时进度（传输中按 `\r` 刷新大小/百分比/速率/耗时，完成时打印原版风格统计行；非终端（管道/重定向）自动降级为只输出完成行）
+- ✅ `--info=progress2` 全量进度（单行全局刷新：跨所有文件累计字节/百分比/速率/`(xfr#, to-chk)`；跳过的文件不计入总量，对齐官方 rsync 1915782；非终端下结束时输出一次最终行）
 
 ## 未实现功能
 
@@ -105,7 +107,7 @@ make
 - ❌ `--copy-links` / `--safe-links` 等链接策略选项
 - ❌ 设备文件和特殊文件支持
 - ✅ 传输报告（默认按原版 rsync 样式打印每个文件的大小/速度/耗时/进度：`1.43M 100% 339.02kB/s 0:00:04 (xfr#1, to-chk=3/5)`）
-- ❌ `--stats` / `--progress` 显式选项（基础统计与传输报告已默认输出）
+- ✅ `--progress`（单文件实时进度）与 `--info=progress2`（全局全量进度行）；`--stats` 显式选项未实现（基础统计已默认输出）
 
 ### `--delete` 功能说明
 
@@ -133,10 +135,12 @@ rsync/
 │   │   ├── compressed.go    # 压缩 token 流
 │   │   ├── flist_reader.go # 文件列表读取
 │   │   ├── multiplex.go    # 多路复用
+│   │   ├── progress.go     # 实时进度（--progress / --info=progress2）
 │   │   ├── receiver.go     # 接收端
 │   │   ├── sender.go       # 发送端
 │   │   └── ...
-│   └── ssh/               # SSH 连接库
+│   ├── ssh/               # SSH 连接库
+│   └── syscompat/         # 系统适配层（uid/gid、lchown、终端检测、ssh-agent 等平台差异集中于此，业务层只依赖抽象接口）
 └── Makefile
 ```
 
@@ -231,7 +235,8 @@ go test ./lib/rsync/... -v -run TestCompressed
 1. **v0.1** ✅ — 核心协议栈 + 真实 rsync 3.2.7 双向对接（delta transfer、压缩、SSH push/pull）
 2. **v0.2** ✅ — 对齐原生 rsync 常用特性（`--delete` 接收端、符号链接、`-p/-o/-g` 元数据落盘、原版风格传输报告）
 3. **v0.3** ✅ — 备份选项（`--backup` / `--backup-dir` / `--suffix`，push/pull 双向）
-4. **v0.4** — 压缩算法协商（zstd/lz4）、校验和选择（xxhash）与 filter 完整语法
-5. **v0.5** — 性能优化与元数据完整性（硬链接、ACL、xattr）
+4. **v0.4** ✅ — 实时进度（`--progress` / `--info=progress2`）+ 系统适配层 `lib/syscompat`（平台差异集中收敛）
+5. **v0.5** — 压缩算法协商（zstd/lz4）、校验和选择（xxhash）与 filter 完整语法
+6. **v0.6** — 性能优化与元数据完整性（硬链接、ACL、xattr）
 
 变更历史详见 [CHANGELOG.md](CHANGELOG.md)。

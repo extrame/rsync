@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"gitee.com/extrame/rsync/lib/checksum"
+	"gitee.com/extrame/rsync/lib/syscompat"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -143,7 +144,7 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 	// 需要用户输入 PIN/触摸时远远不够。
 	if !sshConfig.DisableAgent {
 		debugf("[DEBUG] trying ssh-agent...\n")
-		if agentClient, err := getSSHAgent(); err == nil && agentClient != nil {
+		if agentClient, err := syscompat.SSHAgent(); err == nil && agentClient != nil {
 			signers, sErr := agentClient.Signers()
 			if sErr == nil && len(signers) > 0 {
 				debugf("[DEBUG] adding %d agent signers (sign timeout=%v)\n",

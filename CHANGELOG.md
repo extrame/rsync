@@ -2,6 +2,27 @@
 
 本文件记录本项目的版本变更。版本命名遵循 [Semantic Versioning](https://semver.org/)。
 
+## [0.4.0] - 2026-12-02
+
+实时进度输出（`--progress` / `--info=progress2`）+ 系统适配层 `lib/syscompat`。
+
+### 新增
+
+- `--info=progress2` 全量进度：单行全局实时刷新（`\r` 覆盖），跨所有文件累计字节/百分比/速率/耗时/`(xfr#, to-chk)`，结束时输出最终行；吸收官方 rsync `1915782`（progress: exclude skipped files from progress2 totals）语义——只有 generator 确认传输（ITEM_TRANSFER）的文件才计入总量，跳过的文件不进入分母。
+- `--progress` 单文件实时进度：传输开始时打印文件名行，传输中按 `\r` 刷新单文件大小/百分比/速率/耗时（100ms 节流），完成时打印原版风格统计行。
+- 挂点：push 走 `Sender.SendToken` / `writeSumTokensAllLiteral` 分块写（压缩与非压缩路径均精确计数）；pull 走 `Receiver.receiveTokensForPull` 逐 token 计数。压缩 pull 路径解压后字节无法逐块统计，降级为按文件粒度刷新（`FileDone` 对账补齐）。
+- 非 TTY（管道/重定向/e2e）自动降级：`--progress` 只输出文件名行 + 完成统计行（与既有默认输出一致）；`--info=progress2` 只在结束时输出一次最终行。与原版 rsync 在非终端下关闭实时刷新的行为一致（`--info` 解析支持逗号/空格分隔，progress2 优先于 progress）。
+- 新增 7 个 progress 单测（格式、节流、1915782 语义、百分比钳制、非 TTY 降级、\r 覆盖补齐）。
+
+### 重构
+
+- **新增系统适配层 `lib/syscompat`**：所有平台相关实现集中收敛到独立包，业务层（`lib/rsync`、`lib/ssh`）只依赖平台无关抽象接口，不再散落 `//go:build` 分支文件：
+  - `IsTerminal`（终端检测，按 linux/BSD/windows/其他四个 build 档位实现 ioctl）；
+  - `StatOwner`（`*syscall.Stat_t` 提取数字 uid/gid，修复过 macOS 无 `Uid()` 方法的坑）；
+  - `ChownPath` / `ChmodPath` / `Euid`（POSIX 属主/权限落盘，Windows no-op 降级）;
+  - `SSHAgent`（合并 `lib/rsync` 与 `lib/ssh` 两份重复实现：Unix 读 `SSH_AUTH_SOCK`，Windows 走 OpenSSH named pipe 客户端）。
+- 业务层保留的仅是纯逻辑（`applyFileMetadata` 调用顺序、`unixModeToOSFileMode` 位映射），平台 syscall 全部下沉。
+
 ## [0.3.0] - 2026-12-02
 
 对齐官方 rsync 的备份能力：`--backup` / `--backup-dir` / `--suffix`，push/pull 双向可用。
