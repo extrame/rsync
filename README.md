@@ -200,8 +200,10 @@ go test ./lib/rsync/... -v -run TestCompressed
 
 ```bash
 ./test/e2e_ssh.sh
-# 最近一次结果：PASS=19 FAIL=0
+# 最近一次结果：PASS=21 FAIL=0
 ```
+
+测试目标优先从 `test/.e2e_target.sh`（本地私有配置，不入库，内容如 `HOST=1.2.3.4 PORT=22 RUSER=root`）读取，也可用环境变量 `HOST` / `PORT` / `USER` 覆盖。
 
 调试输出默认关闭；设置 `GOSYNC_DEBUG=1` 后会把协议交互细节打印到 stderr，便于排查对接问题。真实服务端返回的错误（如 `[rsync-stderr]`）始终会显示。
 
@@ -211,15 +213,15 @@ go test ./lib/rsync/... -v -run TestCompressed
 
 - **Go 1.26**
 - **cobra** — 命令行框架
-- **zlib** — 压缩库（通过 CGO 桥接）
+- **compress/flate** — 纯 Go 实现的 DEFLATE 压缩（无 cgo 依赖，可交叉编译）
 
 ## 与原生 rsync 的兼容性
 
 | 场景 | 状态 | 说明 |
 |------|------|------|
 | Go sender → C receiver | ✅ 可用 | 通过 cgo 桥接 |
-| Go sender → rsync 3.x server（push） | ✅ 可用 | SSH 模式，支持增量 delta、`-z`、`--delete`、mtime；收尾 goodbye 双向握手完整，无 code 12 警告 |
-| rsync 3.x server → Go receiver（pull） | ✅ 可用 | SSH 模式，支持增量 delta、`-z`、`--delete`、mtime；file list 按 `f_name_cmp` 排序对齐 NDX |
+| Go sender → rsync 3.x server（push） | ✅ 可用 | SSH 模式，支持增量 delta、`-z`、`--delete`、mtime、`-p/-o/-g` 元数据落盘（远端 root 时 uid/gid 正确 chown）；收尾 goodbye 双向握手完整，无 code 12 警告 |
+| rsync 3.x server → Go receiver（pull） | ✅ 可用 | SSH 模式，支持增量 delta、`-z`、`--delete`、mtime、`-p/-o/-g` 元数据落盘；file list 按 `f_name_cmp` 排序对齐 NDX |
 | rsync daemon 模式（873 端口） | ❌ 不支持 | 仅 SSH exec 模式已验证 |
 
 ## 许可证
@@ -233,7 +235,7 @@ go test ./lib/rsync/... -v -run TestCompressed
 ## 路线图
 
 1. **v0.1** ✅ — 核心协议栈 + 真实 rsync 3.2.7 双向对接（delta transfer、压缩、SSH push/pull）
-2. **v0.2** — 对齐原生 rsync 常用特性
+2. **v0.2** ✅ — 对齐原生 rsync 常用特性（`--delete` 接收端、符号链接、`-p/-o/-g` 元数据落盘、原版风格传输报告）
 3. **v0.3** — 压缩算法协商（zstd/lz4）与校验和选择（xxhash）
 4. **v0.4** — rsyncd daemon 模式与高级选项（备份、filter 完整语法、带宽限制）
 5. **v0.5** — 性能优化与元数据完整性（硬链接、ACL、xattr）

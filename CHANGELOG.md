@@ -2,7 +2,9 @@
 
 本文件记录本项目的版本变更。版本命名遵循 [Semantic Versioning](https://semver.org/)。
 
-## [Unreleased]
+## [0.2.0] - 2026-12-02
+
+对齐原生 rsync 常用特性：`--delete` 接收端、符号链接双向保留、`-p/-o/-g` 元数据落盘、原版风格传输报告。
 
 ### 新增
 
@@ -47,4 +49,5 @@
 - `--delete` 仅客户端连接真实 rsync server 时生效；本项目自身 receiver/server 端尚无删除逻辑。
 - 未实现：rsyncd daemon 模式、硬链接保留、ACL/xattr、增量递归、zstd/lz4、xxhash 校验和、带宽限制、断点续传、统计/进度显示等。
 
+[0.2.0]: https://gitee.com/extrame/rsync/releases/tag/v0.2.0
 [0.1.0]: https://gitee.com/extrame/rsync/releases/tag/v0.1.0
