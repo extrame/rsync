@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	version         = "0.4.1"
+	version         = "0.5.0"
 	protocolVersion = 32
 )
 
@@ -68,6 +68,8 @@ func run(args []string) error {
 		CompressLevel: 6,
 		DryRun:        options.DryRun,
 		Delete:        options.Delete,
+		Partial:       options.Partial,
+		PartialDir:    options.PartialDir,
 		Backup:        options.Backup,
 		BackupDir:     options.BackupDir,
 		Suffix:        options.Suffix,

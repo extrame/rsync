@@ -42,6 +42,18 @@ log()  { echo "==> $*"; }
 ok()   { PASS=$((PASS+1)); echo "  PASS: $*"; }
 bad()  { FAIL=$((FAIL+1)); FAILED_CASES+=("$*"); echo "  FAIL: $*"; }
 
+# 校验 --stats 输出的 Matched data > 0（delta 生效防线：防块 strong checksum
+# 退化导致 Matched 恒为 0、增量传输静默变全量的复发，见 v0.4.1 修复记录）
+check_delta() {
+  local label="$1" stats_out="$2" matched
+  matched=$(printf '%s\n' "$stats_out" | sed -n 's/^Matched data: \([0-9,]*\) bytes.*/\1/p' | tr -d ',')
+  if [ -n "$matched" ] && [ "$matched" -gt 0 ]; then
+    ok "$label delta Matched=${matched} bytes"
+  else
+    bad "$label delta Matched=0（应为正数，delta 疑似退化为全量传输）"
+  fi
+}
+
 # 本地 md5（macOS 用 md5 -q，Linux 用 md5sum）
 md5_of() {
   if command -v md5sum >/dev/null 2>&1; then md5sum "$1" | awk '{print $1}';
@@ -128,6 +140,12 @@ head -c 200000 /dev/urandom >> /tmp/gosync_e2e_local_$$/src2/aaa_dir/big.bin
   && check_md5 "PUSH-3 (增量+delta)" /tmp/gosync_e2e_local_$$/src2 "$REMOTE_BASE/push2" \
   || bad "PUSH-3 (gorsync 退出失败)"
 
+# PUSH-3b: delta 生效断言（--stats Matched > 0）
+log "PUSH-3b: delta 生效断言（--stats Matched data > 0）"
+head -c 100000 /dev/urandom >> /tmp/gosync_e2e_local_$$/src2/aaa_dir/big.bin
+push_stats=$("$BIN" -r --stats /tmp/gosync_e2e_local_$$/src2/ "$RUSER@$HOST:$REMOTE_BASE/push2/" 2>&1)
+check_delta "PUSH-3b" "$push_stats"
+
 # -----------------------------------------------------------------------------
 log "PUSH-4: --delete（本地删除文件后同步）"
 rm /tmp/gosync_e2e_local_$$/src2/t.txt
@@ -213,6 +231,12 @@ remote "printf 'MORE\n' >> $REMOTE_BASE/dst2/big.bin && printf 'upd\n' > $REMOTE
 "$BIN" -r "$RUSER@$HOST:$REMOTE_BASE/dst2/" /tmp/gosync_e2e_local_$$/pull2/ >/dev/null 2>&1 \
   && check_md5 "PULL-3 (增量)" /tmp/gosync_e2e_local_$$/pull2 "$REMOTE_BASE/dst2" \
   || bad "PULL-3 (gorsync 退出失败)"
+
+# PULL-3b: delta 生效断言（--stats Matched > 0）
+log "PULL-3b: delta 生效断言（--stats Matched data > 0）"
+remote "head -c 100000 /dev/urandom >> $REMOTE_BASE/dst2/big.bin"
+pull_stats=$("$BIN" -r --stats "$RUSER@$HOST:$REMOTE_BASE/dst2/" /tmp/gosync_e2e_local_$$/pull2/ 2>&1)
+check_delta "PULL-3b" "$pull_stats"
 
 # -----------------------------------------------------------------------------
 log "PULL-4: -z 压缩"

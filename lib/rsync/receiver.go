@@ -37,6 +37,9 @@ type Receiver struct {
 
 	// --delete 选项：删除本地存在但 server file list 中没有的条目
 	deleteMode bool
+	// --partial / --partial-dir：传输中断时保留已接收的部分文件
+	keepPartial bool
+	partialDir  string
 	// 删除统计（对应 rsync stats.deleted_*，用于 NDX_DEL_STATS 上报）
 	deletedFiles    int
 	deletedDirs     int
@@ -257,6 +260,15 @@ func (r *Receiver) SetDelete(v bool) {
 	r.deleteMode = v
 }
 
+// SetPartial 启用 --partial：传输中断时保留已接收的部分文件。
+// partialDir 为空时（纯 --partial）按官方语义以真实文件名保留，
+// 下次传输自动将其作为 delta basis；指定 --partial-dir 时保留到该目录。
+// 仅普通文件的 token 流中断生效（压缩路径无法逐 token 捕获，中断即丢弃）。
+func (r *Receiver) SetPartial(keep bool, dir string) {
+	r.keepPartial = keep
+	r.partialDir = dir
+}
+
 // SetBackup 配置 --backup 策略（对齐 rsync 原版：backup-dir 优先，
 // 否则用 suffix 后缀；两者可叠加）。由 Sync 层按选项构造后传入。
 func (r *Receiver) SetBackup(mode BackupMode) {
@@ -372,15 +384,19 @@ func (r *Receiver) SendBlockMetadata(localPath string, fileSize int64) error {
 		if err != nil {
 			count = 0
 		} else {
+			// 对齐官方 generator.c:generate_and_send_sums(fd, s.st_size)：
+			// count/blength/remainder 全部基于本地 basis 文件长度计算，
+			// 而非远端新文件大小（basis 比远端小时按远端算会越界 panic，
+			// 且与官方语义不符）。s2length=16 对应 protocol>=30 默认 MD5。
+			basisLen := int64(len(localData))
 			blength = int32(r.blockSize)
 			s2length = 16
-			count = int32(fileSize / int64(r.blockSize))
-			if fileSize%int64(r.blockSize) != 0 {
-				count++
-			}
-			remainder = int32(fileSize % int64(r.blockSize))
-			if remainder == 0 && fileSize > 0 {
-				remainder = int32(r.blockSize)
+			if basisLen > 0 {
+				remainder = int32(basisLen % int64(r.blockSize))
+				count = int32(basisLen / int64(r.blockSize))
+				if remainder != 0 {
+					count++
+				}
 			}
 
 			weakSums := make([]uint32, count)
@@ -388,6 +404,9 @@ func (r *Receiver) SendBlockMetadata(localPath string, fileSize int64) error {
 
 			for i := int32(0); i < count; i++ {
 				offset := int(i) * r.blockSize
+				if offset >= len(localData) {
+					break
+				}
 				end := offset + r.blockSize
 				if end > len(localData) {
 					end = len(localData)
@@ -781,7 +800,12 @@ func (r *Receiver) PullFromRemote() error {
 	// 2b. --delete：删除本地存在但 sender file list 中没有的条目。
 	// 采用 delete_before 语义（一次性比对整棵本地树），与后续 generator
 	// NDX 循环解耦。必须在读取 basis 文件之前完成，避免 basis 引用已删文件。
+	// 目标目录不存在时先创建（对齐原版 rsync 目标端目录不存在即新建的行为），
+	// 否则 delete 扫描会因 lstat 失败直接报错退出。
 	if r.deleteMode {
+		if err := os.MkdirAll(r.outputDir, 0755); err != nil {
+			return fmt.Errorf("create output dir: %w", err)
+		}
 		if err := r.deleteExtraneous(fl.Entries); err != nil {
 			return fmt.Errorf("delete extraneous: %w", err)
 		}
@@ -1075,6 +1099,37 @@ func dirMtime(path string) int64 {
 // pullOneFile 拉取单个普通文件：
 // 发送 generator 请求（NDX+iflags+sum_head+块校验和），
 // 读取 sender 响应，接收 token 流并重建本地文件。
+// savePartialFile 按 --partial 语义保留传输中断时的部分数据。
+// 官方行为（receiver.c:finish_transfer + util1.c:partial_dir_fname）：
+//   - 无 --partial-dir：以真实文件名保留（下次传输自动作为 delta basis）
+//   - 有 --partial-dir：保留到 <partial-dir>/<相对路径>
+// 仅在 keepPartial 且已收到非空数据时保留。调用后传输随即中止
+// （token 流错位无法继续），与流式协议的恢复能力一致。
+func (r *Receiver) savePartialFile(entry *FileEntry, localPath string, data []byte) {
+	if !r.keepPartial || len(data) == 0 {
+		return
+	}
+	dest := localPath
+	if r.partialDir != "" {
+		// 相对 --partial-dir 相对于传输目标根解析（官方语义）；
+		// 绝对路径按原样使用（官方要求该目录专用于 partial，不做安全检查）。
+		pdir := r.partialDir
+		if !filepath.IsAbs(pdir) {
+			pdir = filepath.Join(r.outputDir, pdir)
+		}
+		dest = filepath.Join(pdir, entry.Name)
+		if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
+			fmt.Fprintf(os.Stderr, "rsync warning: cannot create partial dir for %s: %v\n", entry.Name, err)
+			return
+		}
+	}
+	if err := os.WriteFile(dest, data, os.FileMode(entry.Mode&0777)); err != nil {
+		fmt.Fprintf(os.Stderr, "rsync warning: cannot save partial file for %s: %v\n", entry.Name, err)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "rsync warning: partial transfer for %s (kept %d bytes)\n", entry.Name, len(data))
+}
+
 func (r *Receiver) pullOneFile(ndx int, entry *FileEntry) error {
 	startTime := time.Now()
 	// 官方 1915782 语义：只有确认传输的文件才计入 progress2 总量。
@@ -1133,11 +1188,13 @@ func (r *Receiver) pullOneFile(ndx int, entry *FileEntry) error {
 	// 接收 token 流（literal + match 块），重建文件内容
 	data, err := r.receiveTokensForPull(basisData, int(respBlength), int(respRemainder), entry.Size)
 	if err != nil {
+		r.savePartialFile(entry, localPath, data)
 		return fmt.Errorf("receive tokens for %s: %w", entry.Name, err)
 	}
 
 	// 校验总大小
 	if int64(len(data)) != entry.Size {
+		r.savePartialFile(entry, localPath, data)
 		return fmt.Errorf("size mismatch for %s: got %d, want %d", entry.Name, len(data), entry.Size)
 	}
 
@@ -1220,7 +1277,7 @@ func (r *Receiver) receiveTokensForPull(basisData []byte, blength, remainder int
 	for {
 		buf := make([]byte, 4)
 		if _, err := io.ReadFull(rdr, buf); err != nil {
-			return nil, fmt.Errorf("read token: %w", err)
+			return result, fmt.Errorf("read token: %w", err)
 		}
 		token := int32(binary.LittleEndian.Uint32(buf))
 
@@ -1228,7 +1285,7 @@ func (r *Receiver) receiveTokensForPull(basisData []byte, blength, remainder int
 			// 消费文件校验和（protocol >= 30 默认 MD5，16 字节）
 			fileSum := make([]byte, 16)
 			if _, err := io.ReadFull(rdr, fileSum); err != nil {
-				return nil, fmt.Errorf("read file checksum: %w", err)
+				return result, fmt.Errorf("read file checksum: %w", err)
 			}
 			break
 		}
@@ -1236,7 +1293,8 @@ func (r *Receiver) receiveTokensForPull(basisData []byte, blength, remainder int
 		if token > 0 {
 			data := make([]byte, token)
 			if _, err := io.ReadFull(rdr, data); err != nil {
-				return nil, fmt.Errorf("read literal data: %w", err)
+				// 返回已收到的部分数据，供 --partial 保留（--partial）
+				return result, fmt.Errorf("read literal data: %w", err)
 			}
 			result = append(result, data...)
 			r.progress.AddFileBytes(int64(token))

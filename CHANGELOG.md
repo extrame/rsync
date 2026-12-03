@@ -2,6 +2,40 @@
 
 All notable changes to this project are documented here. Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-03
+
+Transfer reliability: `--partial`, destination auto-creation, and a pull signature bugfix.
+
+### Added
+
+- `--partial` / `--partial-dir` (pull side; push forwards the options to the remote receiver):
+  - without `--partial-dir`, an interrupted transfer keeps the bytes received so far
+    under the file's real name — the next run automatically uses it as the delta
+    basis (official rsync semantics);
+  - with `--partial-dir=DIR` (relative paths resolve against the destination root),
+    partials are kept at `DIR/<relative path>`;
+  - compression-path interruptions discard partial data (per-token capture is not
+    possible on the deflated stream).
+- Pull `--delete` now creates the destination directory when it does not exist
+  (aligned with rsync), instead of failing with an lstat error.
+
+### Fixed
+
+- **Pull signature generator panic** (`slice bounds out of range`): the block
+  checksums were computed with `count` derived from the *remote* file size while
+  slicing the *local basis* data, so pulling into a file smaller than the remote
+  version crashed the whole transfer. `count`/`remainder` are now derived from
+  the basis length, matching `generator.c:generate_and_send_sums(fd, st_size)`.
+  The panic also silently zeroed `Matched data` in affected scenarios — the same
+  symptom that v0.4.1's delta fix had masked.
+
+### Tests
+
+- e2e: new delta-effectiveness assertions (`PUSH-3b` / `PULL-3b`: `--stats`
+  `Matched data > 0`) guard against strong-checksum regressions; 27/27 pass.
+- Unit tests for `strongChecksum` partial-return semantics and `--partial`
+  retention (real-name, partial-dir, disabled, empty-data cases).
+
 ## [0.4.1] - 2026-12-03
 
 `--stats` transfer statistics + **fixed bidirectional delta degrading to full transfer**.

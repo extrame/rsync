@@ -99,7 +99,8 @@ The project is under active development. The core protocol stack has passed end-
 - ❌ rsync daemon mode (rsyncd)
 - ❌ IPv6 support
 - ❌ Bandwidth limiting (`--bwlimit`)
-- ❌ Resumable transfer (`--partial`, `--append`)
+- ✅ `--partial` / `--partial-dir` (pull: interrupted transfers keep received bytes; without `--partial-dir` the partial is kept under its real name and automatically serves as the delta basis on the next run; push forwards the option to the remote receiver)
+- ❌ `--append` / `--append-verify` (resumable transfer without re-sending matched ranges)
 
 ### Advanced options
 - ❌ Full include/exclude rule syntax (filter rules)
@@ -237,7 +238,8 @@ Contributions are welcome! Please make sure existing tests pass and add test cas
 3. **v0.3** ✅ — backup options (`--backup` / `--backup-dir` / `--suffix`, push/pull)
 4. **v0.4** ✅ — live progress (`--progress` / `--info=progress2`) + system compatibility layer `lib/syscompat`
 5. **v0.4.1** ✅ — `--stats` transfer statistics + **fixed bidirectional delta degrading to full transfer** (block strong-sum seed order mismatched the peer; Matched data was always 0 and incremental transfers always sent everything)
-6. **v0.5** — compression algorithm negotiation (zstd/lz4), checksum selection (xxhash), full filter syntax
-7. **v0.6** — performance optimizations and metadata completeness (hard links, ACL, xattr)
+6. **v0.5** ✅ — transfer reliability: `--partial` / `--partial-dir`, pull `--delete` auto-creates the destination directory, fixed a basis-out-of-range panic in the pull signature generator (silent transfer loss when the basis file was smaller than the remote file), and e2e delta-effectiveness assertions (`Matched data > 0` on both push and pull)
+7. **v0.6** — compression algorithm negotiation (zstd/lz4), checksum selection (xxhash), full filter syntax
+8. **v0.7** — metadata completeness (hard links, ACL, xattr) and performance optimizations
 
 See [CHANGELOG.md](CHANGELOG.md) for the full change history.

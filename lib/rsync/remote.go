@@ -240,6 +240,7 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	recv.SetPreservePerms(r.options.Perms)
 	recv.SetPreserveLinks(r.options.Links || r.options.Archive)
 	recv.SetDelete(r.options.Delete)
+	recv.SetPartial(r.options.Partial, r.options.PartialDir)
 	recv.SetBackup(newBackupMode(r.options.Backup, r.options.BackupDir, r.options.Suffix))
 	// 复刻官方 rsync 88610d3 / 30f649d
 	recv.SetUpdateLinks(r.options.UpdateLinks)

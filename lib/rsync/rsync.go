@@ -21,6 +21,8 @@ type RsyncOptions struct {
 	Compress      bool
 	CompressLevel int
 	Delete        bool
+	Partial       bool
+	PartialDir    string
 	Backup        bool
 	BackupDir     string
 	Suffix        string
