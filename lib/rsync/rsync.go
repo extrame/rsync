@@ -59,6 +59,9 @@ type SyncStats struct {
 	Errors        int
 	BlocksMatched int
 	BlocksSent    int
+	// Detail 为 --stats 输出的原版 rsync 风格统计（push/pull 远端路径填充，
+	// 本地拷贝路径为 nil）。
+	Detail *TransferStats
 }
 
 func NewRsync(opts *RsyncOptions) *Rsync {
@@ -310,6 +313,13 @@ func (r *Rsync) compareFiles(file1, file2 string) bool {
 
 func (r *Rsync) printStats() {
 	duration := r.stats.EndTime.Sub(r.stats.StartTime)
+
+	// --stats：原版 rsync 风格统计块（替换默认的自定义统计）
+	if r.options.Stats && r.stats.Detail != nil {
+		r.stats.Detail.Duration = duration
+		fmt.Print(r.stats.Detail.Format())
+		return
+	}
 
 	fmt.Printf("\n[rsync] Transfer Statistics:\n")
 	fmt.Printf("  Duration: %v\n", duration)

@@ -145,6 +145,30 @@ func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.S
 	r.stats.BlocksMatched = coordinator.stats.BlocksMatched
 	r.stats.BlocksSent = coordinator.stats.BlocksSent
 
+	// --stats：push 侧 created/deleted 由远端 receiver 执行、客户端不可知
+	// （原版经 MSG_STATS 回传，gosync 尚未解析），对应行省略。
+	if sender := coordinator.sender; sender != nil {
+		detail := &TransferStats{
+			TotalFiles:          sender.statTotalFiles,
+			RegFiles:            sender.statRegFiles,
+			DirFiles:            sender.statDirFiles,
+			LinkFiles:           sender.statLinkFiles,
+			TransferredFiles:    sender.filesSent,
+			TotalFileSize:       sender.bytesTotal,
+			TransferredFileSize: sender.bytesSent,
+			LiteralBytes:        sender.literalBytes,
+			MatchedBytes:        sender.matchedBytes,
+			FileListBytes:       sender.fileListBytes,
+			FileListGenTime:     sender.fileListGenTime,
+			FileListXferTime:    sender.fileListXferTime,
+		}
+		if coordinator.wireOut != nil {
+			detail.BytesSent = coordinator.wireOut.n
+			detail.BytesReceived = coordinator.wireIn.n
+		}
+		r.stats.Detail = detail
+	}
+
 	r.printStats()
 
 	return nil
@@ -202,7 +226,11 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	defer proto.Close()
 
 	// 构建 Go receiver（generator + receiver 双角色）
-	recv := NewReceiver(proto.GetReader(), proto.GetWriter(), localPath)
+	// --stats 线路字节计数：包装协议读写（对读写完全透明）
+	wireIn := &countingReader{r: proto.GetReader()}
+	wireOut := &countingWriter{w: proto.GetWriter()}
+	recv := NewReceiver(wireIn, wireOut, localPath)
+	recv.SetWireCounters(wireOut, wireIn)
 	// 实时进度：--progress / --info=progress2（client 侧才注入）
 	recv.SetProgressReporter(NewProgressReporter(r.options.ProgressMode))
 	recv.proto = proto.Proto()
@@ -247,6 +275,34 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	r.stats.FilesCopied = recv.filesPulled
 	r.stats.BytesCopied = recv.bytesPulled
 	r.stats.TotalSize = recv.bytesPulled
+
+	// --stats：pull 侧本地即 generator+receiver，created/deleted 计数可知。
+	// 删除计数映射：reg = 文件+设备+特殊文件，dir，link。
+	r.stats.Detail = &TransferStats{
+		TotalFiles:          recv.statTotalFiles,
+		RegFiles:            recv.statRegFiles,
+		DirFiles:            recv.statDirFiles,
+		LinkFiles:           recv.statLinkFiles,
+		KnowsCreated:        true,
+		CreatedFiles:        recv.createdFiles,
+		CreatedDirs:         recv.createdDirs,
+		CreatedLinks:        recv.createdLinks,
+		KnowsDeleted:        recv.deleteMode,
+		DeletedFiles:        recv.deletedFiles + recv.deletedDevices + recv.deletedSpecials,
+		DeletedDirs:         recv.deletedDirs,
+		DeletedLinks:        recv.deletedSymlinks,
+		TransferredFiles:    recv.filesPulled,
+		TotalFileSize:       recv.totalFileSize,
+		TransferredFileSize: recv.bytesPulled,
+		LiteralBytes:        recv.literalBytes,
+		MatchedBytes:        recv.matchedBytes,
+		FileListBytes:       recv.fileListBytes,
+		FileListXferTime:    recv.fileListXferTime,
+	}
+	if recv.wireOut != nil {
+		r.stats.Detail.BytesSent = recv.wireOut.n
+		r.stats.Detail.BytesReceived = recv.wireIn.n
+	}
 
 	r.printStats()
 

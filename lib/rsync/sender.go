@@ -1,7 +1,6 @@
 package rsync
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/binary"
 	"fmt"
@@ -74,10 +73,30 @@ type Sender struct {
 	// 实时进度（--progress / --info=progress2）。仅 client push 侧注入；
 	// server.go 创建的 sender 不设置，避免打印污染协议流。
 	progress *ProgressReporter
+
+	// --stats 统计：literal/match 字节、file list 字节与耗时、文件清单规模。
+	literalBytes     int64
+	matchedBytes     int64
+	fileListBytes    int64
+	fileListGenTime  time.Duration
+	fileListXferTime time.Duration
+	statTotalFiles   int
+	statRegFiles     int
+	statDirFiles     int
+	statLinkFiles    int
+	// 线路字节计数（--stats 的 Total bytes sent/received），
+	// 由 client 侧（coordinator）注入，server.go 不设置。
+	wireOut *countingWriter
+	wireIn  *countingReader
 }
 
 // SetProgressReporter 注入实时进度报告器（client 侧 opt-in）。
 func (s *Sender) SetProgressReporter(p *ProgressReporter) { s.progress = p }
+
+// SetWireCounters 注入线路字节计数器（--stats 用，client 侧 opt-in）。
+func (s *Sender) SetWireCounters(out *countingWriter, in *countingReader) {
+	s.wireOut, s.wireIn = out, in
+}
 
 // FilesSent 返回本轮成功发送 token 的文件数
 func (s *Sender) FilesSent() int { return s.filesSent }
@@ -262,8 +281,8 @@ func (s *Sender) Handshake() error {
 	if err != nil {
 		return fmt.Errorf("send protocol: %w", err)
 	}
-	if bw, ok := s.writer.(*bufio.Writer); ok {
-		if err := bw.Flush(); err != nil {
+	if f, ok := s.writer.(interface{ Flush() error }); ok {
+		if err := f.Flush(); err != nil {
 			return fmt.Errorf("flush protocol: %w", err)
 		}
 	}
@@ -450,6 +469,13 @@ func (s *Sender) SendTokens(meta *BlockMetadata, localData []byte) error {
 		weakSumMap[weak] = append(weakSumMap[weak], i)
 	}
 
+	weakHits, strongHits := 0, 0
+	defer func() {
+		if meta.Count > 0 {
+			debugf("[DELTA] weakHits=%d/%d strongHits=%d\n", weakHits, meta.Count, strongHits)
+		}
+	}()
+
 	offset := 0
 	dataLen := len(localData)
 
@@ -463,14 +489,14 @@ func (s *Sender) SendTokens(meta *BlockMetadata, localData []byte) error {
 
 		found := false
 		if indices, ok := weakSumMap[weak]; ok {
-			// 计算 strong checksum，使用 MD5（protocol >= 30 默认）
-			// strong checksum 需要用 checksumSeed 初始化（对应 C 端 sum_init）
-			md5Hash := md5.New()
-			seedBuf := make([]byte, 4)
-			binary.LittleEndian.PutUint32(seedBuf, s.checksumSeed)
-			md5Hash.Write(seedBuf)
-			md5Hash.Write(blockData)
-			strongFull := md5Hash.Sum(nil)
+			weakHits++
+			// 计算 strong checksum，使用 MD5（protocol >= 30 默认）。
+			// 严格对齐官方 checksum.c:sum_update 的 CSUM_MD5 分支：
+			// checksum_seed 非 0 才前置 seed（默认 seed=0 时 strong sum
+			// 就是 md5(block)）。此前无条件写 4 字节 seed（即使为 0），
+			// 导致与远端 C receiver 生成的块 sum 全部不匹配，
+			// push delta 退化为全量 literal（见 blocksum.go 注释）。
+			strongFull := strongChecksum(s.checksumSeed, blockData, s.compatFlags&CF_CHKSUM_SEED_FIX != 0)
 			// 截断到 s2length 字节与远程比较
 			strongCompare := strongFull
 			if len(strongCompare) > s2len {
@@ -488,6 +514,7 @@ func (s *Sender) SendTokens(meta *BlockMetadata, localData []byte) error {
 						return err
 					}
 					found = true
+					strongHits++
 					break
 				}
 			}
@@ -557,6 +584,7 @@ func (s *Sender) writeSumTokensAllLiteral(data []byte) error {
 				return err
 			}
 			s.progress.AddFileBytes(int64(n))
+			s.literalBytes += int64(n)
 			pos += n
 		}
 		// end marker: WriteEnd 写 END_FLAG
@@ -580,6 +608,7 @@ func (s *Sender) writeSumTokensAllLiteral(data []byte) error {
 				return err
 			}
 			s.progress.AddFileBytes(int64(n))
+			s.literalBytes += int64(n)
 			pos += n
 		}
 		// end marker: write_int(f, 0) — 固定 4 字节 LE 0x00000000
@@ -606,6 +635,11 @@ func (s *Sender) SendToken(token int, data []byte, blockIdx int) error {
 			// token=0 是结束标记不携带数据；literal/match 的原始字节数
 			// 等于文件字节数，直接计数
 			s.progress.AddFileBytes(int64(len(data)))
+			if token > 0 {
+				s.literalBytes += int64(len(data))
+			} else {
+				s.matchedBytes += int64(len(data))
+			}
 		}
 		return err
 	}
@@ -643,6 +677,11 @@ func (s *Sender) SendToken(token int, data []byte, blockIdx int) error {
 	_, err := s.writeRaw(buf)
 	if err == nil {
 		s.progress.AddFileBytes(int64(len(data)))
+		if token > 0 {
+			s.literalBytes += int64(len(data))
+		} else {
+			s.matchedBytes += int64(len(data))
+		}
 	}
 	return err
 }
@@ -674,8 +713,8 @@ func (s *Sender) sendTokenCompressed(token int, data []byte, blockIdx int) error
 
 // Flush 将缓冲区中的数据发送到底层 writer
 func (s *Sender) Flush() error {
-	if bw, ok := s.writer.(*bufio.Writer); ok {
-		return bw.Flush()
+	if f, ok := s.writer.(interface{ Flush() error }); ok {
+		return f.Flush()
 	}
 	return nil
 }
@@ -893,31 +932,9 @@ func (s *Sender) ResetCompression() {
 // 协议：receiver 发送一帧 multiplexed MSG_DATA，载荷为 4 字节压缩级别
 // sender 在 file list 写完后、token 阶段开始前调用
 func (s *Sender) WaitCompression() error {
-	if s.compatFlags&CF_COMPRESS_LEVEL == 0 {
-		return nil
-	}
-
-	// 读 4 字节 tag
-	tagBuf := make([]byte, 4)
-	if _, err := io.ReadFull(s.mplex, tagBuf); err != nil {
-		return fmt.Errorf("read compression tag: %w", err)
-	}
-	tag := binary.LittleEndian.Uint32(tagBuf)
-	msgType := int(tag>>24) - MPLEX_BASE
-	length := int(tag & 0xFFFFFF)
-
-	if msgType != MSG_DATA || length != 4 {
-		// 不是压缩通知消息，可能是其他数据 - 当前未压缩继续
-		return nil
-	}
-	levelBuf := make([]byte, 4)
-	if _, err := io.ReadFull(s.mplex, levelBuf); err != nil {
-		return fmt.Errorf("read compression level: %w", err)
-	}
-	level := int(levelBuf[0])
-	if level > 0 {
-		s.compressLevel = level
-	}
+	// 官方协议没有 CF_COMPRESS_LEVEL compat flag（0x20 实为
+	// CF_CHKSUM_SEED_FIX），压缩级别协商走 negotiated strings（gosync
+	// 当前握手未启用）。因此永远不等通知，直接继续（原分支恒不触发）。
 	return nil
 }
 
@@ -992,8 +1009,8 @@ func (s *Sender) SendFileList(files []FileToSend) error {
 	}
 
 	// 确保所有 file list 数据都发送到 server，否则 server 会阻塞在 recv_file_list
-	if bw, ok := s.writer.(*bufio.Writer); ok {
-		if err := bw.Flush(); err != nil {
+	if f, ok := s.writer.(interface{ Flush() error }); ok {
+		if err := f.Flush(); err != nil {
 			return fmt.Errorf("flush file list: %w", err)
 		}
 	}
@@ -1012,8 +1029,8 @@ func (s *Sender) SendFileList(files []FileToSend) error {
 	}
 
 	// 确保 id list 数据也发送到 server，否则 server 会阻塞在 recv_id_list
-	if bw, ok := s.writer.(*bufio.Writer); ok {
-		if err := bw.Flush(); err != nil {
+	if f, ok := s.writer.(interface{ Flush() error }); ok {
+		if err := f.Flush(); err != nil {
 			return fmt.Errorf("flush id lists: %w", err)
 		}
 	}
@@ -1372,13 +1389,27 @@ func CollectFilesToSend(srcDir string) ([]FileToSend, error) {
 //
 // 关键：本方法是测试与生产共用的 sender 高层入口，避免在调用方重新编排协议步骤。
 func (s *Sender) SendFiles(srcDir string) error {
+	flGenStart := time.Now()
 	files, err := CollectFilesToSend(srcDir)
 	if err != nil {
 		return fmt.Errorf("collect files: %w", err)
 	}
+	s.fileListGenTime = time.Since(flGenStart)
 	debugf("[SEND] collected %d files\n", len(files))
+	// --stats 文件清单规模：files 为普通文件+符号链接，"." 顶层目录单独发送
+	s.statTotalFiles = len(files) + 1
+	s.statDirFiles = 1
 	for _, f := range files {
 		s.bytesTotal += f.Size
+		// FileToSend 无 IsDir 字段，类型从 Mode 的 S_IFxxx 位判断
+		switch {
+		case f.IsSymlink:
+			s.statLinkFiles++
+		case f.Mode&0170000 == 0040000:
+			s.statDirFiles++
+		default:
+			s.statRegFiles++
+		}
 	}
 	s.progress.Init(len(files))
 
@@ -1388,8 +1419,17 @@ func (s *Sender) SendFiles(srcDir string) error {
 	}
 
 	// 2. 发送 file list（含 id lists）
+	var flWireBefore int64
+	if s.wireOut != nil {
+		flWireBefore = s.wireOut.n
+	}
+	flXferStart := time.Now()
 	if err := s.SendFileList(files); err != nil {
 		return fmt.Errorf("send file list: %w", err)
+	}
+	s.fileListXferTime = time.Since(flXferStart)
+	if s.wireOut != nil {
+		s.fileListBytes = s.wireOut.n - flWireBefore
 	}
 	if err := s.Flush(); err != nil {
 		return fmt.Errorf("flush file list: %w", err)

@@ -77,7 +77,7 @@ const (
 	CF_SYMLINK_ICONV      = 0x04
 	CF_XATTRS_NEED_SORT   = 0x08
 	CF_ICONV              = 0x10
-	CF_COMPRESS_LEVEL     = 0x20
+	CF_CHKSUM_SEED_FIX    = 0x20 // 1<<5：proper_seed_order，块 strong sum 的 seed 前置
 	CF_VARINT_FLIST_FLAGS = 0x80
 )
 

@@ -1,7 +1,6 @@
 package rsync
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/binary"
 	"fmt"
@@ -77,10 +76,33 @@ type Receiver struct {
 	// 实时进度（--progress / --info=progress2）。仅 client pull 侧注入；
 	// server.go 创建的 receiver 不设置，避免打印污染协议流。
 	progress *ProgressReporter
+
+	// --stats 统计：literal/match 字节、新建计数、文件清单规模与总大小。
+	literalBytes     int64
+	matchedBytes     int64
+	createdFiles     int
+	createdDirs      int
+	createdLinks     int
+	statTotalFiles   int
+	statRegFiles     int
+	statDirFiles     int
+	statLinkFiles    int
+	totalFileSize    int64
+	fileListBytes    int64
+	fileListXferTime time.Duration
+	// 线路字节计数（--stats 的 Total bytes sent/received），
+	// 由 client 侧（syncRemoteToLocal）注入，server.go 不设置。
+	wireOut *countingWriter
+	wireIn  *countingReader
 }
 
 // SetProgressReporter 注入实时进度报告器（client 侧 opt-in）。
 func (r *Receiver) SetProgressReporter(p *ProgressReporter) { r.progress = p }
+
+// SetWireCounters 注入线路字节计数器（--stats 用，client 侧 opt-in）。
+func (r *Receiver) SetWireCounters(out *countingWriter, in *countingReader) {
+	r.wireOut, r.wireIn = out, in
+}
 
 func NewReceiver(r io.Reader, w io.Writer, outputDir string) *Receiver {
 	return &Receiver{
@@ -199,8 +221,8 @@ func (r *Receiver) SendFilterRules() error {
 // flushWriter 刷新底层 bufio 缓冲（若有）。Receiver 的所有发送方法
 // 必须调用，否则数据滞留本地缓冲导致 server 端阻塞等待。
 func (r *Receiver) flushWriter() {
-	if bw, ok := r.writer.(*bufio.Writer); ok {
-		bw.Flush()
+	if f, ok := r.writer.(interface{ Flush() error }); ok {
+		f.Flush()
 	}
 }
 
@@ -372,8 +394,7 @@ func (r *Receiver) SendBlockMetadata(localPath string, fileSize int64) error {
 				}
 				block := localData[offset:end]
 				weakSums[i] = r.checksummer.WeakChecksum(block)
-				sum := r.checksummer.MD4Sum(block)
-				strongSums[i] = sum[:]
+				strongSums[i] = strongChecksum(r.checksumSeed, block, r.compatFlags&CF_CHKSUM_SEED_FIX != 0)
 			}
 
 			hdr := make([]byte, 16)
@@ -714,16 +735,40 @@ func (r *Receiver) PullFromRemote() error {
 	}
 
 	// 1. 读取 file list
+	// --stats：file list 传输耗时与线路字节（含紧随其后的 id lists）
+	var flWireBefore int64
+	if r.wireIn != nil {
+		flWireBefore = r.wireIn.n
+	}
+	flXferStart := time.Now()
 	flReader := NewFileListReader(r.mplex, r.compatFlags)
 	flReader.SetPreserveFlags(r.preserveUID, r.preserveGID, r.preserveLinks, false, false)
 	fl, err := flReader.ReadFileList()
 	if err != nil {
 		return fmt.Errorf("read file list: %w", err)
 	}
+	r.fileListXferTime = time.Since(flXferStart)
 	debugf("[PULL] received %d file list entries\n", len(fl.Entries))
 	r.totalEntries = len(fl.Entries)
 	r.entriesSeen = 0
 	r.progress.Init(r.totalEntries)
+	if r.wireIn != nil {
+		r.fileListBytes = r.wireIn.n - flWireBefore
+	}
+
+	// --stats 文件清单规模与总大小（按条目类型分桶）
+	r.statTotalFiles = len(fl.Entries)
+	for i := range fl.Entries {
+		entry := &fl.Entries[i]
+		if entry.IsDir {
+			r.statDirFiles++
+		} else if entry.IsSymlink {
+			r.statLinkFiles++
+		} else {
+			r.statRegFiles++
+			r.totalFileSize += entry.Size
+		}
+	}
 
 	// 2. 读取 id lists（server 选项含 -a/-o/-g 时发送）
 	debugf("[PULL] after flist: mplex remaining=%d\n", r.mplex.BufRemaining())
@@ -742,13 +787,11 @@ func (r *Receiver) PullFromRemote() error {
 		}
 	}
 
-	// 3. 压缩通知（仅当协商出 CF_COMPRESS_LEVEL 时；zlib 默认路径不需要）
-	if r.compressLevel <= 0 && r.compatFlags&CF_COMPRESS_LEVEL != 0 {
-		// server 支持压缩级别协商：发送默认级别 6
-		if err := r.SendCompressNotify(6); err != nil {
-			return fmt.Errorf("notify compression: %w", err)
-		}
-	}
+	// 3. 压缩通知（仅在 negotiated strings 协商出压缩级别时发送）。
+	// 注意：官方协议没有 CF_COMPRESS_LEVEL 这个 compat flag（0x20 实为
+	// CF_CHKSUM_SEED_FIX），压缩级别协商走 negotiated strings（client_info
+	// 请求 'v'）。gosync 当前握手未启用 negotiated strings，因此不发通知，
+	// 压缩走 zlib 默认路径（与原版行为一致，e2e 已验证）。
 
 	// -p/-o/-g 落盘：目录权限统一延后到所有文件传输完成后再应用，
 	// 否则把目录 chmod 成只读（如 0555）会导致后续子项写入失败。
@@ -791,6 +834,9 @@ func (r *Receiver) PullFromRemote() error {
 			ctimeErr := os.Chtimes(dirPath, time.Unix(entry.ModTime, 0), time.Unix(entry.ModTime, 0))
 			if ctimeErr != nil {
 				return fmt.Errorf("chtimes dir %s: %w", entry.Name, err)
+			}
+			if isNew {
+				r.createdDirs++
 			}
 			pendingDirs = append(pendingDirs, pendingDirMeta{
 				path: dirPath, mode: entry.Mode, uid: entry.UID, gid: entry.GID,
@@ -843,6 +889,7 @@ func (r *Receiver) PullFromRemote() error {
 			} else {
 				// 符号链接只 chown（lchown，不改目标），不做 chmod。
 				r.applyFileMetadata(linkPath, entry.Mode, entry.UID, entry.GID, true)
+				r.createdLinks++
 				fmt.Printf("created symlink: %s -> %s\n", entry.Name, entry.LinkName)
 			}
 			if isNew {
@@ -917,8 +964,8 @@ func (r *Receiver) PullFromRemote() error {
 			return fmt.Errorf("send NDX_DONE: %w", err)
 		}
 	}
-	if bw, ok := r.writer.(*bufio.Writer); ok {
-		if err := bw.Flush(); err != nil {
+	if f, ok := r.writer.(interface{ Flush() error }); ok {
+		if err := f.Flush(); err != nil {
 			return fmt.Errorf("flush NDX_DONE: %w", err)
 		}
 	}
@@ -1094,6 +1141,12 @@ func (r *Receiver) pullOneFile(ndx int, entry *FileEntry) error {
 		return fmt.Errorf("size mismatch for %s: got %d, want %d", entry.Name, len(data), entry.Size)
 	}
 
+	// 压缩 pull 路径的解压后字节无法逐 token 区分 literal/match，
+	// --stats 按"全部 literal"保守记账（Matched data 记 0）。
+	if r.compressLevel > 0 {
+		r.literalBytes += int64(len(data))
+	}
+
 	// --backup：覆盖前先把旧文件移到备份位置（不影响已算好的 basisData）。
 	if _, err := r.backupExisting(entry.Name, localPath); err != nil {
 		return err
@@ -1120,6 +1173,7 @@ func (r *Receiver) pullOneFile(ndx int, entry *FileEntry) error {
 	r.applyFileMetadata(localPath, entry.Mode, entry.UID, entry.GID, false)
 
 	r.filesPulled++
+	r.createdFiles++
 	r.bytesPulled += int64(len(data))
 	// 对齐原版 rsync 输出：文件名 + 大小/百分比/速度/耗时/(xfr#, to-chk) 统计行。
 	// --progress 模式下文件名行已在传输开始时打印，这里只落最终统计行。
@@ -1186,6 +1240,7 @@ func (r *Receiver) receiveTokensForPull(basisData []byte, blength, remainder int
 			}
 			result = append(result, data...)
 			r.progress.AddFileBytes(int64(token))
+			r.literalBytes += int64(token)
 		} else {
 			// match token: -(blockIdx+1)，从 basis 数据复制对应块
 			blockIdx := int(-token) - 1
@@ -1200,6 +1255,7 @@ func (r *Receiver) receiveTokensForPull(basisData []byte, blength, remainder int
 			}
 			result = append(result, basisData[off:off+blockLen]...)
 			r.progress.AddFileBytes(int64(blockLen))
+			r.matchedBytes += int64(blockLen)
 		}
 	}
 

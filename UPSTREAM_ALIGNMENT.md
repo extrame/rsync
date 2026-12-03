@@ -31,6 +31,21 @@
 
 **结论**：10 条中 8 条因 gosync 缺少对应基础能力跳过，其中 backup 能力已作为 v0.3.0 落地、progress2 能力已作为 v0.4.0 落地；2 条已复刻并通过验证（见下）。
 
+### 对齐过程中发现的重要 bug（v0.4.1 修复）
+
+在验证 `--stats` 时发现 **双向 delta 传输自 v0.1.0 起一直退化为全量 literal**：
+gosync 生成/匹配块强校验和时把 4 字节 `checksum_seed` 无条件前置（`md5(seed||block)`），
+而官方 `checksum.c:get_checksum2` 在 `proper_seed_order`（compat flag `CF_CHKSUM_SEED_FIX`，
+本端 client_info 未请求 'C'，server 下发的 compat_flags 不含 0x20）下是 seed 后置
+（`md5(block||seed)`）。weak checksum 正常命中、strong 全部落空 → `Matched data` 恒为 0，
+每次增量传输实际发送全量字节；文件内容仍正确，因此内容级 e2e 断言一直未暴露。
+
+修复：`lib/rsync/blocksum.go` 的包级 `strongChecksum(seed, block, seedFirst)`，
+两端共用、按 `compatFlags & CF_CHKSUM_SEED_FIX` 自适应，seed=0 对齐官方不写 seed；
+单测覆盖四种语义。实测 push `Matched data: 524,160` / pull `Matched data: 524,300`，
+仅传差量字节。另修正常量冲突：`0x20` 官方是 `CF_CHKSUM_SEED_FIX`，gosync 曾误定义为
+`CF_COMPRESS_LEVEL`（官方协议无此 flag，压缩级别协商走 negotiated strings）。
+
 ## 三、已复刻特性状态
 
 | 官方 commit | 特性 | gosync 侧改动 | 状态 |

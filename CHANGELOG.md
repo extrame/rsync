@@ -2,6 +2,22 @@
 
 本文件记录本项目的版本变更。版本命名遵循 [Semantic Versioning](https://semver.org/)。
 
+## [0.4.1] - 2026-12-03
+
+`--stats` 传输统计 + **修复双向 delta 全量退化的重大 bug**。
+
+### 新增
+
+- `--stats` 原版风格传输统计（push/pull 双向）：`Number of files`（按 reg/dir/link/special 分桶）、`Number of created/deleted files`、`Total file size`、`Literal data`、`Matched data`、`File list size`、`Total bytes sent/received`、`speedup` 等，输出格式与原版 rsync 一致。
+- 实现方式：`sender` 与 `receiver` 两侧维护 `SyncStats`（读端包装器 `countingWriter`/`countingReader` 统计线路字节，flush 断言改为接口式以穿透包装），上层 `printStats` 按 `--stats` 切换输出原版格式。
+
+### 修复（重要）
+
+- **双向 delta 传输一直在退化为全量 literal**（v0.1.0 起就存在）：块强校验和的 seed 写入顺序与对端不一致——gosync 无条件把 4 字节 seed 前置于块数据（`md5(seed||block)`），而官方 `checksum.c:get_checksum2` 在 `proper_seed_order`（compat flag `CF_CHKSUM_SEED_FIX`，本端未请求）下是 seed **后置**（`md5(block||seed)`）。后果：weak checksum 能命中、strong 全部落空，`Matched data` 恒为 0，每次"增量"传输实际发送全量字节。文件内容仍正确，因此 e2e 内容断言一直未发现。
+- 新增 `blocksum.go` 的包级 `strongChecksum(seed, block, seedFirst)`，sender（匹配远端块 sum）与 receiver（生成块 sum 供远端匹配）两端共用，按 `compatFlags & CF_CHKSUM_SEED_FIX` 自适应 seed 顺序；seed=0 时对齐官方不写 seed。
+- 附带修正常量冲突：gosync 曾把 `0x20` 定义为 `CF_COMPRESS_LEVEL`，与官方 `CF_CHKSUM_SEED_FIX (1<<5)` 冲突（官方协议无此 compat flag，压缩级别协商走 negotiated strings）。相关两处恒不触发的分支已按实际语义清理。
+- 真实服务器验证：push 增量场景 `Matched data: 524,160` / `Literal data: 255`（修复前 524KB 全量）；pull 场景 `Matched data: 524,300` / `Literal data: 137`。新增 4 个 strongChecksum 单测（seed 前置/后置/seed=0/顺序差异）作为回归防线。
+
 ## [0.4.0] - 2026-12-02
 
 实时进度输出（`--progress` / `--info=progress2`）+ 系统适配层 `lib/syscompat`。

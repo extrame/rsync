@@ -72,6 +72,7 @@ make
 - ✅ `--backup` / `--backup-dir` / `--suffix` 备份（覆盖前备份旧文件，默认 `~` 后缀；`--backup-dir` 保留相对路径；`--backup --delete` 时删除项进备份目录）
 - ✅ `--progress` 单文件实时进度（传输中按 `\r` 刷新大小/百分比/速率/耗时，完成时打印原版风格统计行；非终端（管道/重定向）自动降级为只输出完成行）
 - ✅ `--info=progress2` 全量进度（单行全局刷新：跨所有文件累计字节/百分比/速率/`(xfr#, to-chk)`；跳过的文件不计入总量，对齐官方 rsync 1915782；非终端下结束时输出一次最终行）
+- ✅ `--stats` 传输统计（push/pull 双向；`Number of files` 按类型分桶，`Matched data` 真实反映 delta 命中字节）
 
 ## 未实现功能
 
@@ -107,7 +108,8 @@ make
 - ❌ `--copy-links` / `--safe-links` 等链接策略选项
 - ❌ 设备文件和特殊文件支持
 - ✅ 传输报告（默认按原版 rsync 样式打印每个文件的大小/速度/耗时/进度：`1.43M 100% 339.02kB/s 0:00:04 (xfr#1, to-chk=3/5)`）
-- ✅ `--progress`（单文件实时进度）与 `--info=progress2`（全局全量进度行）；`--stats` 显式选项未实现（基础统计已默认输出）
+- ✅ `--progress`（单文件实时进度）与 `--info=progress2`（全局全量进度行）
+- ✅ `--stats` 原版风格传输统计（Number of files/Literal/Matched/File list size/Total bytes sent/speedup 等，与原版 rsync 输出格式一致）
 
 ### `--delete` 功能说明
 
@@ -236,6 +238,7 @@ go test ./lib/rsync/... -v -run TestCompressed
 2. **v0.2** ✅ — 对齐原生 rsync 常用特性（`--delete` 接收端、符号链接、`-p/-o/-g` 元数据落盘、原版风格传输报告）
 3. **v0.3** ✅ — 备份选项（`--backup` / `--backup-dir` / `--suffix`，push/pull 双向）
 4. **v0.4** ✅ — 实时进度（`--progress` / `--info=progress2`）+ 系统适配层 `lib/syscompat`（平台差异集中收敛）
+5. **v0.4.1** ✅ — `--stats` 传输统计 + **修复双向 delta 全量退化**（块 strong sum 的 seed 顺序与对端不一致，Matched data 恒为 0，增量传输一直在发全量）
 5. **v0.5** — 压缩算法协商（zstd/lz4）、校验和选择（xxhash）与 filter 完整语法
 6. **v0.6** — 性能优化与元数据完整性（硬链接、ACL、xattr）
 
