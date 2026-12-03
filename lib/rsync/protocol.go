@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"gitee.com/extrame/rsync/lib/checksum"
-	"gitee.com/extrame/rsync/lib/syscompat"
+	"github.com/extrame/rsync/lib/checksum"
+	"github.com/extrame/rsync/lib/syscompat"
 	"golang.org/x/crypto/ssh"
 )
 

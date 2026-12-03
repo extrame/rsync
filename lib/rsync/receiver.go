@@ -10,7 +10,7 @@ import (
 	"sort"
 	"time"
 
-	"gitee.com/extrame/rsync/lib/checksum"
+	"github.com/extrame/rsync/lib/checksum"
 )
 
 type Receiver struct {

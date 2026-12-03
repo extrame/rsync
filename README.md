@@ -6,7 +6,7 @@
 
 A pure-Go reimplementation of rsync providing cross-platform file synchronization. It speaks the rsync protocol and can talk to native rsync servers.
 
-**Go module**: `gitee.com/extrame/rsync`
+**Go module**: `github.com/extrame/rsync`
 
 ## Installation
 
@@ -14,7 +14,7 @@ A pure-Go reimplementation of rsync providing cross-platform file synchronizatio
 
 ```bash
 # Installs into $GOPATH/bin or $HOME/go/bin
-go install gitee.com/extrame/rsync/cmd/rsync@latest
+go install github.com/extrame/rsync/cmd/rsync@latest
 ```
 
 The `rsync` binary is then available on your command line.
@@ -22,7 +22,7 @@ The `rsync` binary is then available on your command line.
 ### Building from source
 
 ```bash
-git clone https://gitee.com/extrame/rsync.git
+git clone https://github.com/extrame/rsync.git
 cd rsync
 make
 ```
@@ -165,7 +165,7 @@ rsync --version
 
 ```go
 import (
-    "gitee.com/extrame/rsync/lib/rsync"
+    "github.com/extrame/rsync/lib/rsync"
 )
 
 opts := &rsync.RsyncOptions{

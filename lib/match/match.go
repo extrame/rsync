@@ -1,6 +1,6 @@
 package match
 
-import "gitee.com/extrame/rsync/lib/checksum"
+import "github.com/extrame/rsync/lib/checksum"
 
 const BLOCK_LENGTH = 700
 

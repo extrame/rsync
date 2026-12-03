@@ -6,8 +6,8 @@ import (
 	"os/signal"
 	"syscall"
 
-	"gitee.com/extrame/rsync/lib/cli"
-	"gitee.com/extrame/rsync/lib/rsync"
+	"github.com/extrame/rsync/lib/cli"
+	"github.com/extrame/rsync/lib/rsync"
 )
 
 const (
@@ -114,7 +114,7 @@ func printVersion() error {
 	fmt.Println("    Use with caution in production environments.")
 	fmt.Println()
 	fmt.Println("Quick install:")
-	fmt.Println("  go install gitee.com/extrame/rsync/cmd/rsync@latest")
+	fmt.Println("  go install github.com/extrame/rsync/cmd/rsync@latest")
 	fmt.Println()
 	fmt.Println("Core modules:")
 	fmt.Println("  - checksum: Pure Go MD4/MD5 checksum implementation")

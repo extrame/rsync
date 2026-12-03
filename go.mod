@@ -1,4 +1,4 @@
-module gitee.com/extrame/rsync
+module github.com/extrame/rsync
 
 go 1.26.2
 

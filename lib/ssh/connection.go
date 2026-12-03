@@ -15,7 +15,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"gitee.com/extrame/rsync/lib/syscompat"
+	"github.com/extrame/rsync/lib/syscompat"
 )
 
 // debugf 仅在 GOSYNC_DEBUG 非空时输出调试信息到 stderr。

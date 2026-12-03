@@ -82,7 +82,7 @@ WARNING: This is NOT a complete implementation of rsync.
 Many features are not yet available. Use with caution.
 
 Quick install:
-  go install gitee.com/extrame/rsync/cmd/rsync@latest
+  go install github.com/extrame/rsync/cmd/rsync@latest
 
 Core features:
   - Local and remote file synchronization via SSH

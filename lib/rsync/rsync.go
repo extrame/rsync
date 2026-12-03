@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"gitee.com/extrame/rsync/lib/flist"
-	"gitee.com/extrame/rsync/lib/remote"
+	"github.com/extrame/rsync/lib/flist"
+	"github.com/extrame/rsync/lib/remote"
 )
 
 type RsyncOptions struct {

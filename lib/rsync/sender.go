@@ -11,8 +11,8 @@ import (
 
 	"crypto/md5"
 
-	"gitee.com/extrame/rsync/lib/checksum"
-	"gitee.com/extrame/rsync/lib/syscompat"
+	"github.com/extrame/rsync/lib/checksum"
+	"github.com/extrame/rsync/lib/syscompat"
 )
 
 type Sender struct {

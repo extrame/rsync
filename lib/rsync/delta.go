@@ -6,8 +6,8 @@ import (
 	"io"
 	"os"
 
-	"gitee.com/extrame/rsync/lib/checksum"
-	"gitee.com/extrame/rsync/lib/match"
+	"github.com/extrame/rsync/lib/checksum"
+	"github.com/extrame/rsync/lib/match"
 )
 
 type DeltaResult struct {

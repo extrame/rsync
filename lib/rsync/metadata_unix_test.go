@@ -8,7 +8,7 @@ import (
 	"syscall"
 	"testing"
 
-	"gitee.com/extrame/rsync/lib/syscompat"
+	"github.com/extrame/rsync/lib/syscompat"
 )
 
 // chown 需要 root。在 root 环境下验证数字 uid/gid 确实落盘；非 root 下

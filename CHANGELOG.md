@@ -104,8 +104,8 @@ First interoperable release. Core protocol stack complete, verified bidirectiona
 - `--delete` only works when the client talks to a real rsync server; the project's own receiver/server side had no deletion logic yet.
 - Not implemented: rsyncd daemon mode, hard link preservation, ACL/xattr, incremental recursion, zstd/lz4, xxhash checksums, bandwidth limiting, resumable transfer, stats/progress display, etc.
 
-[0.4.1]: https://gitee.com/extrame/rsync/releases/tag/v0.4.1
-[0.4.0]: https://gitee.com/extrame/rsync/releases/tag/v0.4.0
-[0.3.0]: https://gitee.com/extrame/rsync/releases/tag/v0.3.0
-[0.2.0]: https://gitee.com/extrame/rsync/releases/tag/v0.2.0
-[0.1.0]: https://gitee.com/extrame/rsync/releases/tag/v0.1.0
+[0.4.1]: https://github.com/extrame/rsync/releases/tag/v0.4.1
+[0.4.0]: https://github.com/extrame/rsync/releases/tag/v0.4.0
+[0.3.0]: https://github.com/extrame/rsync/releases/tag/v0.3.0
+[0.2.0]: https://github.com/extrame/rsync/releases/tag/v0.2.0
+[0.1.0]: https://github.com/extrame/rsync/releases/tag/v0.1.0

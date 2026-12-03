@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"gitee.com/extrame/rsync/lib/syscompat"
+	"github.com/extrame/rsync/lib/syscompat"
 )
 
 // 实时进度输出（对齐原版 rsync progress.c / log.c）。

@@ -3,7 +3,7 @@ package rsync
 import (
 	"os"
 
-	"gitee.com/extrame/rsync/lib/syscompat"
+	"github.com/extrame/rsync/lib/syscompat"
 )
 
 // unixModeToOSFileMode 把 rsync file list 里的 Unix mode_t 权限位转换成 Go 的

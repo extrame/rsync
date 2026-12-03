@@ -4,9 +4,9 @@ import (
 	"os"
 	"testing"
 
-	"gitee.com/extrame/rsync/lib/checksum"
-	"gitee.com/extrame/rsync/lib/flist"
-	"gitee.com/extrame/rsync/lib/match"
+	"github.com/extrame/rsync/lib/checksum"
+	"github.com/extrame/rsync/lib/flist"
+	"github.com/extrame/rsync/lib/match"
 )
 
 func TestChecksumWeak(t *testing.T) {

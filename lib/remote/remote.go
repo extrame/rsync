@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"gitee.com/extrame/rsync/lib/flist"
-	gossh "gitee.com/extrame/rsync/lib/ssh"
+	"github.com/extrame/rsync/lib/flist"
+	gossh "github.com/extrame/rsync/lib/ssh"
 )
 
 // debugf 仅在 GOSYNC_DEBUG 非空时输出调试信息到 stderr。
