@@ -25,3 +25,10 @@ vendor/
 .vscode/
 *.swp
 *.swo
+
+# Build artifacts
+*.o
+*.a
+
+# macOS
+.DS_Store
