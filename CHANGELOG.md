@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented here. Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] - 2026-12-03
+
+Algorithm negotiation: zstd/lz4 compression and xxhash checksums, aligned with rsync 3.2+.
+
+### Added
+
+- **Negotiated strings handshake** (rsync 3.2+, `client_info` 'v'): the client and server exchange their supported checksum and compression name lists and pick the first client name the server also supports. The exchange happens after `compat_flags` and before `checksum_seed`, matching `compat.c:negotiate_the_strings`.
+- **xxhash checksums**: `xxh64` (alias `xxhash`), `xxh3`, and `xxh128` for both block strong sums and file sums, via `cespare/xxhash` and `zeebo/xxh3`. Seed semantics and wire lengths (8 bytes for xxh64/xxh3, 16 for md5/xxh128) follow `checksum.c:csum_len_for_type` / `get_checksum2`. md4/sha1 are intentionally not offered.
+- **zstd and lz4 compression token streams**: full send/receive support including incremental delta transfer. zstd uses a session-level stream across files (matching `token.c:send_zstd_token`); lz4 compresses each block independently. `--compress-choice=zstd|lz4|zlib` selects explicitly; otherwise the algorithm is negotiated.
+- `--checksum-choice=NAME` and `--compress-choice=NAME` CLI options for explicit algorithm selection; both are forwarded to the remote server via argv.
+
+### Fixed
+
+- **Compressed delta transferred short files** with zlib/zstd/lz4: the compressed match-token decoder returned the run length `n` instead of `n+1` tokens, dropping the first match block of every run; combined with a `parseCompressedMatchToken` case that returned 0 for a non-run token, incremental transfers silently lost bytes. Corrected to upstream `recv_compressed_token_num` / `recv_compressed_token_run` semantics.
+- **Deflate decoder deadlock** on delta transfers: feeding many fake stored blocks into an unbuffered channel blocked the inflater goroutine; replaced with a blocking byte source where `Feed` is non-blocking. Sync-flush padding is now emitted only after a DEFLATED_DATA block (upstream `r_inflated` state), preventing `flate: corrupt input`.
+- **zstd push teardown** emitted a frame trailer after the final END_FLAG, causing a remote generator `code 12` warning; the encoder output is now discarded at close, matching upstream (no `ZSTD_e_end`).
+- Explicit `--checksum-choice` no longer left the local checksum algorithm at md5 when negotiation was active, which caused protocol incompatibility against the server.
+- **Remote command layout**: `--server` (and `--sender`) now lead the command instead of trailing it, and a space separates `-e.Cv` from the option bundle. Trailing `--server` made rsync 3.2.7 fall back to legacy argument parsing so `-z` never set `do_compression`; the server then omitted the compression negotiate list while the client waited to read it, deadlocking every `-z` transfer. A missing space fused `-e.Cv` and `-rtz` into one `-e` argument, dropping `-r` (broke `--delete`) and `-z`. Both push and pull paths are fixed.
+
 ## [0.5.0] - 2026-12-03
 
 Transfer reliability: `--partial`, destination auto-creation, and a pull signature bugfix.

@@ -18,7 +18,7 @@ import (
 
 const (
 	PROTOCOL_VERSION = 32
-	BLOCK_SIZE      = 700
+	BLOCK_SIZE       = 700
 )
 
 type SSHConfig struct {
@@ -57,23 +57,36 @@ type Protocol struct {
 	proto        int
 	compatFlags  int32
 	checksumSeed uint32
-	archive      bool
-	compress     bool
-	deleteMode   bool
-	backup       bool
-	backupDir    string
-	suffix       string
-	preservePerms bool
-	preserveUID   bool
-	preserveGID   bool
-	preserveLinks bool
+
+	// 协商结果（compat_flags 含 CF_VARINT_FLIST_FLAGS 时有效）
+	negotiated      bool
+	xferFlagsVarint bool
+	checksumName    string       // 协商出的校验和名（"xxh128"/"md5" 等）
+	checksumKind    ChecksumKind // 对应算法枚举
+	xferSumLen      int32        // 文件级 file sum 的线上长度（16/8）
+	compressName    string       // 协商出的压缩算法（"" 表示未启用压缩）
+
+	// 显式 choice（--checksum-choice / --compress-choice）：经 argv 传给
+	// server，双方跳过该域的线上协商
+	checksumChoiceOpt string
+	compressChoiceOpt string
+	archive           bool
+	compress          bool
+	deleteMode        bool
+	backup            bool
+	backupDir         string
+	suffix            string
+	preservePerms     bool
+	preserveUID       bool
+	preserveGID       bool
+	preserveLinks     bool
 }
 
 func NewProtocol() *Protocol {
 	return &Protocol{proto: PROTOCOL_VERSION}
 }
 
-func (p *Protocol) SetArchive(v bool) { p.archive = v }
+func (p *Protocol) SetArchive(v bool)  { p.archive = v }
 func (p *Protocol) SetCompress(v bool) { p.compress = v }
 func (p *Protocol) SetDelete(v bool)   { p.deleteMode = v }
 func (p *Protocol) SetBackup(enabled bool, dir, suffix string) {
@@ -87,7 +100,7 @@ func (p *Protocol) SetBackup(enabled bool, dir, suffix string) {
 func (p *Protocol) SetPreserveLinks(v bool) { p.preserveLinks = v }
 
 // shellQuote 用单引号包裹参数供远端 shell 解析，防止 ~ 被展开、
-// 空格被拆词。内部的单引号按 POSIX 惯例转义为 '\''。
+// 空格被拆词。内部的单引号按 POSIX 惯例转义为 '\”。
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
@@ -96,9 +109,9 @@ func (p *Protocol) SetPreserveMetadata(perms, uid, gid bool) {
 	p.preserveUID = uid
 	p.preserveGID = gid
 }
-func (p *Protocol) Archive() bool      { return p.archive }
-func (p *Protocol) Compress() bool     { return p.compress }
-func (p *Protocol) Delete() bool       { return p.deleteMode }
+func (p *Protocol) Archive() bool  { return p.archive }
+func (p *Protocol) Compress() bool { return p.compress }
+func (p *Protocol) Delete() bool   { return p.deleteMode }
 
 func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool) error {
 	timeout := 30 * time.Second
@@ -254,7 +267,25 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 				backupArg += " --suffix=" + shellQuote(p.suffix)
 			}
 		}
-		rsyncCmd = fmt.Sprintf("rsync %s%s%s --server . %s", opts, deleteArg, backupArg, remotePath)
+		// -e.Cv：server 能力声明（client_info 解析依据，compat.c:set_allow_procs）——
+		// 'C' = CF_CHKSUM_SEED_FIX（md5 seed 前置），'v' = negotiated strings +
+		// varint flist flags。显式 choice 经长参数转发，server 按需跳过协商。
+		eFlag := "-e.Cv"
+		choiceArg := ""
+		if p.checksumChoiceOpt != "" {
+			choiceArg += " --checksum-choice=" + shellQuote(p.checksumChoiceOpt)
+		}
+		if p.compressChoiceOpt != "" {
+			choiceArg += " --compress-choice=" + shellQuote(p.compressChoiceOpt)
+		}
+		// 两个关键点（均为真实 rsync 3.2.7 对接踩坑）：
+		// 1. eFlag 与 opts 之间必须有空格：否则 "-e.Cv" + "-rtz" 拼成
+		//    "-e.Cv-rtz"，远端把 "-rtz" 整体当作 -e 参数吞掉 → 丢 -r/-z。
+		// 2. "--server" 必须放在选项之前：rsync 的 server_options() 生成格式是
+		//    "rsync --server <opts> . <path>"。若把 --server 放到末尾，远端走
+		//    旧式参数解析分支，-z 不会置位 do_compression → 服务端不发送
+		//    compress 协商列表，而客户端发了并等待读取 → 握手死锁。
+		rsyncCmd = fmt.Sprintf("rsync --server %s %s%s%s . %s", eFlag, opts, deleteArg, backupArg+choiceArg, remotePath)
 	} else {
 		// 本地是 receiver，远程启动 sender 模式
 		opts := "-rt"
@@ -280,7 +311,16 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		if p.compress {
 			opts += "z"
 		}
-		rsyncCmd = fmt.Sprintf("rsync %s --server --sender . %s", opts, remotePath)
+		choiceArg := ""
+		if p.checksumChoiceOpt != "" {
+			choiceArg += " --checksum-choice=" + shellQuote(p.checksumChoiceOpt)
+		}
+		if p.compressChoiceOpt != "" {
+			choiceArg += " --compress-choice=" + shellQuote(p.compressChoiceOpt)
+		}
+		// --server --sender 必须在选项之前（见 push 路径注释）：放在末尾会让
+		// 远端走旧式参数解析，-z 不置位 do_compression，默认压缩协商死锁。
+		rsyncCmd = fmt.Sprintf("rsync --server --sender -e.Cv %s%s . %s", opts, choiceArg, remotePath)
 	}
 	debugf("[HS_TRACE] rsyncCmd: %s\n", rsyncCmd)
 
@@ -421,6 +461,67 @@ func (p *Protocol) handshake() error {
 
 	debugf("[HS_TRACE] handshake: proto=%d compatFlags=0x%X\n", p.proto, p.compatFlags)
 
+	// 'v' 能力被 server 接受时，回传的 compat_flags 带 CF_VARINT_FLIST_FLAGS，
+	// 此时 server 期望紧接其后的 negotiated strings 交换
+	// （compat.c:negotiate_the_strings，位于 checksum_seed 交换之前）。
+	p.xferFlagsVarint = p.compatFlags&CF_VARINT_FLIST_FLAGS != 0
+	p.negotiated = p.xferFlagsVarint
+	p.checksumKind = ChecksumMD5
+	p.xferSumLen = 16
+	if p.negotiated {
+		checksumList := joinChoices(checksumChoices)
+		if p.checksumChoiceOpt != "" {
+			checksumList = "" // 显式 choice：跳过该域线上协商
+		}
+		compressList := ""
+		if p.compress && p.compressChoiceOpt == "" {
+			compressList = joinChoices(compressChoices)
+		}
+		checksum, compress, err := negotiateStrings(p.reader, p.writer, checksumList, compressList)
+		if err != nil {
+			return fmt.Errorf("negotiate strings: %w", err)
+		}
+		if err := p.writer.Flush(); err != nil {
+			return fmt.Errorf("flush negotiation: %w", err)
+		}
+		p.compressName = compress
+		if checksum != "" {
+			p.checksumName = checksum
+			kind, err := checksumKindForName(checksum)
+			if err != nil {
+				return fmt.Errorf("negotiated checksum: %w", err)
+			}
+			p.checksumKind = kind
+			p.xferSumLen = xferSumLenForType(kind)
+		} else if p.checksumChoiceOpt != "" {
+			// 显式 choice：该域跳过线上协商，双方经 argv 各自解析。
+			// 客户端必须本地设置算法，否则 checksumKind 停在 md5 而与
+			// server 不一致（块校验和错乱）。
+			kind, err := checksumKindForName(p.checksumChoiceOpt)
+			if err != nil {
+				return fmt.Errorf("checksum choice: %w", err)
+			}
+			p.checksumKind = kind
+			p.checksumName = p.checksumChoiceOpt
+			p.xferSumLen = xferSumLenForType(kind)
+		}
+		if p.compressChoiceOpt != "" {
+			p.compressName = mapCompressChoice(p.compressChoiceOpt)
+		}
+		debugf("[HS_TRACE] negotiated: checksum=%s (len=%d) compress=%q\n",
+			p.checksumName, p.xferSumLen, p.compressName)
+	} else if p.checksumChoiceOpt != "" {
+		// 对端不支持协商：显式 choice 直接本地解析（argv 已转发）
+		kind, err := checksumKindForName(p.checksumChoiceOpt)
+		if err != nil {
+			return fmt.Errorf("checksum choice: %w", err)
+		}
+		p.checksumKind = kind
+		p.checksumName = p.checksumChoiceOpt
+		p.xferSumLen = xferSumLenForType(kind)
+		p.compressName = mapCompressChoice(p.compressChoiceOpt)
+	}
+
 	seedBuf := make([]byte, 4)
 	if _, err := io.ReadFull(p.reader, seedBuf); err != nil {
 		return fmt.Errorf("read checksum_seed: %w", err)
@@ -442,6 +543,42 @@ func (p *Protocol) GetWriter() io.Writer {
 func (p *Protocol) Proto() int {
 	return p.proto
 }
+
+// mapCompressChoice 显式压缩 choice 的本地映射（未实现的名字报错）。
+func mapCompressChoice(name string) string {
+	switch name {
+	case "zstd", "lz4", "zlib", "zlibx":
+		return name
+	default:
+		return ""
+	}
+}
+
+// SetChecksumChoice 设置显式校验和选择（须在 Connect 前调用）。
+func (p *Protocol) SetChecksumChoice(name string) { p.checksumChoiceOpt = name }
+
+// SetCompressChoice 设置显式压缩选择（须在 Connect 前调用）。
+func (p *Protocol) SetCompressChoice(name string) { p.compressChoiceOpt = name }
+
+// Negotiated 返回是否完成 negotiated strings 交换。
+func (p *Protocol) Negotiated() bool { return p.negotiated }
+
+// ChecksumKind 返回协商后的校验和算法。
+func (p *Protocol) ChecksumKind() ChecksumKind { return p.checksumKind }
+
+// XferSumLen 返回文件级 file sum 线上长度（16 或 8）。
+func (p *Protocol) XferSumLen() int32 { return p.xferSumLen }
+
+// CompressName 返回协商后的压缩算法（"" = 未启用压缩；
+// "zlib"/"zlibx" 走 deflate 路径，"zstd"/"lz4" 走对应实现）。
+func (p *Protocol) CompressName() string { return p.compressName }
+
+// XferFlagsVarint 返回 file list 的 XMIT flags 是否为 varint 编码。
+func (p *Protocol) XferFlagsVarint() bool { return p.xferFlagsVarint }
+
+// ProperSeedOrder 返回 md5 块校验和的 seed 顺序
+// （compat_flags & CF_CHKSUM_SEED_FIX，请求 'C' 能力后为 true）。
+func (p *Protocol) ProperSeedOrder() bool { return p.compatFlags&CF_CHKSUM_SEED_FIX != 0 }
 
 func (p *Protocol) CompatFlags() int32 {
 	return p.compatFlags

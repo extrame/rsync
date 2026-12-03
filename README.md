@@ -31,7 +31,7 @@ make
 
 The project is under active development. The core protocol stack has passed end-to-end testing against a real rsync 3.2.7 server (SSH mode): both push and pull, incremental delta transfer, compression, `--delete`, symlinks, mtime, and permission/ownership persistence (`-p/-o/-g`) all work. Functionality is still incomplete — not recommended for production.
 
-`test/e2e_ssh.sh` passes 25/25 scenarios against a real rsync 3.2.7 server (see "Testing" below).
+`test/e2e_ssh.sh` passes 34/34 scenarios against a real rsync 3.2.7 server (see "Testing" below).
 
 ## Implemented features
 
@@ -41,12 +41,18 @@ The project is under active development. The core protocol stack has passed end-
 - ✅ File list generation and parsing
 - ✅ Incremental checksum matching (delta transfer)
 - ✅ Token stream encoding/decoding (literal and match tokens)
+- ✅ Negotiated strings handshake (rsync 3.2+ `client_info` 'v'): compress/checksum algorithm negotiation
 - ✅ MD5 file checksums
+
+### Checksum algorithms
+- ✅ MD5, xxhash64 (`xxh64` / `xxhash`), xxh3-64, xxh3-128 (`xxh128`)
+- ✅ `--checksum-choice` explicit selection; otherwise negotiated with the server
+- ⚠️ md4/sha1 intentionally not offered (not implemented in gosync)
 
 ### Compression
 - ✅ `-z` compressed transfer (DEFLATED_DATA block format)
-- ✅ Compressed token stream send/receive
-- ✅ Per-file compression state reset
+- ✅ zlib (deflate), zstd, and lz4 token streams (send/receive, including incremental delta transfer)
+- ✅ `--compress-choice` explicit selection; otherwise negotiated with the server (zstd/lz4/zlib)
 
 ### Transfer modes
 - ✅ Local file synchronization
@@ -73,12 +79,12 @@ The project is under active development. The core protocol stack has passed end-
 - ✅ `--progress` per-file live progress (size/percent/rate/elapsed refreshed via `\r` during transfer, upstream-style stats line on completion; automatically degraded on non-TTY output)
 - ✅ `--info=progress2` global progress (single line refreshed for all files: cumulative bytes/percent/rate/`(xfr#, to-chk)`; skipped files excluded from totals, matching upstream rsync 1915782; one final line on non-TTY)
 - ✅ `--stats` transfer statistics (push/pull; `Number of files` bucketed by type, `Matched data` reflecting actual delta hit bytes)
+- ✅ `--checksum-choice=NAME` / `--compress-choice=NAME` explicit algorithm selection (default: negotiate with server)
 - ✅ Transfer report (upstream rsync style per-file line by default: `1.43M 100% 339.02kB/s 0:00:04 (xfr#1, to-chk=3/5)`)
 
 ## Not implemented
 
 ### Protocol layer
-- ❌ LZ4 incremental transfer
 - ❌ Batch mode
 - ❌ Hard link preservation
 - ❌ ACL support
@@ -86,14 +92,8 @@ The project is under active development. The core protocol stack has passed end-
 - ⚠️ Incremental recursion (inc_recurse): protocol field is parsed, but the incremental file-list mode is not enabled
 
 ### Compression algorithms
-- ❌ zstd support
-- ❌ lz4 support
-- ❌ Compression algorithm negotiation (compress list)
-
-### Checksum algorithms
-- ❌ xxh128/xxh3/xxh64 checksums
-- ❌ SHA1 checksum
-- ❌ Custom checksum selection (`--checksum-choice`)
+- ❌ zlibx compression variant
+- ⚠️ SHA1 checksum (not implemented; not offered in negotiation)
 
 ### Networking
 - ❌ rsync daemon mode (rsyncd)
@@ -194,11 +194,11 @@ go test ./lib/rsync/... -v -run TestCompressed
 
 ### End-to-end tests against a real rsync
 
-`test/e2e_ssh.sh` connects to an SSH host running rsync 3.2.7 (the target is read from the script's top-level `HOST` / `PORT` / `USER` environment variables or built-in defaults — substitute your own server), covering push/pull, incremental delta, compression, `--delete` (both directions), symlinks (push preservation + pull `-r` skip / `-a` persistence), mtime, `-p/-o/-g` metadata persistence, `--backup` (including `--backup-dir` + `--delete`), and dry-run — 25 assertions total, verified with md5 checksums:
+`test/e2e_ssh.sh` connects to an SSH host running rsync 3.2.7 (the target is read from the script's top-level `HOST` / `PORT` / `USER` environment variables or built-in defaults — substitute your own server), covering push/pull, incremental delta, compression, `--delete` (both directions), symlinks (push preservation + pull `-r` skip / `-a` persistence), mtime, `-p/-o/-g` metadata persistence, `--backup` (including `--backup-dir` + `--delete`), dry-run, and v0.6 algorithm negotiation (explicit `--checksum-choice` / `--compress-choice` plus a compressed-delta assertion) — 34 assertions total, verified with md5 checksums:
 
 ```bash
 ./test/e2e_ssh.sh
-# Latest run: PASS=25 FAIL=0
+# Latest run: PASS=34 FAIL=0
 ```
 
 The test target is read from `test/.e2e_target.sh` (local private config, not committed; e.g. `HOST=1.2.3.4 PORT=22 RUSER=root`), and can be overridden with the `HOST` / `PORT` / `USER` environment variables.
@@ -239,7 +239,7 @@ Contributions are welcome! Please make sure existing tests pass and add test cas
 4. **v0.4** ✅ — live progress (`--progress` / `--info=progress2`) + system compatibility layer `lib/syscompat`
 5. **v0.4.1** ✅ — `--stats` transfer statistics + **fixed bidirectional delta degrading to full transfer** (block strong-sum seed order mismatched the peer; Matched data was always 0 and incremental transfers always sent everything)
 6. **v0.5** ✅ — transfer reliability: `--partial` / `--partial-dir`, pull `--delete` auto-creates the destination directory, fixed a basis-out-of-range panic in the pull signature generator (silent transfer loss when the basis file was smaller than the remote file), and e2e delta-effectiveness assertions (`Matched data > 0` on both push and pull)
-7. **v0.6** — compression algorithm negotiation (zstd/lz4), checksum selection (xxhash), full filter syntax
-8. **v0.7** — metadata completeness (hard links, ACL, xattr) and performance optimizations
+7. **v0.6** ✅ — algorithm negotiation (zstd/lz4/zlib compression + MD5/xxhash checksums via the rsync 3.2+ negotiated-strings handshake), `--checksum-choice` / `--compress-choice`, and delta transfer over all three compression codecs
+8. **v0.7** — metadata completeness (hard links, ACL, xattr), full filter syntax, and performance optimizations
 
 See [CHANGELOG.md](CHANGELOG.md) for the full change history.

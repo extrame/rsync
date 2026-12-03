@@ -115,6 +115,7 @@ func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.S
 	coordinator.SetDelete(r.options.Delete)
 	coordinator.SetBackup(r.options.Backup, r.options.BackupDir, r.options.Suffix)
 	coordinator.SetPreserveMetadata(r.options.Perms, r.options.Owner, r.options.Group)
+	coordinator.SetAlgorithmChoices(r.options.ChecksumChoice, r.options.CompressChoice)
 	if r.options.Compress {
 		level := r.options.CompressLevel
 		if level <= 0 {
@@ -220,6 +221,8 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	proto.deleteMode = false
 	proto.SetPreserveMetadata(r.options.Perms, r.options.Owner, r.options.Group)
 	proto.SetPreserveLinks(r.options.Links || r.options.Archive)
+	proto.SetChecksumChoice(r.options.ChecksumChoice)
+	proto.SetCompressChoice(r.options.CompressChoice)
 	if err := proto.Connect(sshConfig, remotePath, false); err != nil {
 		return fmt.Errorf("rsync protocol connection failed: %w", err)
 	}
@@ -236,6 +239,8 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	recv.proto = proto.Proto()
 	recv.compatFlags = proto.CompatFlags()
 	recv.checksumSeed = proto.ChecksumSeed()
+	recv.SetChecksumParams(proto.ChecksumKind(), proto.XferSumLen(), proto.ProperSeedOrder())
+	recv.SetCompressCodec(proto.CompressName())
 	recv.SetPreserveUIDGID(r.options.Owner, r.options.Group)
 	recv.SetPreservePerms(r.options.Perms)
 	recv.SetPreserveLinks(r.options.Links || r.options.Archive)

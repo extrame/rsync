@@ -9,8 +9,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"crypto/md5"
-
 	"github.com/extrame/rsync/lib/checksum"
 	"github.com/extrame/rsync/lib/syscompat"
 )
@@ -57,8 +55,8 @@ type Sender struct {
 	genPrevNegative int32
 
 	// 压缩相关
-	compressLevel    int                    // 0 表示不压缩；>0 表示 flate 压缩级别
-	compressedWriter *CompressedTokenWriter // 压缩 token 流 writer，懒加载
+	compressLevel    int         // 0 表示不压缩；>0 表示 flate 压缩级别
+	compressedWriter tokenWriter // 压缩 token 流 writer，懒加载（按协商 codec 选择实现）
 
 	// --delete 模式
 	deleteMode bool
@@ -73,6 +71,13 @@ type Sender struct {
 	// 实时进度（--progress / --info=progress2）。仅 client push 侧注入；
 	// server.go 创建的 sender 不设置，避免打印污染协议流。
 	progress *ProgressReporter
+
+	// 协商后的校验和与压缩参数（握手后由上层注入；默认对齐 protocol>=30 的
+	// md5 / 16 字节 / seed 后置）
+	checksumKind    ChecksumKind
+	xferSumLen      int32
+	properSeedOrder bool
+	compressCodec   string // "" / "zlib" / "zstd" / "lz4"
 
 	// --stats 统计：literal/match 字节、file list 字节与耗时、文件清单规模。
 	literalBytes     int64
@@ -106,12 +111,16 @@ func (s *Sender) BytesSent() int64 { return s.bytesSent }
 
 func NewSender(r io.Reader, w io.Writer) *Sender {
 	return &Sender{
-		reader:          r,
-		writer:          w,
-		mplex:           NewMultiplexedReader(r),
-		proto:           30,
-		blockSize:       700,
-		checksummer:     checksum.New(),
+		reader:      r,
+		writer:      w,
+		mplex:       NewMultiplexedReader(r),
+		proto:       30,
+		blockSize:   700,
+		checksummer: checksum.New(),
+		// 默认 md5 / 16 字节（protocol>=30 语义）；SSH client 侧由
+		// SetChecksumParams 按协商结果覆盖，server.go 内部桥接保持默认。
+		checksumKind:    ChecksumMD5,
+		xferSumLen:      16,
 		prevNdxPositive: -1,
 		prevNdxNegative: 1,
 		fwdPrevPositive: -1,
@@ -247,6 +256,48 @@ func (s *Sender) MplexBufRemaining() int {
 // SetCompressLevel 设置压缩级别
 // level=0 表示不压缩（默认）
 // level=1..9 表示 flate 压缩级别
+// SetChecksumParams 注入协商后的校验和参数。
+func (s *Sender) SetChecksumParams(kind ChecksumKind, xferSumLen int32, properSeedOrder bool) {
+	s.checksumKind = kind
+	s.xferSumLen = xferSumLen
+	s.properSeedOrder = properSeedOrder
+}
+
+// SetCompressCodec 注入协商后的压缩算法（须与 SetCompressLevel 配合）。
+func (s *Sender) SetCompressCodec(name string) { s.compressCodec = name }
+
+// tokenWriter 是三种压缩 token 流的统一接口（deflate/zstd/lz4）。
+// 三者 envelope 相同（DEFLATED_DATA + match flag + END_FLAG），仅压缩实现不同。
+type tokenWriter interface {
+	WriteLiteral(data []byte) error
+	WriteMatchToken(token int, matchedData []byte) error
+	WriteEnd() error
+	Close() error
+}
+
+// newTokenWriter 按协商出的 codec 创建压缩 writer。
+// zlib/zlibx/空 → deflate；zstd/lz4 → 对应实现。
+func (s *Sender) newTokenWriter() (tokenWriter, error) {
+	w := &mplexWriterAdapter{inner: s.writer}
+	switch s.compressCodec {
+	case "zstd":
+		return NewZstdTokenWriter(w)
+	case "lz4":
+		return NewLz4TokenWriter(w)
+	default: // "", "zlib", "zlibx"
+		return NewCompressedTokenWriter(w, s.compressLevel)
+	}
+}
+
+// sumLen 返回文件级 file sum 的线上字节数。手动构造的 Sender（单测）
+// 未走构造函数时 xferSumLen 为 0，回退到 md5 默认的 16 字节。
+func (s *Sender) sumLen() int {
+	if s.xferSumLen > 0 {
+		return int(s.xferSumLen)
+	}
+	return 16
+}
+
 func (s *Sender) SetCompressLevel(level int) {
 	s.compressLevel = level
 }
@@ -490,13 +541,11 @@ func (s *Sender) SendTokens(meta *BlockMetadata, localData []byte) error {
 		found := false
 		if indices, ok := weakSumMap[weak]; ok {
 			weakHits++
-			// 计算 strong checksum，使用 MD5（protocol >= 30 默认）。
-			// 严格对齐官方 checksum.c:sum_update 的 CSUM_MD5 分支：
-			// checksum_seed 非 0 才前置 seed（默认 seed=0 时 strong sum
-			// 就是 md5(block)）。此前无条件写 4 字节 seed（即使为 0），
-			// 导致与远端 C receiver 生成的块 sum 全部不匹配，
-			// push delta 退化为全量 literal（见 blocksum.go 注释）。
-			strongFull := strongChecksum(s.checksumSeed, blockData, s.compatFlags&CF_CHKSUM_SEED_FIX != 0)
+			// 计算块强校验和：算法由协商结果决定（默认 md5）。
+			// md5 的 seed 顺序由 properSeedOrder（CF_CHKSUM_SEED_FIX）决定，
+			// xxhash 系 seed 直接作为哈希参数、无顺序问题。
+			// 严格对齐官方 checksum.c:get_checksum2（见 blocksum.go）。
+			strongFull := strongChecksumFor(s.checksumKind, s.checksumSeed, blockData, s.properSeedOrder)
 			// 截断到 s2length 字节与远程比较
 			strongCompare := strongFull
 			if len(strongCompare) > s2len {
@@ -544,12 +593,13 @@ func (s *Sender) SendTokens(meta *BlockMetadata, localData []byte) error {
 // 对应 match.c:match_sums 末尾的 write_buf(f, sender_file_sum, xfer_sum_len)
 // file sum 直接通过 multiplexed MSG_DATA 发送，不在 token 流内
 func (s *Sender) sendFileChecksum(data []byte) error {
-	// C 端 protocol_version >= 30 时 parse_checksum_choice 默认选择 MD5
-	// (CSUM_MD5, xfer_sum_len=16)。Go 端必须使用相同的算法和参数。
-	// MD5 的 sum_init 不写入 seed，只调用 md5_begin。
-	md5Hash := md5.New()
-	md5Hash.Write(data)
-	fileSum := md5Hash.Sum(nil)
+	// 文件级 file sum：算法与协商出的块校验和一致（xfer_sum_nni ==
+	// file_sum_nni，见官方 checksum.c:parse_checksum_choice）。sum_init
+	// 对所有算法都不写 seed，输出长度 = xferSumLen（16/8）。
+	fileSum := fileChecksumFor(s.checksumKind, data)
+	if len(fileSum) > s.sumLen() {
+		fileSum = fileSum[:s.sumLen()]
+	}
 	_, err := WriteMultiplexed(s.writer, fileSum)
 	return err
 }
@@ -565,9 +615,9 @@ func (s *Sender) writeSumTokensAllLiteral(data []byte) error {
 	pos := 0
 
 	if s.compressLevel > 0 {
-		// 压缩模式：使用 CompressedTokenWriter
+		// 压缩模式：按协商 codec 选择 writer（deflate/zstd/lz4）
 		if s.compressedWriter == nil {
-			cw, err := NewCompressedTokenWriter(&mplexWriterAdapter{inner: s.writer}, s.compressLevel)
+			cw, err := s.newTokenWriter()
 			if err != nil {
 				return err
 			}
@@ -688,9 +738,9 @@ func (s *Sender) SendToken(token int, data []byte, blockIdx int) error {
 
 // sendTokenCompressed 压缩模式下发送 token
 func (s *Sender) sendTokenCompressed(token int, data []byte, blockIdx int) error {
-	// 懒加载压缩 writer
+	// 懒加载压缩 writer（按协商 codec）
 	if s.compressedWriter == nil {
-		cw, err := NewCompressedTokenWriter(&mplexWriterAdapter{inner: s.writer}, s.compressLevel)
+		cw, err := s.newTokenWriter()
 		if err != nil {
 			return err
 		}
@@ -914,18 +964,18 @@ func (s *Sender) FinishCompression() error {
 	return s.compressedWriter.Close()
 }
 
-// ResetCompression 重置压缩流状态（每个新文件开始前调用）
-// 对应 C 代码中每个文件开始时的 deflateReset
+// ResetCompression 重置压缩流状态（每个新文件开始前调用）。
+// 语义对齐 C token.c:last_token==-1 分支：
+//   - deflate：deflateReset → 每文件新建 writer（清空历史）
+//   - lz4：无状态，每文件新建无妨
+//   - zstd：C 端 last_token==-1 仅 flush_pending=0，不 reset zstd_cctx，
+//     压缩流跨文件连续（会话级）。因此 zstd writer 必须跨文件复用，
+//     这里不置 nil；文件边界由 WriteEnd 的 END_FLAG 划分。
 func (s *Sender) ResetCompression() {
-	if s.compressedWriter != nil {
-		// 压缩 writer 是每个文件独立的吗？
-		// 实际上 C 代码中每个文件开始时会调用 deflateReset
-		// 但我们的 CompressedTokenWriter 是持久的——不对，让我再看看...
-		// 实际上，在 C 代码中，last_token == -1 时会 deflateReset
-		// 也就是说，每个新文件开始时会 reset
-		// 所以我们需要为每个文件创建新的压缩 writer
-		s.compressedWriter = nil
+	if s.compressCodec == "zstd" {
+		return
 	}
+	s.compressedWriter = nil
 }
 
 // WaitCompression 等待 receiver 发送的压缩启用通知
@@ -1213,7 +1263,10 @@ func (s *Sender) sendOneFileEntry(file FileToSend) error {
 	}
 
 	// 写入 xflags
-	// 参考 flist.c:553-557 (send_file_entry):
+	// varint 模式（xfer_flags_as_varint，client_info 'v' 协商启用）：
+	//   flist.c:2649: write_varint(f, xflags ? xflags : XMIT_EXTENDED_FLAGS)
+	//   —— 全部 flag 位直接进一个 varint，无 XMIT_EXTENDED_FLAGS 第二字节。
+	// byte 模式参考 flist.c:553-557 (send_file_entry):
 	//   if ((xflags & 0xFF00) || !xflags) {
 	//       xflags |= XMIT_EXTENDED_FLAGS;
 	//       write_shortint(f, xflags);
@@ -1221,7 +1274,13 @@ func (s *Sender) sendOneFileEntry(file FileToSend) error {
 	//       write_byte(f, xflags);
 	// 关键点：当高字节非零（如 XMIT_SAME_ATIME=0x8000）或 xflags==0 时，
 	// 必须设置 XMIT_EXTENDED_FLAGS(0x04)，这样 receiver 才会读第二个字节。
-	if (xflags&0xFF00) != 0 || xflags == 0 {
+	if s.compatFlags&CF_VARINT_FLIST_FLAGS != 0 {
+		v := xflags
+		if v == 0 {
+			v = XMIT_EXTENDED_FLAGS
+		}
+		buf.Write(EncodeVarint(int32(v)))
+	} else if (xflags&0xFF00) != 0 || xflags == 0 {
 		xflags |= XMIT_EXTENDED_FLAGS
 		b := make([]byte, 2)
 		binary.LittleEndian.PutUint16(b, uint16(xflags))

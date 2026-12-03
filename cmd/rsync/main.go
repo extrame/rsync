@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	version         = "0.5.0"
+	version         = "0.6.0"
 	protocolVersion = 32
 )
 
@@ -60,34 +60,36 @@ func run(args []string) error {
 	}
 
 	opts := &rsync.RsyncOptions{
-		Verbose:       options.Verbose > 0,
-		Quiet:         options.Quiet,
-		Archive:       options.Archive,
-		Recursive:     options.Recursive,
-		Compress:      options.Compress,
-		CompressLevel: 6,
-		DryRun:        options.DryRun,
-		Delete:        options.Delete,
-		Partial:       options.Partial,
-		PartialDir:    options.PartialDir,
-		Backup:        options.Backup,
-		BackupDir:     options.BackupDir,
-		Suffix:        options.Suffix,
-		Update:        options.Update,
-		UpdateLinks:   options.UpdateLinks,
-		PlacementLog:  options.PlacementLog,
-		Progress:      options.Progress,
-		ProgressMode:  progressMode(options),
-		Checksum:      options.Checksum,
-		Stats:         options.Stats,
-		Perms:         options.Perms,
-		Owner:         options.Owner,
-		Group:         options.Group,
-		Times:         options.Times,
-		Links:         options.Links,
-		Port:          options.Port,
-		Source:        options.Source,
-		Destination:   options.Destination,
+		Verbose:        options.Verbose > 0,
+		Quiet:          options.Quiet,
+		Archive:        options.Archive,
+		Recursive:      options.Recursive,
+		Compress:       options.Compress,
+		CompressLevel:  6,
+		ChecksumChoice: options.ChecksumChoice,
+		CompressChoice: options.CompressChoice,
+		DryRun:         options.DryRun,
+		Delete:         options.Delete,
+		Partial:        options.Partial,
+		PartialDir:     options.PartialDir,
+		Backup:         options.Backup,
+		BackupDir:      options.BackupDir,
+		Suffix:         options.Suffix,
+		Update:         options.Update,
+		UpdateLinks:    options.UpdateLinks,
+		PlacementLog:   options.PlacementLog,
+		Progress:       options.Progress,
+		ProgressMode:   progressMode(options),
+		Checksum:       options.Checksum,
+		Stats:          options.Stats,
+		Perms:          options.Perms,
+		Owner:          options.Owner,
+		Group:          options.Group,
+		Times:          options.Times,
+		Links:          options.Links,
+		Port:           options.Port,
+		Source:         options.Source,
+		Destination:    options.Destination,
 	}
 
 	sync := rsync.NewRsync(opts)

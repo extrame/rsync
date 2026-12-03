@@ -75,6 +75,14 @@ type Receiver struct {
 	// 压缩相关
 	compressLevel    int
 	compressedReader *CompressedTokenReader // 持久压缩 token reader，跨文件复用
+	compressCodec    string                 // "" / "zlib" / "zstd" / "lz4"
+	zstdSession      *zstdSessionReader     // zstd 会话级解码器（跨文件连续）
+
+	// 协商后的校验和参数（默认 md5 / 16 字节 / seed 后置；SSH client 侧
+	// 由 SetChecksumParams 按协商结果覆盖，server.go 内部桥接保持默认）。
+	checksumKind    ChecksumKind
+	xferSumLen      int32
+	properSeedOrder bool
 
 	// 实时进度（--progress / --info=progress2）。仅 client pull 侧注入；
 	// server.go 创建的 receiver 不设置，避免打印污染协议流。
@@ -99,6 +107,26 @@ type Receiver struct {
 	wireIn  *countingReader
 }
 
+// SetChecksumParams 注入协商后的校验和参数。
+// properSeedOrder 对外只影响 md5 块校验和的 seed 顺序（CF_CHKSUM_SEED_FIX）。
+func (r *Receiver) SetChecksumParams(kind ChecksumKind, xferSumLen int32, properSeedOrder bool) {
+	r.checksumKind = kind
+	r.xferSumLen = xferSumLen
+	r.properSeedOrder = properSeedOrder
+}
+
+// SetCompressCodec 注入协商后的压缩算法（须与 SetCompressLevel 配合）。
+func (r *Receiver) SetCompressCodec(name string) { r.compressCodec = name }
+
+// sumLen 返回文件级 file sum 的线上字节数。手动构造的 Receiver（单测）
+// 未走构造函数时 xferSumLen 为 0，回退到 md5 默认的 16 字节。
+func (r *Receiver) sumLen() int {
+	if r.xferSumLen > 0 {
+		return int(r.xferSumLen)
+	}
+	return 16
+}
+
 // SetProgressReporter 注入实时进度报告器（client 侧 opt-in）。
 func (r *Receiver) SetProgressReporter(p *ProgressReporter) { r.progress = p }
 
@@ -116,6 +144,8 @@ func NewReceiver(r io.Reader, w io.Writer, outputDir string) *Receiver {
 		blockSize:        700,
 		checksummer:      checksum.New(),
 		outputDir:        outputDir,
+		checksumKind:     ChecksumMD5,
+		xferSumLen:       16,
 		prevNdxPositive:  -1,
 		prevNdxNegative:  1,
 		readPrevPositive: -1,
@@ -387,10 +417,11 @@ func (r *Receiver) SendBlockMetadata(localPath string, fileSize int64) error {
 			// 对齐官方 generator.c:generate_and_send_sums(fd, s.st_size)：
 			// count/blength/remainder 全部基于本地 basis 文件长度计算，
 			// 而非远端新文件大小（basis 比远端小时按远端算会越界 panic，
-			// 且与官方语义不符）。s2length=16 对应 protocol>=30 默认 MD5。
+			// 且与官方语义不符）。s2length 取协商出的校验和线上长度
+			//（md5/xxh128=16，xxh64/xxh3=8）。
 			basisLen := int64(len(localData))
 			blength = int32(r.blockSize)
-			s2length = 16
+			s2length = r.xferSumLen
 			if basisLen > 0 {
 				remainder = int32(basisLen % int64(r.blockSize))
 				count = int32(basisLen / int64(r.blockSize))
@@ -413,7 +444,11 @@ func (r *Receiver) SendBlockMetadata(localPath string, fileSize int64) error {
 				}
 				block := localData[offset:end]
 				weakSums[i] = r.checksummer.WeakChecksum(block)
-				strongSums[i] = strongChecksum(r.checksumSeed, block, r.compatFlags&CF_CHKSUM_SEED_FIX != 0)
+				strong := strongChecksumFor(r.checksumKind, r.checksumSeed, block, r.properSeedOrder)
+				if len(strong) > int(s2length) {
+					strong = strong[:s2length]
+				}
+				strongSums[i] = strong
 			}
 
 			hdr := make([]byte, 16)
@@ -483,7 +518,7 @@ func (r *Receiver) ReceiveTokens(fileSize int64, basisPath string, blength int) 
 			// token=0 后 sender 会紧跟发送 xfer_sum_len 字节的文件校验和
 			// (match.c:458 write_buf(f, sender_file_sum, xfer_sum_len))
 			// protocol >= 30 默认 MD5 = 16 字节。必须消费掉，否则后续数据错位。
-			fileSum := make([]byte, 16)
+			fileSum := make([]byte, r.sumLen())
 			if _, err := io.ReadFull(rdr, fileSum); err != nil {
 				return nil, fmt.Errorf("read file checksum: %w", err)
 			}
@@ -528,7 +563,7 @@ func (r *Receiver) receiveCompressedTokens(basisPath string, blength int) ([]byt
 	if err != nil {
 		return nil, fmt.Errorf("read compressed token: %w", err)
 	}
-	fileSum := make([]byte, 16)
+	fileSum := make([]byte, r.sumLen())
 	if _, err := io.ReadFull(r.mplex, fileSum); err != nil {
 		return nil, fmt.Errorf("read file checksum: %w", err)
 	}
@@ -821,9 +856,9 @@ func (r *Receiver) PullFromRemote() error {
 	// 否则把目录 chmod 成只读（如 0555）会导致后续子项写入失败。
 	// 对应 rsync 对目录 set_file_attrs 的延后处理；按深度递减应用。
 	type pendingDirMeta struct {
-		path       string
-		mode       uint32
-		uid, gid   uint32
+		path     string
+		mode     uint32
+		uid, gid uint32
 	}
 	var pendingDirs []pendingDirMeta
 
@@ -1103,6 +1138,7 @@ func dirMtime(path string) int64 {
 // 官方行为（receiver.c:finish_transfer + util1.c:partial_dir_fname）：
 //   - 无 --partial-dir：以真实文件名保留（下次传输自动作为 delta basis）
 //   - 有 --partial-dir：保留到 <partial-dir>/<相对路径>
+//
 // 仅在 keepPartial 且已收到非空数据时保留。调用后传输随即中止
 // （token 流错位无法继续），与流式协议的恢复能力一致。
 func (r *Receiver) savePartialFile(entry *FileEntry, localPath string, data []byte) {
@@ -1260,13 +1296,13 @@ func (r *Receiver) receiveTokensForPull(basisData []byte, blength, remainder int
 	// 导致下一个请求的响应解析错位（表现为"echo ndx mismatch got -1"）。
 
 	if r.compressLevel > 0 {
-		data, err := r.compressedReaderPull(basisData, blength, remainder)
+		data, err := r.compressedReaderPull(basisData, blength, remainder, int(fileSize))
 		if err != nil {
 			return nil, err
 		}
 		// 压缩流以 END_FLAG 结束（ReadFileContents 内部消费），
 		// 流外紧跟 16 字节文件校验和（match.c:458），必须消费
-		fileSum := make([]byte, 16)
+		fileSum := make([]byte, r.sumLen())
 		if _, err := io.ReadFull(r.mplex, fileSum); err != nil {
 			return nil, fmt.Errorf("read file checksum: %w", err)
 		}
@@ -1283,7 +1319,7 @@ func (r *Receiver) receiveTokensForPull(basisData []byte, blength, remainder int
 
 		if token == 0 {
 			// 消费文件校验和（protocol >= 30 默认 MD5，16 字节）
-			fileSum := make([]byte, 16)
+			fileSum := make([]byte, r.sumLen())
 			if _, err := io.ReadFull(rdr, fileSum); err != nil {
 				return result, fmt.Errorf("read file checksum: %w", err)
 			}
@@ -1320,15 +1356,34 @@ func (r *Receiver) receiveTokensForPull(basisData []byte, blength, remainder int
 	return result, nil
 }
 
-// compressedReaderPull 复用统一的压缩流状态机读取文件内容。
+// compressedReaderPull 按协商 codec 读取一个文件的压缩 token 流并重建内容。
 // basisData 为本地 basis（match 内容来源），全 literal 时可为 nil。
-func (r *Receiver) compressedReaderPull(basisData []byte, blength, remainder int) ([]byte, error) {
-	if r.compressedReader == nil {
-		r.compressedReader = NewCompressedTokenReader(r.mplex)
+// fileSize 用于 lz4/zstd 校验重建长度与推算 literal 总量。
+func (r *Receiver) compressedReaderPull(basisData []byte, blength, remainder, fileSize int) ([]byte, error) {
+	switch r.compressCodec {
+	case "zstd":
+		if r.zstdSession == nil {
+			r.zstdSession = newZstdSessionReader()
+		}
+		data, err := zstdReadFile(r.mplex, r.zstdSession, basisData, blength, remainder, fileSize)
+		if err != nil {
+			return nil, fmt.Errorf("read zstd token: %w", err)
+		}
+		return data, nil
+	case "lz4":
+		data, err := lz4ReadFile(r.mplex, basisData, blength, remainder, fileSize)
+		if err != nil {
+			return nil, fmt.Errorf("read lz4 token: %w", err)
+		}
+		return data, nil
+	default: // "", "zlib", "zlibx" → 现有 deflate 状态机
+		if r.compressedReader == nil {
+			r.compressedReader = NewCompressedTokenReader(r.mplex)
+		}
+		data, err := r.compressedReader.ReadFileContents(r.mplex, basisData, blength, remainder)
+		if err != nil {
+			return nil, fmt.Errorf("read compressed token: %w", err)
+		}
+		return data, nil
 	}
-	data, err := r.compressedReader.ReadFileContents(r.mplex, basisData, blength, remainder)
-	if err != nil {
-		return nil, fmt.Errorf("read compressed token: %w", err)
-	}
-	return data, nil
 }

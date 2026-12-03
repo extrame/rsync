@@ -363,6 +363,31 @@ remote "rm -rf $REMOTE_BASE/dst3 && mkdir -p $REMOTE_BASE/dst3"
 n="$(remote "find $REMOTE_BASE/dst3 -type f | wc -l")"
 if [ "$n" = "0" ]; then ok "DRYRUN-1 远端为空"; else bad "DRYRUN-1 远端出现 $n 个文件"; fi
 
+# -----------------------------------------------------------------------------
+# v0.6: negotiated checksum / compression algorithms
+# -----------------------------------------------------------------------------
+log "ALGO-1: 显式 --checksum-choice push (xxh128 / xxh3 / md5)"
+for csum in xxh128 xxh3 md5; do
+  remote "rm -rf $REMOTE_BASE/algo_csum_$csum && mkdir -p $REMOTE_BASE/algo_csum_$csum"
+  "$BIN" -r --checksum-choice=$csum /tmp/gosync_e2e_local_$$/src/ "$RUSER@$HOST:$REMOTE_BASE/algo_csum_$csum/" >/dev/null 2>&1 \
+    && check_md5 "ALGO-1 checksum-choice=$csum" /tmp/gosync_e2e_local_$$/src "$REMOTE_BASE/algo_csum_$csum" \
+    || bad "ALGO-1 checksum-choice=$csum (gorsync 退出失败)"
+done
+
+log "ALGO-2: 显式 --compress-choice push (zstd / lz4 / zlib)"
+for codec in zstd lz4 zlib; do
+  remote "rm -rf $REMOTE_BASE/algo_comp_$codec && mkdir -p $REMOTE_BASE/algo_comp_$codec"
+  "$BIN" -r -z --compress-choice=$codec /tmp/gosync_e2e_local_$$/src/ "$RUSER@$HOST:$REMOTE_BASE/algo_comp_$codec/" >/dev/null 2>&1 \
+    && check_md5 "ALGO-2 compress-choice=$codec" /tmp/gosync_e2e_local_$$/src "$REMOTE_BASE/algo_comp_$codec" \
+    || bad "ALGO-2 compress-choice=$codec (gorsync 退出失败)"
+done
+
+log "ALGO-3: 压缩 delta 生效（默认协商 + --stats Matched data > 0）"
+# src2 已含 50MB big.bin；追加后走默认协商（xxh128 + zstd）的 delta push
+head -c 100000 /dev/urandom >> /tmp/gosync_e2e_local_$$/src2/aaa_dir/big.bin
+algo3_stats=$("$BIN" -r -z --stats /tmp/gosync_e2e_local_$$/src2/ "$RUSER@$HOST:$REMOTE_BASE/push2/" 2>&1)
+check_delta "ALGO-3 compressed delta" "$algo3_stats"
+
 # =============================================================================
 echo ""
 log "===== 结果: PASS=$PASS FAIL=$FAIL ====="

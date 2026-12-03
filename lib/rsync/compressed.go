@@ -25,6 +25,56 @@ const (
 // 确保压缩后字节数 ≤ MAX_DATA_CNT
 const deflateBlockSize = 8192
 
+// parseCompressedMatchToken 解析 match token flag（token.c:recv_compressed_token_num），
+// 供 deflate / zstd / lz4 三种压缩路径共用。
+//
+// run 位的编码与 token 类型相关（C 源码的移位技巧）：
+//   - TOKEN_REL 类（0x80|r / 0xC0+r，r≤63）：run 位是 bit6（TOKENRUN_REL=0xC0）
+//   - LONG 类（0x20 / 0x21）：run 位是 bit0（TOKENRUN_LONG=0x21）
+//
+// 注意：gosync 曾用 (flag>>6)&1 统一判定，对 TOKENRUN_LONG（0x21，bit6=0）
+// 会漏检 run 导致流解析错位——本 helper 修正了这一点。
+// 返回 run 长度（0 表示单 token）。
+func parseCompressedMatchToken(flag byte, rxToken *int32,
+	readInt32 func() (int32, error), readByte2 func() (byte, byte, error)) (int32, error) {
+
+	isRel := flag&TOKEN_REL != 0
+	if isRel {
+		*rxToken += int32(flag & 0x3F)
+	} else {
+		v, err := readInt32()
+		if err != nil {
+			return 0, fmt.Errorf("read match token: %w", err)
+		}
+		*rxToken = v
+	}
+	runBit := false
+	if isRel {
+		runBit = flag&0x40 != 0
+	} else {
+		runBit = flag&0x01 != 0
+	}
+	if !runBit {
+		// 无 run：该 flag 表示恰好 1 个 match（块号 *rxToken）。
+		// 不能返回 0——否则调用方的 for 循环不 emit，导致漏块、文件变短。
+		return 1, nil
+	}
+	lo, hi, err := readByte2()
+	if err != nil {
+		return 0, fmt.Errorf("read match run: %w", err)
+	}
+	n := int32(lo) | int32(hi)<<8
+	if n <= 0 {
+		return 0, fmt.Errorf("invalid match run: %d", n)
+	}
+	// 官方文档语义（token.c）：run flag 先经 recv_compressed_token_num
+	// 返回 1 个 match（块号 *rxToken），再进入 r_running 状态由
+	// recv_compressed_token_run 额外返回 n 个（块号依次 +1）。
+	// 因此一个 run flag 共表示 n+1 个 match 块，调用方循环 emit 次数
+	// 必须是 n+1；只返回 n 会漏掉每段的第一个块，导致文件变短。
+	return n + 1, nil
+}
+
 // CompressedTokenWriter 写 rsync 压缩 token 流
 //
 // 协议（对应 token.c:send_deflated_token）：
@@ -230,7 +280,7 @@ func (cw *CompressedTokenWriter) Close() error {
 // Feed()，输出累积到共享缓冲，文件结束后 drain。
 type CompressedTokenReader struct {
 	raw     io.Reader
-	feedCh  chan []byte
+	src     *zstdFeedReader // 阻塞字节源：Feed 非阻塞追加，inflater 按需读
 	mu      sync.Mutex
 	outBuf  bytes.Buffer
 	inflErr error
@@ -255,7 +305,7 @@ func (cr *CompressedTokenReader) startStream() {
 	cr.outBuf.Reset()
 	cr.inflErr = nil
 	cr.mu.Unlock()
-	cr.feedCh = make(chan []byte)
+	cr.src = newZstdFeedReader()
 	cr.doneCh = make(chan struct{})
 	go cr.pump()
 	cr.started = true
@@ -264,8 +314,7 @@ func (cr *CompressedTokenReader) startStream() {
 // pump 驱动 raw deflate inflater，把解压输出累积到 outBuf
 func (cr *CompressedTokenReader) pump() {
 	defer close(cr.doneCh)
-	src := &chanByteSource{ch: cr.feedCh}
-	inf := flate.NewReader(src)
+	inf := flate.NewReader(cr.src)
 	defer inf.Close()
 	buf := make([]byte, 65536)
 	for {
@@ -296,9 +345,11 @@ func (cr *CompressedTokenReader) stopStream() {
 	}
 }
 
-// Feed 向 inflater 输入流追加一段字节（DEFLATED_DATA 块 / fake stored / sync 标记）
+// Feed 向 inflater 输入流追加一段字节（DEFLATED_DATA 块 / fake stored / sync 标记）。
+// 非阻塞：数据追加到阻塞字节源，inflater 按需读取（避免 delta 场景 feed
+// 大量 stored 块时因无缓冲 channel 死锁）。
 func (cr *CompressedTokenReader) Feed(b []byte) {
-	cr.feedCh <- b
+	cr.src.Feed(b)
 }
 
 // feedStored 把 data 以 fake stored deflate 块喂入 inflater（进入解压历史）。
@@ -320,7 +371,7 @@ func (cr *CompressedTokenReader) feedStored(data []byte) {
 // drainStream 关闭输入、等待 inflate 完毕并返回全部输出
 func (cr *CompressedTokenReader) drainStream() ([]byte, error) {
 	if cr.started {
-		close(cr.feedCh)
+		cr.src.Close()
 		cr.started = false
 		<-cr.doneCh
 	}
@@ -367,7 +418,7 @@ func (cr *CompressedTokenReader) ReadFileContents(raw io.Reader, basisData []byt
 	defer func() {
 		if cr.started {
 			// 错误路径：关闭输入让 pump 退出，避免 goroutine 泄漏
-			close(cr.feedCh)
+			cr.src.Close()
 			cr.started = false
 			<-cr.doneCh
 		}
@@ -405,12 +456,17 @@ func (cr *CompressedTokenReader) ReadFileContents(raw io.Reader, basisData []byt
 	}
 
 	rxToken := int32(0)
+	// pendingSync 标记 deflate 位流是否停在 sync flush 中断点（即刚收到过
+	// DEFLATED_DATA 块）。只有此时遇到 match/END 才需补 00 00 ff ff 对齐；
+	// C 端 recv_deflated_token 的 r_inflated 状态即此语义。若文件开头就是
+	// match（无前置 literal），补对齐会写入多余字节导致 "corrupt input"。
+	pendingSync := false
 	for {
 		flag, err := readByte()
 		if err != nil {
 			return nil, fmt.Errorf("read compressed flag: %w", err)
 		}
-		debugf("[DBG_CFLAG] flag=0x%02x\n", flag)
+		debugf("[DBG_CFLAG] flag=0x%02x pendingSync=%v\n", flag, pendingSync)
 
 		if (flag & 0xC0) == DEFLATED_DATA {
 			lo, err := readByte()
@@ -426,37 +482,33 @@ func (cr *CompressedTokenReader) ReadFileContents(raw io.Reader, basisData []byt
 				return nil, fmt.Errorf("read deflated data: %w", err)
 			}
 			cr.Feed(blk)
+			pendingSync = true
 			continue
 		}
 
-		// 非 DEFLATED_DATA：deflate 位流停在 sync flush 中断点，补回 4 字节对齐
-		cr.Feed([]byte{0x00, 0x00, 0xff, 0xff})
+		// 紧接 DEFLATED_DATA 的非数据 flag：补 4 字节完成中断的 sync flush。
+		// 连续 match（run）之间不补——stored 块本身字节对齐。
+		if pendingSync {
+			cr.Feed([]byte{0x00, 0x00, 0xff, 0xff})
+			pendingSync = false
+		}
 
 		if flag == END_FLAG {
 			break
 		}
 
-		// match token 编号（token.c:recv_compressed_token_num）
-		if flag&TOKEN_REL != 0 {
-			rxToken += int32(flag & 0x3F)
-		} else {
-			v, err := readInt32()
+		// match token 编号（token.c:recv_compressed_token_num，含 run 位修正）
+		readByte2 := func() (byte, byte, error) {
+			a, err := readByte()
 			if err != nil {
-				return nil, fmt.Errorf("read match token: %w", err)
+				return 0, 0, err
 			}
-			rxToken = v
+			b, err := readByte()
+			return a, b, err
 		}
-		nTokens := int32(1)
-		if (flag>>6)&1 != 0 {
-			lo, _ := readByte()
-			hi, err := readByte()
-			if err != nil {
-				return nil, fmt.Errorf("read match run: %w", err)
-			}
-			nTokens = int32(lo) | int32(hi)<<8
-			if nTokens <= 0 {
-				return nil, fmt.Errorf("invalid match run: %d", nTokens)
-			}
+		nTokens, err := parseCompressedMatchToken(flag, &rxToken, readInt32, readByte2)
+		if err != nil {
+			return nil, err
 		}
 		for i := int32(0); i < nTokens; i++ {
 			if err := emitMatch(rxToken); err != nil {

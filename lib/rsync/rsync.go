@@ -20,29 +20,33 @@ type RsyncOptions struct {
 	DryRun        bool
 	Compress      bool
 	CompressLevel int
-	Delete        bool
-	Partial       bool
-	PartialDir    string
-	Backup        bool
-	BackupDir     string
-	Suffix        string
-	Update        bool
-	UpdateLinks   bool
-	PlacementLog  string
-	Progress      bool
+	// ChecksumChoice / CompressChoice 显式算法选择（--checksum-choice /
+	// --compress-choice）；为空时走线上协商。
+	ChecksumChoice string
+	CompressChoice string
+	Delete         bool
+	Partial        bool
+	PartialDir     string
+	Backup         bool
+	BackupDir      string
+	Suffix         string
+	Update         bool
+	UpdateLinks    bool
+	PlacementLog   string
+	Progress       bool
 	// ProgressMode 由 --progress / --info=progress2 决定：
 	// PerFile（单文件实时行）、Total（全局全量进度行）、Off。
-	ProgressMode  ProgressMode
-	Checksum      bool
-	Stats         bool
-	Links         bool
-	Perms         bool
-	Owner         bool
-	Group         bool
-	Times         bool
-	Port          int
-	Source        []string
-	Destination   string
+	ProgressMode ProgressMode
+	Checksum     bool
+	Stats        bool
+	Links        bool
+	Perms        bool
+	Owner        bool
+	Group        bool
+	Times        bool
+	Port         int
+	Source       []string
+	Destination  string
 }
 
 type Rsync struct {

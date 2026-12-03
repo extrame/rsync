@@ -60,7 +60,22 @@ negotiation goes through negotiated strings).
 
 > A more fundamental root cause discovered while debugging "pull hangs" (deeper than the two features above): `FileListReader` unconditionally read the symlink target field, while the C sender writes it only with `-l/-a` (flist.c:829). A `-r` pull containing symlinks made the reader swallow subsequent bytes, misalign the file list parse, and deadlock. Fixed by gating on `preserve_links && S_ISLNK`, with `-r` skipping symlink persistence (matching upstream "skipping non-regular file" semantics) and the pull remote command explicitly adding `-l` when `-l` is given alone. Locked in by e2e `PULL-10` (`-r` skips / `-a` persists exactly).
 
-## 4. Next incremental alignment procedure
+## 4. Protocol alignment for v0.6 (negotiated algorithms)
+
+v0.6 is not a port of a single upstream commit; it implements the rsync 3.2+ negotiated-algorithm machinery by following the C source of the reference tree (`../c-rsync/`, 3.5.0dev, protocol behavior identical to 3.2.7 for these paths):
+
+| C source reference | gosync-side implementation | status |
+|---|---|---|
+| `compat.c:negotiate_the_strings` / `send_negotiate_str` / `read_vstring` | `lib/rsync/negotiate.go`: vstring exchange (all-send-then-all-read), `pickChoice` = first client name also in server list | ✅ verified against real rsync 3.2.7 |
+| `compat.c:setup_protocol` (`CF_VARINT_FLIST_FLAGS` / `CF_CHKSUM_SEED_FIX` from `client_info` 'v'/'C') | `lib/rsync/protocol.go`: `-e.Cv` remote command, compat-flag-driven negotiation + varint file-list xflags | ✅ verified |
+| `checksum.c:get_checksum2` / `parse_checksum_choice` / `csum_len_for_type` (CSUM_XXH64 / XXH3_64 / XXH3_128) | `lib/rsync/blocksum.go`: `ChecksumKind` abstraction, `strongChecksumFor` / `fileChecksumFor`, seed semantics + wire lengths (8/16) | ✅ verified (push/pull + delta, all 4 choices) |
+| `token.c:send_zstd_token` / `recv_zstd_token` (session-level `ZSTD_e_flush` stream) | `lib/rsync/zstd_token.go`: `ZstdTokenWriter` / session reader, per-block synchronous decode in token order | ✅ verified (push/pull + multi-file delta) |
+| `token.c:send_compressed_token` / `recv_compressed_token` (lz4, per-block independent) | `lib/rsync/lz4_token.go`: `Lz4TokenWriter` / `lz4ReadFile` | ✅ verified (push/pull + multi-file delta) |
+| `token.c:recv_compressed_token_num` / `recv_compressed_token_run` (run = n+1 matches) | `lib/rsync/compressed.go:parseCompressedMatchToken` returns `n+1` for run, `1` for single | ✅ verified (fixed delta short-file bug) |
+
+Baseline commit is unchanged: v0.6 added new protocol capability rather than porting commits newer than `df0bb4e`.
+
+## 5. Next incremental alignment procedure
 
 1. **Refresh the upstream repo**: `git -C /tmp/rsync-official fetch`; re-clone the mirror if the temp dir is gone.
 2. **List new commits**: `git log --date=short --pretty=format:"%h %ad %s" df0bb4e..HEAD`.

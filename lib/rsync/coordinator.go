@@ -29,6 +29,9 @@ type SyncCoordinator struct {
 	// --stats 线路字节计数（client push 侧）
 	wireOut *countingWriter
 	wireIn  *countingReader
+	// 显式算法选择（--checksum-choice / --compress-choice），Connect 前设置。
+	checksumChoice string
+	compressChoice string
 }
 
 func NewSyncCoordinator(sshConfig *SSHConfig) *SyncCoordinator {
@@ -45,6 +48,8 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 	sc.protocol.deleteMode = sc.deleteMode
 	sc.protocol.SetBackup(sc.backup, sc.backupDir, sc.suffix)
 	sc.protocol.SetPreserveMetadata(sc.preservePerms, sc.preserveUID, sc.preserveGID)
+	sc.protocol.SetChecksumChoice(sc.checksumChoice)
+	sc.protocol.SetCompressChoice(sc.compressChoice)
 	if err := sc.protocol.Connect(sc.sshConfig, remotePath, isSender); err != nil {
 		return err
 	}
@@ -64,6 +69,9 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 		sc.sender.proto = sc.protocol.Proto()
 		sc.sender.compatFlags = sc.protocol.CompatFlags()
 		sc.sender.checksumSeed = sc.protocol.ChecksumSeed()
+		sc.sender.SetChecksumParams(sc.protocol.ChecksumKind(),
+			sc.protocol.XferSumLen(), sc.protocol.ProperSeedOrder())
+		sc.sender.SetCompressCodec(sc.protocol.CompressName())
 		sc.sender.deleteMode = sc.deleteMode
 		sc.sender.SetArchive(sc.archive)
 		// 非 archive 模式下显式 -p/-o/-g 也要让 sender 发送对应元数据。
@@ -104,6 +112,12 @@ func (sc *SyncCoordinator) SetPreserveMetadata(perms, uid, gid bool) {
 	sc.preservePerms = perms
 	sc.preserveUID = uid
 	sc.preserveGID = gid
+}
+
+// SetAlgorithmChoices 设置显式校验和/压缩算法（须在 Connect 前调用）。
+func (sc *SyncCoordinator) SetAlgorithmChoices(checksum, compress string) {
+	sc.checksumChoice = checksum
+	sc.compressChoice = compress
 }
 
 func (sc *SyncCoordinator) Close() error {
@@ -200,8 +214,9 @@ func (sc *SyncCoordinator) SyncFile(localPath, remoteName string) error {
 // Sender.SendFiles() 产生偏差。
 //
 // 数据流（client sender push → server receiver）：
-//   server generator (fork in --server) → mplex → client sender (ReadNdx/ReadIflags/ReadBlockMetadata)
-//   client sender (ForwardToReceiver + SendTokens) → SSH stdin → server receiver
+//
+//	server generator (fork in --server) → mplex → client sender (ReadNdx/ReadIflags/ReadBlockMetadata)
+//	client sender (ForwardToReceiver + SendTokens) → SSH stdin → server receiver
 //
 // server 端的标准 rsync --server 二进制会 fork generator + receiver，
 // generator 通过 mplex 发 NDX+iflags+sum_head 给 client sender，

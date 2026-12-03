@@ -9,63 +9,66 @@ import (
 )
 
 type Options struct {
-	ShowHelp            bool
-	ShowVersion         bool
-	Verbose             int
-	Quiet               bool
-	Archive             bool
-	Recursive           bool
-	Relative            bool
-	Update              bool
-	UpdateLinks         bool
-	PlacementLog        string
-	Delete              bool
-	DryRun              bool
-	Compress            bool
-	Progress            bool
+	ShowHelp     bool
+	ShowVersion  bool
+	Verbose      int
+	Quiet        bool
+	Archive      bool
+	Recursive    bool
+	Relative     bool
+	Update       bool
+	UpdateLinks  bool
+	PlacementLog string
+	Delete       bool
+	DryRun       bool
+	Compress     bool
+	// --checksum-choice / --compress-choice 显式算法选择。
+	ChecksumChoice string
+	CompressChoice string
+	Progress       bool
 	// --info=... 细粒度信息开关；目前支持 progress2（全局全量进度行）
-	Info          string
-	InfoProgress2 bool
-	Partial             bool
-	PartialDir          string
-	WholeFile           bool
-	Checksum            bool
-	Inplace             bool
-	Backup              bool
-	BackupDir           string
-	Suffix              string
-	Links               bool
-	CopyLinks           bool
-	Perms               bool
-	Times               bool
-	Owner               bool
-	Group               bool
-	Devices             bool
-	Specials            bool
-	Existing            bool
-	IgnoreExisting      bool
-	MaxSize             string
-	MinSize             string
-	BwLimit             string
-	Timeout             int
-	Stats               bool
-	ItemizeChanges      bool
-	Rsh                 string
-	Port                int
-	PasswordFile        string
-	Exclude             []string
-	Include             []string
-	ExcludeFrom         []string
-	CvsExclude          bool
-	FilesFrom           string
-	From0               bool
-	Source              []string
-	Destination         string
+	Info           string
+	InfoProgress2  bool
+	Partial        bool
+	PartialDir     string
+	WholeFile      bool
+	Checksum       bool
+	Inplace        bool
+	Backup         bool
+	BackupDir      string
+	Suffix         string
+	Links          bool
+	CopyLinks      bool
+	Perms          bool
+	Times          bool
+	Owner          bool
+	Group          bool
+	Devices        bool
+	Specials       bool
+	Existing       bool
+	IgnoreExisting bool
+	MaxSize        string
+	MinSize        string
+	BwLimit        string
+	Timeout        int
+	Stats          bool
+	ItemizeChanges bool
+	Rsh            string
+	Port           int
+	PasswordFile   string
+	Exclude        []string
+	Include        []string
+	ExcludeFrom    []string
+	CvsExclude     bool
+	FilesFrom      string
+	From0          bool
+	Source         []string
+	Destination    string
 }
 
 type Parser struct {
-	cmd         *cobra.Command
-	options     *Options
+	cmd     *cobra.Command
+	options *Options
 }
 
 func NewParser(args []string) (*Parser, error) {
@@ -89,10 +92,10 @@ Core features:
   - Delta transfer with checksum matching
   - Compressed transmission (-z)
   - Archive mode (-a)`,
-		SilenceUsage:      true,
-		SilenceErrors:     true,
+		SilenceUsage:       true,
+		SilenceErrors:      true,
 		DisableFlagParsing: false,
-		Args:              cobra.MinimumNArgs(2),
+		Args:               cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			p.options.Source = args[:len(args)-1]
 			p.options.Destination = args[len(args)-1]
@@ -127,6 +130,8 @@ func (p *Parser) setupFlags() {
 	fs.StringVar(&p.options.PlacementLog, "placement-log", "", "log files that reached their final destination name to FILE")
 	fs.BoolVar(&p.options.Delete, "delete", false, "delete extraneous files")
 	fs.BoolVarP(&p.options.Compress, "compress", "z", false, "compress data")
+	fs.StringVar(&p.options.ChecksumChoice, "checksum-choice", "", "checksum algorithm (xxh128/xxh3/xxh64/md5); default: negotiate")
+	fs.StringVar(&p.options.CompressChoice, "compress-choice", "", "compression algorithm (zstd/lz4/zlib); default: negotiate")
 	fs.BoolVar(&p.options.WholeFile, "whole-file", false, "copy whole file")
 	fs.BoolVar(&p.options.Checksum, "checksum", false, "skip based on checksum")
 	fs.BoolVar(&p.options.Partial, "partial", false, "keep partial files")
@@ -250,6 +255,12 @@ func BuildArgv(options *Options, source []string, dest string) []string {
 	}
 	if options.Checksum {
 		argv = append(argv, "--checksum")
+	}
+	if options.ChecksumChoice != "" {
+		argv = append(argv, "--checksum-choice="+options.ChecksumChoice)
+	}
+	if options.CompressChoice != "" {
+		argv = append(argv, "--compress-choice="+options.CompressChoice)
 	}
 	if options.Inplace {
 		argv = append(argv, "--inplace")
