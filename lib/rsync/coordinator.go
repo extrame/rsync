@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/extrame/rsync/lib/filter"
 )
 
 type SyncCoordinator struct {
@@ -24,6 +26,8 @@ type SyncCoordinator struct {
 	preservePerms bool
 	preserveUID   bool
 	preserveGID   bool
+	// -H 硬链接保留（远端命令 + sender 分组编码）
+	preserveHardLinks bool
 	// 实时进度模式（--progress / --info=progress2），client push 侧传入
 	progressMode ProgressMode
 	// --stats 线路字节计数（client push 侧）
@@ -32,7 +36,16 @@ type SyncCoordinator struct {
 	// 显式算法选择（--checksum-choice / --compress-choice），Connect 前设置。
 	checksumChoice string
 	compressChoice string
+	// 过滤规则集与 --delete-excluded（push 本地过滤 + wire 发送）
+	filterRules    *filter.RuleSet
+	deleteExcluded bool
 }
+
+// SetFilterRules 注入过滤规则集（转发给 Sender）。
+func (sc *SyncCoordinator) SetFilterRules(rs *filter.RuleSet) { sc.filterRules = rs }
+
+// SetDeleteExcluded 设置 --delete-excluded（转发给 Sender）。
+func (sc *SyncCoordinator) SetDeleteExcluded(v bool) { sc.deleteExcluded = v }
 
 func NewSyncCoordinator(sshConfig *SSHConfig) *SyncCoordinator {
 	return &SyncCoordinator{
@@ -48,6 +61,7 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 	sc.protocol.deleteMode = sc.deleteMode
 	sc.protocol.SetBackup(sc.backup, sc.backupDir, sc.suffix)
 	sc.protocol.SetPreserveMetadata(sc.preservePerms, sc.preserveUID, sc.preserveGID)
+	sc.protocol.SetPreserveHardLinks(sc.preserveHardLinks)
 	sc.protocol.SetChecksumChoice(sc.checksumChoice)
 	sc.protocol.SetCompressChoice(sc.compressChoice)
 	if err := sc.protocol.Connect(sc.sshConfig, remotePath, isSender); err != nil {
@@ -74,6 +88,9 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 		sc.sender.SetCompressCodec(sc.protocol.CompressName())
 		sc.sender.deleteMode = sc.deleteMode
 		sc.sender.SetArchive(sc.archive)
+		sc.sender.SetFilterRules(sc.filterRules)
+		sc.sender.SetDeleteExcluded(sc.deleteExcluded)
+		sc.sender.SetPreserveHardLinks(sc.preserveHardLinks)
 		// 非 archive 模式下显式 -p/-o/-g 也要让 sender 发送对应元数据。
 		if !sc.archive {
 			sc.sender.SetPreserveUID(sc.preserveUID)
@@ -113,6 +130,9 @@ func (sc *SyncCoordinator) SetPreserveMetadata(perms, uid, gid bool) {
 	sc.preserveUID = uid
 	sc.preserveGID = gid
 }
+
+// SetPreserveHardLinks 设置 -H（须在 Connect 前调用）。
+func (sc *SyncCoordinator) SetPreserveHardLinks(v bool) { sc.preserveHardLinks = v }
 
 // SetAlgorithmChoices 设置显式校验和/压缩算法（须在 Connect 前调用）。
 func (sc *SyncCoordinator) SetAlgorithmChoices(checksum, compress string) {

@@ -2,6 +2,27 @@
 
 All notable changes to this project are documented here. Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] - 2026-12-04
+
+Filter rule engine (full exclude.c syntax) and hard link preservation.
+
+### Added
+
+- **Full filter rule engine** (`lib/filter`): a faithful port of upstream `exclude.c`. Rule prefixes `-`/`+` (both sides), `H`/`S` (sender-side only), `P`/`R` (receiver-side only), `!` (clear list) and long names (`exclude`/`include`/`hide`/`show`/`protect`/`risk`/`clear`), modifiers `/` (absolute anchor), `!` (negate), `r`/`s` (side), `p` (perishable), `C` (CVS default list). Matching semantics port `rule_matches`/`trailing_N_elements`: basename-only rules for slash-free patterns, trailing-element matching, `**`-suffix scanning, anchoring, directory-only rules, first-match-wins. `wildmatch.go` ports `dowild` (`*` does not cross `/`, `**` does, `?` never matches `/`, `[...]` classes with POSIX classes, `\` escapes, ABORT_TO_STARSTAR propagation).
+- `--exclude`, `--include`, `--exclude-from`, `--include-from`, `--filter` (`-f`), `--cvs-exclude` (`-C`) and `--delete-excluded` CLI options. Mixed filter flags preserve their command-line order (a pflag-arity-preserving pre-scan of the raw arguments, supporting `--name=value`, `--name value`, `-fvalue`, bundled short booleans and `--`).
+- Rules travel over the socket, not argv (matching upstream `send_rules`/`recv_filter_list`): push sends them before the file list when `--delete` is active, pull always sends them (the C sender unconditionally consumes the terminator). Elision follows upstream (`H`/`S`/`P`/`R` side rules and `--delete-excluded` interactions).
+- **Hard link preservation (`-H`)**: push groups files by `dev:ino` after sorting and encodes proto>=30 `XMIT_HLINKED`/`XMIT_HLINK_FIRST` entries (followers are abbreviated to `varint(group-leader ndx)`); pull parses the abbreviated entries (attributes copied from the leader) and materializes `os.Link` after the main loop. The remote receiver then links the whole group, exactly like upstream. Incremental updates re-link the whole group to the leader's new inode (verified to match real rsync 3.2.7).
+
+### Fixed
+
+- The `.` top-dir entry is now sent with `HlinkLeaderNdx = -1`; its zero value was previously misread as a hard-link follower reference, aborting the remote flist receive with `hard-link reference out of range: 0 (0)`.
+- The push NDX loop now consumes the optional `ITEM_BASIS_TYPE_FOLLOWS` (1-byte `fnamecmp_type`) and `ITEM_XNAME_FOLLOWS` (vstring) payloads after `iflags` (matching `sender.c:read_ndx_and_attrs`). Hard-link itemize always carries `ITEM_LOCAL_CHANGE|ITEM_XNAME_FOLLOWS`, so without consumption the NDX stream desynchronized (`ndx 8 out of range`).
+- The pull echo/response readers also consume `fnamecmp_type` and the xname vstring (`sender.c:write_ndx_and_attrs` forwards them on non-transfer echoes).
+
+### Compatibility
+
+- `test/e2e_ssh.sh` grows from 34 to 47 assertions: filter rules (push/pull `--exclude`, ordered `--filter` combinations, `--delete --exclude` protection, `--delete-excluded`) and hard links (`-H` push grouping + incremental re-grouping, `-H` pull local linking + incremental re-linking) are asserted against a real rsync 3.2.7 server, including remote/local inode identity checks.
+
 ## [0.6.0] - 2026-12-03
 
 Algorithm negotiation: zstd/lz4 compression and xxhash checksums, aligned with rsync 3.2+.

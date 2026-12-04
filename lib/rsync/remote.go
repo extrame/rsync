@@ -116,6 +116,9 @@ func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.S
 	coordinator.SetBackup(r.options.Backup, r.options.BackupDir, r.options.Suffix)
 	coordinator.SetPreserveMetadata(r.options.Perms, r.options.Owner, r.options.Group)
 	coordinator.SetAlgorithmChoices(r.options.ChecksumChoice, r.options.CompressChoice)
+	coordinator.SetFilterRules(r.options.FilterRules)
+	coordinator.SetDeleteExcluded(r.options.DeleteExcluded)
+	coordinator.SetPreserveHardLinks(r.options.HardLinks)
 	if r.options.Compress {
 		level := r.options.CompressLevel
 		if level <= 0 {
@@ -223,6 +226,8 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	proto.SetPreserveLinks(r.options.Links || r.options.Archive)
 	proto.SetChecksumChoice(r.options.ChecksumChoice)
 	proto.SetCompressChoice(r.options.CompressChoice)
+	// -H：远端 sender 据此在 flist 中发送 XMIT_HLINKED 条目（含缩写 follower）
+	proto.SetPreserveHardLinks(r.options.HardLinks)
 	if err := proto.Connect(sshConfig, remotePath, false); err != nil {
 		return fmt.Errorf("rsync protocol connection failed: %w", err)
 	}
@@ -245,6 +250,9 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	recv.SetPreservePerms(r.options.Perms)
 	recv.SetPreserveLinks(r.options.Links || r.options.Archive)
 	recv.SetDelete(r.options.Delete)
+	recv.SetDeleteExcluded(r.options.DeleteExcluded)
+	recv.SetFilterRules(r.options.FilterRules)
+	recv.SetPreserveHardLinks(r.options.HardLinks)
 	recv.SetPartial(r.options.Partial, r.options.PartialDir)
 	recv.SetBackup(newBackupMode(r.options.Backup, r.options.BackupDir, r.options.Suffix))
 	// 复刻官方 rsync 88610d3 / 30f649d

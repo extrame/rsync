@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+
+	"github.com/extrame/rsync/lib/filter"
 )
 
 type Options struct {
@@ -59,21 +61,31 @@ type Options struct {
 	Exclude        []string
 	Include        []string
 	ExcludeFrom    []string
+	IncludeFrom    []string
+	Filter         []string
 	CvsExclude     bool
+	DeleteExcluded bool
+	HardLinks      bool
 	FilesFrom      string
 	From0          bool
-	Source         []string
-	Destination    string
+	// FilterRules 是按命令行出现顺序构建的完整过滤规则集
+	//（--filter/--include/--exclude/... 交叉顺序保留），push 本地过滤、
+	// pull 线上发送与 delete 保护共用。运行时字段，不对应单个 flag。
+	FilterRules *filter.RuleSet
+	Source      []string
+	Destination string
 }
 
 type Parser struct {
 	cmd     *cobra.Command
 	options *Options
+	rawArgs []string
 }
 
 func NewParser(args []string) (*Parser, error) {
 	p := &Parser{
 		options: &Options{},
+		rawArgs: args,
 	}
 
 	p.cmd = &cobra.Command{
@@ -129,6 +141,8 @@ func (p *Parser) setupFlags() {
 	// 文件名的普通文件清单（每行一个相对路径），供监控进程做后处理。
 	fs.StringVar(&p.options.PlacementLog, "placement-log", "", "log files that reached their final destination name to FILE")
 	fs.BoolVar(&p.options.Delete, "delete", false, "delete extraneous files")
+	fs.BoolVar(&p.options.DeleteExcluded, "delete-excluded", false, "also delete excluded files on the receiving side")
+	fs.BoolVarP(&p.options.HardLinks, "hard-links", "H", false, "preserve hard links")
 	fs.BoolVarP(&p.options.Compress, "compress", "z", false, "compress data")
 	fs.StringVar(&p.options.ChecksumChoice, "checksum-choice", "", "checksum algorithm (xxh128/xxh3/xxh64/md5); default: negotiate")
 	fs.StringVar(&p.options.CompressChoice, "compress-choice", "", "compression algorithm (zstd/lz4/zlib); default: negotiate")
@@ -162,13 +176,22 @@ func (p *Parser) setupFlags() {
 	fs.StringArrayVar(&p.options.Exclude, "exclude", nil, "exclude pattern")
 	fs.StringArrayVar(&p.options.Include, "include", nil, "include pattern")
 	fs.StringArrayVar(&p.options.ExcludeFrom, "exclude-from", nil, "exclude from file")
-	fs.BoolVar(&p.options.CvsExclude, "cvs-exclude", false, "CVS exclude")
+	fs.StringArrayVar(&p.options.IncludeFrom, "include-from", nil, "include from file")
+	fs.StringArrayVarP(&p.options.Filter, "filter", "f", nil, "add a filter rule (rsync filter syntax)")
+	fs.BoolVarP(&p.options.CvsExclude, "cvs-exclude", "C", false, "CVS exclude")
 	fs.StringVar(&p.options.FilesFrom, "files-from", "", "files from file")
 	fs.BoolVar(&p.options.From0, "from0", false, "null-terminated filenames")
 }
 
 func (p *Parser) Parse() (*Options, error) {
 	if err := p.cmd.Execute(); err != nil {
+		return nil, err
+	}
+
+	// 过滤规则必须按命令行出现顺序构建（--include/--exclude/--filter 的
+	// 交叉顺序决定语义）。cobra/pflag 不保留跨 flag 顺序，这里用 pflag
+	// 自身的 arity 信息预扫原始 argv 重建顺序。
+	if err := p.buildFilterRules(); err != nil {
 		return nil, err
 	}
 
@@ -317,15 +340,10 @@ func BuildArgv(options *Options, source []string, dest string) []string {
 		argv = append(argv, "--specials")
 	}
 
-	for _, pattern := range options.Exclude {
-		argv = append(argv, "--exclude="+pattern)
-	}
-	for _, pattern := range options.Include {
-		argv = append(argv, "--include="+pattern)
-	}
-	for _, file := range options.ExcludeFrom {
-		argv = append(argv, "--exclude-from="+file)
-	}
+	// filter 规则不经 argv 转发：官方 rsync 的 server_options 不携带
+	// --exclude/--include/--filter，规则由客户端通过 socket 在 file list
+	// 之前发送（exclude.c:send_filter_list → recv_filter_list）。
+	// --cvs-exclude 例外：官方转发 'C' 短项，由远端自行展开 CVS 列表。
 	if options.CvsExclude {
 		argv = append(argv, "--cvs-exclude")
 	}
@@ -364,4 +382,175 @@ func ContainsRemotePath(paths []string) bool {
 func FileExists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
+}
+
+// filterFlagKinds 标记 filter 相关 flag 的种类，用于按出现顺序重建规则。
+type filterFlagKind int
+
+const (
+	ffNone filterFlagKind = iota
+	ffFilter
+	ffInclude
+	ffExclude
+	ffIncludeFrom
+	ffExcludeFrom
+	ffCvsExclude
+)
+
+func filterKindForLong(name string) filterFlagKind {
+	switch name {
+	case "filter":
+		return ffFilter
+	case "include":
+		return ffInclude
+	case "exclude":
+		return ffExclude
+	case "include-from":
+		return ffIncludeFrom
+	case "exclude-from":
+		return ffExcludeFrom
+	case "cvs-exclude":
+		return ffCvsExclude
+	}
+	return ffNone
+}
+
+func filterKindForShort(sh string) filterFlagKind {
+	switch sh {
+	case "f":
+		return ffFilter
+	case "C":
+		return ffCvsExclude
+	}
+	return ffNone
+}
+
+// buildFilterRules 按命令行出现顺序构建过滤规则集。预扫逻辑与 pflag 的
+// 解析规则一致：--name=value / --name value / -fvalue / -f value /
+// 短选项捆绑（布尔短项可连写，取值短项截断捆绑）、"--" 后全是位置参数。
+func (p *Parser) buildFilterRules() error {
+	fs := p.cmd.Flags()
+	rs := filter.NewRuleSet()
+	found := false
+
+	addRule := func(kind filterFlagKind, value string) error {
+		found = true
+		switch kind {
+		case ffFilter:
+			return rs.AddRule(value, filter.ParseFull)
+		case ffInclude:
+			return rs.AddRule(value, filter.ParseOldInclude)
+		case ffExclude:
+			return rs.AddRule(value, filter.ParseOldExclude)
+		case ffCvsExclude:
+			rs.AddCVSIgnore()
+			return nil
+		}
+		return nil
+	}
+	addFrom := func(kind filterFlagKind, file string) error {
+		found = true
+		mode := filter.ParseOldExclude
+		if kind == ffIncludeFrom {
+			mode = filter.ParseOldInclude
+		}
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return fmt.Errorf("failed to open %s: %w", file, err)
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimRight(line, "\r")
+			if line == "" {
+				continue
+			}
+			if err := rs.AddRule(line, mode); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	args := p.rawArgs
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break // "--" 之后全是位置参数
+		}
+		if strings.HasPrefix(a, "--") {
+			name := a[2:]
+			value := ""
+			hasValue := false
+			if eq := strings.IndexByte(name, '='); eq >= 0 {
+				value, hasValue = name[eq+1:], true
+				name = name[:eq]
+			}
+			kind := filterKindForLong(name)
+			f := fs.Lookup(name)
+			if f == nil {
+				continue // 未知 flag 交给 cobra 报错
+			}
+			takesValue := f.NoOptDefVal == ""
+			if takesValue && !hasValue {
+				if i+1 >= len(args) {
+					break
+				}
+				i++
+				value = args[i]
+			} else if !takesValue && !hasValue {
+				value = ""
+			}
+			switch kind {
+			case ffFilter, ffInclude, ffExclude:
+				if err := addRule(kind, value); err != nil {
+					return err
+				}
+			case ffIncludeFrom, ffExcludeFrom:
+				if err := addFrom(kind, value); err != nil {
+					return err
+				}
+			case ffCvsExclude:
+				if err := addRule(kind, ""); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 && a != "-" {
+			// 短选项捆绑：布尔短项可连写；取值短项吃掉捆绑剩余或下一参数。
+			for j := 1; j < len(a); j++ {
+				sh := string(a[j])
+				kind := filterKindForShort(sh)
+				f := fs.ShorthandLookup(sh)
+				if f == nil {
+					break
+				}
+				if f.NoOptDefVal == "" { // 取值短项
+					var value string
+					if j+1 < len(a) {
+						value = a[j+1:]
+					} else if i+1 < len(args) {
+						i++
+						value = args[i]
+					}
+					if kind == ffFilter {
+						if err := addRule(kind, value); err != nil {
+							return err
+						}
+					}
+					break // 取值短项终止捆绑
+				}
+				if kind == ffCvsExclude {
+					if err := addRule(kind, ""); err != nil {
+						return err
+					}
+				}
+			}
+			continue
+		}
+		// 位置参数：记录但继续（pflag 允许 flag 与位置参数交错）。
+	}
+	if found {
+		p.options.FilterRules = rs
+	}
+	return nil
 }

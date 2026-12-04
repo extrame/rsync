@@ -80,6 +80,7 @@ type Protocol struct {
 	preserveUID       bool
 	preserveGID       bool
 	preserveLinks     bool
+	preserveHardLinks bool
 }
 
 func NewProtocol() *Protocol {
@@ -98,6 +99,10 @@ func (p *Protocol) SetBackup(enabled bool, dir, suffix string) {
 // SetPreserveLinks 设置 -l（符号链接）选项。pull 时远端 sender 据此
 // 在 file entry 内写链接目标，必须与本地 FileListReader 的 preserveLinks 一致。
 func (p *Protocol) SetPreserveLinks(v bool) { p.preserveLinks = v }
+
+// SetPreserveHardLinks 设置 -H（硬链接）选项。双方必须一致：远端据此在
+// flist 中发送 XMIT_HLINKED 条目（pull）/执行硬链接落盘（push）。
+func (p *Protocol) SetPreserveHardLinks(v bool) { p.preserveHardLinks = v }
 
 // shellQuote 用单引号包裹参数供远端 shell 解析，防止 ~ 被展开、
 // 空格被拆词。内部的单引号按 POSIX 惯例转义为 '\”。
@@ -250,6 +255,10 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		if p.compress {
 			opts += "z"
 		}
+		// -H：远端 receiver 据此对 XMIT_HLINKED 条目执行硬链接落盘
+		if p.preserveHardLinks {
+			opts += "H"
+		}
 		// --delete 作为独立长参数传递（不是短选项字符）
 		// 参考 options.c:2824-2846，仅 am_sender 时追加
 		deleteArg := ""
@@ -310,6 +319,10 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		}
 		if p.compress {
 			opts += "z"
+		}
+		// -H：远端 sender 据此在 flist 中发送 XMIT_HLINKED 条目
+		if p.preserveHardLinks {
+			opts += "H"
 		}
 		choiceArg := ""
 		if p.checksumChoiceOpt != "" {

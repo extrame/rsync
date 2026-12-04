@@ -5,11 +5,15 @@
 # 覆盖场景：
 #   push: 基础 / 嵌套目录 / 大文件 / 空文件 / 空目录 / 排序敏感目录名 /
 #         增量同步 / delta 更新 / --delete / -z 压缩 / mtime 保留 /
-#         -p/-o/-g 元数据落盘（chmod/chown）/ --backup 默认 ~ 后缀
+#         -p/-o/-g 元数据落盘（chmod/chown）/ --backup 默认 ~ 后缀 /
+#         --filter/--exclude 保序过滤 / --delete --exclude 保护 / --delete-excluded /
+#         -H 硬链接首同步 + 增量重链
 #   pull: 基础 / 嵌套目录 / 大文件 / 排序敏感目录名 / 增量同步 / -z 压缩 /
 #         空目录 / mtime 保留 / --delete (删除多余文件/目录/符号链接) /
 #         -p/-o/-g 元数据落盘（chmod；chown 非 root best-effort） /
-#         --backup ~ 后缀 / --backup-dir + --delete（删除项进备份目录）
+#         --backup ~ 后缀 / --backup-dir + --delete（删除项进备份目录） /
+#         --exclude（socket 规则）/ --delete --exclude 本地保护 /
+#         -H 硬链接落地 + 增量重链
 #
 # 用法:
 #   ./e2e_ssh.sh            # 使用 test/.e2e_target.sh（本地私有配置，不入库）
@@ -387,6 +391,136 @@ log "ALGO-3: 压缩 delta 生效（默认协商 + --stats Matched data > 0）"
 head -c 100000 /dev/urandom >> /tmp/gosync_e2e_local_$$/src2/aaa_dir/big.bin
 algo3_stats=$("$BIN" -r -z --stats /tmp/gosync_e2e_local_$$/src2/ "$RUSER@$HOST:$REMOTE_BASE/push2/" 2>&1)
 check_delta "ALGO-3 compressed delta" "$algo3_stats"
+
+# =============================================================================
+# v0.7: 完整过滤规则引擎（filter syntax，socket 传输 + 本地过滤 + delete 保护）
+# -----------------------------------------------------------------------------
+log "FL-1: push --exclude"
+flsrc=/tmp/gosync_e2e_local_$$/flsrc
+rm -rf "$flsrc"; mkdir -p "$flsrc/sub"
+printf 'keep me\n'     > "$flsrc/keep.txt"
+printf 'log data\n'    > "$flsrc/a.log"
+printf 'log sub\n'     > "$flsrc/sub/b.log"
+printf 'sub content\n' > "$flsrc/sub/c.txt"
+remote "rm -rf $REMOTE_BASE/fl1 && mkdir -p $REMOTE_BASE/fl1"
+"$BIN" -r --exclude='*.log' "$flsrc/" "$RUSER@$HOST:$REMOTE_BASE/fl1/" >/dev/null 2>&1 \
+  || bad "FL-1 (gorsync 退出失败)"
+remote "test -f $REMOTE_BASE/fl1/keep.txt && test -f $REMOTE_BASE/fl1/sub/c.txt && test ! -e $REMOTE_BASE/fl1/a.log && test ! -e $REMOTE_BASE/fl1/sub/b.log" \
+  && ok "FL-1 push --exclude (keep.txt/c.txt 在, a.log/b.log 排除)" || bad "FL-1 远端文件集不符"
+
+# -----------------------------------------------------------------------------
+log "FL-2: push --filter 保序组合（include 必须先于 exclude 命中）"
+remote "rm -rf $REMOTE_BASE/fl2 && mkdir -p $REMOTE_BASE/fl2"
+"$BIN" -r --filter='- *.log' --filter='+ sub/' --filter='- /*' "$flsrc/" "$RUSER@$HOST:$REMOTE_BASE/fl2/" >/dev/null 2>&1 \
+  || bad "FL-2 (gorsync 退出失败)"
+remote "test -f $REMOTE_BASE/fl2/sub/c.txt && test ! -e $REMOTE_BASE/fl2/sub/b.log && test ! -e $REMOTE_BASE/fl2/keep.txt && test ! -e $REMOTE_BASE/fl2/a.log" \
+  && ok "FL-2 --filter 保序（- *.log 首中排除 b.log，- /* 排除顶层其余）" || bad "FL-2 远端文件集不符"
+
+# -----------------------------------------------------------------------------
+log "FL-3: pull --exclude（socket 规则路径）"
+remote "rm -rf $REMOTE_BASE/fl3"
+"$BIN" -r "$flsrc/" "$RUSER@$HOST:$REMOTE_BASE/fl3/" >/dev/null 2>&1 \
+  || bad "FL-3 预备 push 失败"
+rm -rf /tmp/gosync_e2e_local_$$/fl3_out
+"$BIN" -r --exclude='*.log' "$RUSER@$HOST:$REMOTE_BASE/fl3/" /tmp/gosync_e2e_local_$$/fl3_out/ >/dev/null 2>&1 \
+  || bad "FL-3 (gorsync 退出失败)"
+[ -f /tmp/gosync_e2e_local_$$/fl3_out/keep.txt ] && [ -f /tmp/gosync_e2e_local_$$/fl3_out/sub/c.txt ] \
+  && [ ! -e /tmp/gosync_e2e_local_$$/fl3_out/a.log ] && [ ! -e /tmp/gosync_e2e_local_$$/fl3_out/sub/b.log ] \
+  && ok "FL-3 pull --exclude（本地 a.log/b.log 未落地）" || bad "FL-3 本地文件集不符"
+
+# -----------------------------------------------------------------------------
+log "FL-4: push --delete --exclude（排除项在远端受保护不被删）"
+# 远端先放一个将被排除的杂项文件；本地无此文件；--delete --exclude 应保留它
+remote "echo stray > $REMOTE_BASE/fl1/stray.log"
+"$BIN" -r --delete --exclude='*.log' "$flsrc/" "$RUSER@$HOST:$REMOTE_BASE/fl1/" >/dev/null 2>&1 \
+  || bad "FL-4 (gorsync 退出失败)"
+remote "test -f $REMOTE_BASE/fl1/stray.log" \
+  && ok "FL-4 --delete --exclude (stray.log 受保护)" || bad "FL-4 stray.log 被误删"
+
+# -----------------------------------------------------------------------------
+log "FL-5: push --delete-excluded（排除项一并删除）"
+"$BIN" -r --delete --delete-excluded --exclude='*.log' "$flsrc/" "$RUSER@$HOST:$REMOTE_BASE/fl1/" >/dev/null 2>&1 \
+  || bad "FL-5 (gorsync 退出失败)"
+remote "test ! -e $REMOTE_BASE/fl1/stray.log && test ! -e $REMOTE_BASE/fl1/a.log && test -f $REMOTE_BASE/fl1/keep.txt" \
+  && ok "FL-5 --delete-excluded (stray.log/a.log 已删, keep.txt 保留)" || bad "FL-5 远端状态不符"
+
+# -----------------------------------------------------------------------------
+log "FL-6: pull --delete --exclude（本地排除项受保护不被删）"
+# 本地先造一个排除名文件；远端没有；pull --delete --exclude 应保留它
+mkdir -p /tmp/gosync_e2e_local_$$/fl3_out
+echo local-extra > /tmp/gosync_e2e_local_$$/fl3_out/local_extra.log
+"$BIN" -r --delete --exclude='*.log' "$RUSER@$HOST:$REMOTE_BASE/fl3/" /tmp/gosync_e2e_local_$$/fl3_out/ >/dev/null 2>&1 \
+  || bad "FL-6 (gorsync 退出失败)"
+[ -f /tmp/gosync_e2e_local_$$/fl3_out/local_extra.log ] \
+  && ok "FL-6 pull --delete --exclude (local_extra.log 受保护)" || bad "FL-6 local_extra.log 被误删"
+
+# =============================================================================
+# v0.7: 硬链接（-H，proto>=30 XMIT_HLINKED/HLINK_FIRST 缩写条目）
+# -----------------------------------------------------------------------------
+remote_inode_group() { # $1=远端文件1 $2=文件2 $3=文件3 → 三者同 inode 且 nlink>=3 时输出 inode
+  remote "stat -c '%i %h' $1 $2 $3" | awk 'NR==1{i=$1;n=$2;next} $1!=i{exit} $2>n{n=$2} END{if(n>=3)print i}'
+}
+
+log "HL-1: push -H 首同步（硬链接组远端归组）"
+hlsrc=/tmp/gosync_e2e_local_$$/hlsrc
+rm -rf "$hlsrc"; mkdir -p "$hlsrc"
+printf 'hard linked payload\n' > "$hlsrc/a.txt"
+printf 'plain file\n'          > "$hlsrc/b.txt"
+ln "$hlsrc/a.txt" "$hlsrc/c.txt"
+ln "$hlsrc/a.txt" "$hlsrc/d.txt"
+remote "rm -rf $REMOTE_BASE/hl1 && mkdir -p $REMOTE_BASE/hl1"
+"$BIN" -a -H "$hlsrc/" "$RUSER@$HOST:$REMOTE_BASE/hl1/" >/dev/null 2>&1 \
+  || bad "HL-1 (gorsync 退出失败)"
+hl_inode="$(remote_inode_group $REMOTE_BASE/hl1/a.txt $REMOTE_BASE/hl1/c.txt $REMOTE_BASE/hl1/d.txt)"
+if [ -n "$hl_inode" ]; then
+  ok "HL-1 push -H (a/c/d 同 inode=$hl_inode, nlink>=3)"
+else
+  bad "HL-1 远端硬链接组未归组"
+fi
+remote "md5sum $REMOTE_BASE/hl1/a.txt $REMOTE_BASE/hl1/c.txt $REMOTE_BASE/hl1/d.txt | awk '{print \$1}' | sort -u | wc -l | grep -q '^1$'" \
+  && ok "HL-1 三个文件内容一致" || bad "HL-1 内容不一致"
+
+# -----------------------------------------------------------------------------
+log "HL-2: push -H 增量更新（整组重链到新 inode，对齐官方 3.2.7 行为）"
+printf 'hard linked payload v2\n' > "$hlsrc/a.txt"
+"$BIN" -a -H "$hlsrc/" "$RUSER@$HOST:$REMOTE_BASE/hl1/" >/dev/null 2>&1 \
+  || bad "HL-2 (gorsync 退出失败)"
+hl_inode2="$(remote_inode_group $REMOTE_BASE/hl1/a.txt $REMOTE_BASE/hl1/c.txt $REMOTE_BASE/hl1/d.txt)"
+if [ -n "$hl_inode2" ]; then
+  ok "HL-2 push -H 更新后整组重链 (inode=$hl_inode2)"
+else
+  bad "HL-2 更新后硬链接组未归组"
+fi
+remote "grep -q 'v2' $REMOTE_BASE/hl1/d.txt" \
+  && ok "HL-2 follower 内容跟随更新" || bad "HL-2 follower 内容未更新"
+
+# -----------------------------------------------------------------------------
+log "HL-3: pull -H（本地落地为硬链接）"
+rm -rf /tmp/gosync_e2e_local_$$/hl_out
+"$BIN" -a -H "$RUSER@$HOST:$REMOTE_BASE/hl1/" /tmp/gosync_e2e_local_$$/hl_out/ >/dev/null 2>&1 \
+  || bad "HL-3 (gorsync 退出失败)"
+hl_local_inodes="$(stat -f '%i' /tmp/gosync_e2e_local_$$/hl_out/a.txt /tmp/gosync_e2e_local_$$/hl_out/c.txt /tmp/gosync_e2e_local_$$/hl_out/d.txt 2>/dev/null | sort -u | wc -l | tr -d ' ')"
+hl_local_nlink="$(stat -f '%l' /tmp/gosync_e2e_local_$$/hl_out/a.txt 2>/dev/null)"
+if [ "$hl_local_inodes" = "1" ] && [ "$hl_local_nlink" -ge 3 ] 2>/dev/null; then
+  ok "HL-3 pull -H (本地同 inode, nlink=$hl_local_nlink)"
+else
+  bad "HL-3 本地硬链接未落地 (distinct_inodes=$hl_local_inodes nlink=$hl_local_nlink)"
+fi
+
+# -----------------------------------------------------------------------------
+log "HL-4: pull -H 增量（leader 重传后 follower 重新归组）"
+remote "echo 'hard linked payload v3' > $REMOTE_BASE/hl1/a.txt"
+"$BIN" -a -H "$RUSER@$HOST:$REMOTE_BASE/hl1/" /tmp/gosync_e2e_local_$$/hl_out/ >/dev/null 2>&1 \
+  || bad "HL-4 (gorsync 退出失败)"
+hl_local_inodes2="$(stat -f '%i' /tmp/gosync_e2e_local_$$/hl_out/a.txt /tmp/gosync_e2e_local_$$/hl_out/c.txt /tmp/gosync_e2e_local_$$/hl_out/d.txt 2>/dev/null | sort -u | wc -l | tr -d ' ')"
+hl_local_nlink2="$(stat -f '%l' /tmp/gosync_e2e_local_$$/hl_out/a.txt 2>/dev/null)"
+if [ "$hl_local_inodes2" = "1" ] && [ "$hl_local_nlink2" -ge 3 ] 2>/dev/null; then
+  ok "HL-4 pull -H 增量重链 (nlink=$hl_local_nlink2)"
+else
+  bad "HL-4 增量后硬链接未归组 (distinct_inodes=$hl_local_inodes2 nlink=$hl_local_nlink2)"
+fi
+grep -q 'v3' /tmp/gosync_e2e_local_$$/hl_out/d.txt \
+  && ok "HL-4 follower 内容跟随更新" || bad "HL-4 follower 内容未更新"
 
 # =============================================================================
 echo ""

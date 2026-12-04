@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	version         = "0.6.0"
+	version         = "0.7.0"
 	protocolVersion = 32
 )
 
@@ -68,6 +68,9 @@ func run(args []string) error {
 		CompressLevel:  6,
 		ChecksumChoice: options.ChecksumChoice,
 		CompressChoice: options.CompressChoice,
+		FilterRules:    options.FilterRules,
+		DeleteExcluded: options.DeleteExcluded,
+		HardLinks:      options.HardLinks,
 		DryRun:         options.DryRun,
 		Delete:         options.Delete,
 		Partial:        options.Partial,

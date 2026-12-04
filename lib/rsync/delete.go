@@ -67,6 +67,18 @@ func (r *Receiver) deleteExtraneous(entries []FileEntry) error {
 		if rel == "." {
 			return nil // 传输根目录本身永不删除
 		}
+		// 过滤规则保护（receiver 视角）：被排除的条目不删除；
+		// 排除的目录整棵剪枝（其子项也不收集，从而一并受保护）。
+		// sender-side 专属规则（H/S）在此不生效（sideApplicable(false)）。
+		if r.filterRules != nil && len(r.filterRules.Rules()) > 0 {
+			switch r.filterRules.Check(rel, d.IsDir(), false) {
+			case -1:
+				if d.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
+		}
 		info, err := d.Info()
 		if err != nil {
 			return err

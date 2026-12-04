@@ -31,7 +31,7 @@ make
 
 The project is under active development. The core protocol stack has passed end-to-end testing against a real rsync 3.2.7 server (SSH mode): both push and pull, incremental delta transfer, compression, `--delete`, symlinks, mtime, and permission/ownership persistence (`-p/-o/-g`) all work. Functionality is still incomplete — not recommended for production.
 
-`test/e2e_ssh.sh` passes 34/34 scenarios against a real rsync 3.2.7 server (see "Testing" below).
+`test/e2e_ssh.sh` passes 47/47 scenarios against a real rsync 3.2.7 server (see "Testing" below).
 
 ## Implemented features
 
@@ -58,6 +58,7 @@ The project is under active development. The core protocol stack has passed end-
 - ✅ Local file synchronization
 - ✅ SSH remote sync (both push local→remote and pull remote→local)
 - ✅ Symlink preservation (`-l` / `-a`, push and pull; link targets transferred per protocol)
+- ✅ Hard link preservation (`-H` / `-a` includes `-H`): grouped by `dev:ino` and encoded with the proto>=30 `XMIT_HLINKED`/`XMIT_HLINK_FIRST` abbreviated entries; verified against real rsync 3.2.7 in both directions (push groups followers on the remote; pull links them locally; incremental updates re-link the whole group to the new inode, matching upstream behavior)
 - ✅ Go sender ↔ rsync 3.x server (SSH mode, with `--delete` and mtime preservation)
 - ✅ rsync 3.x server → Go receiver (SSH pull, with incremental delta and `-z` compression)
 
@@ -80,13 +81,13 @@ The project is under active development. The core protocol stack has passed end-
 - ✅ `--info=progress2` global progress (single line refreshed for all files: cumulative bytes/percent/rate/`(xfr#, to-chk)`; skipped files excluded from totals, matching upstream rsync 1915782; one final line on non-TTY)
 - ✅ `--stats` transfer statistics (push/pull; `Number of files` bucketed by type, `Matched data` reflecting actual delta hit bytes)
 - ✅ `--checksum-choice=NAME` / `--compress-choice=NAME` explicit algorithm selection (default: negotiate with server)
+- ✅ Full filter rule engine (`--exclude`, `--include`, `--exclude-from`, `--include-from`, `--filter`/`-f`, `--cvs-exclude`/`-C`, `--delete-excluded`): a faithful port of `exclude.c` rule parsing/matching (`-`/`+`/`H`/`S`/`P`/`R`/`!` prefixes with `/`, `!`, `r`, `s`, `p`, `C` modifiers), the `wildmatch` glob engine (`*` does not cross `/`, `**` does, `[...]` classes, `\` escapes), and first-match-wins semantics. Rules keep their command-line order across mixed flags, are transmitted over the socket (not argv) exactly like upstream, and protect/delete per rule with `--delete` / `--delete-excluded` in both directions.
 - ✅ Transfer report (upstream rsync style per-file line by default: `1.43M 100% 339.02kB/s 0:00:04 (xfr#1, to-chk=3/5)`)
 
 ## Not implemented
 
 ### Protocol layer
 - ❌ Batch mode
-- ❌ Hard link preservation
 - ❌ ACL support
 - ❌ xattr (extended attribute) support
 - ⚠️ Incremental recursion (inc_recurse): protocol field is parsed, but the incremental file-list mode is not enabled
@@ -103,10 +104,10 @@ The project is under active development. The core protocol stack has passed end-
 - ❌ `--append` / `--append-verify` (resumable transfer without re-sending matched ranges)
 
 ### Advanced options
-- ❌ Full include/exclude rule syntax (filter rules)
 - ❌ In-place updates (`--inplace`)
 - ❌ `--copy-links` / `--safe-links` and other link-policy options
 - ❌ Device and special file support
+- ❌ Merge-file filter rules (`.` / `:` / merge modifiers); `.cvsignore` files are read only via `--cvs-exclude`'s built-in default list
 
 ### `--delete` notes
 
@@ -115,7 +116,7 @@ The project is under active development. The core protocol stack has passed end-
 - **push** (local→remote): deletion is performed by the remote `rsync --server` process. The protocol layer sends the `--delete` option, the filter list terminator, the `XMIT_TOP_DIR` flag on directory entries, and consumes the trailing `NDX_DEL_STATS`.
 - **pull** (remote→local): deletion is performed by the local receiver. [receiver.go](lib/rsync/receiver.go) compares the local tree against the received file list and removes local files/directories/symlinks that are absent from the list (mirroring the C generator's delete pass with delete-before semantics), then reports counts via `NDX_DEL_STATS(-3)` + 5 varints; the teardown handshake consumes the forwarded del_stats correctly.
 
-> Note: the native server mode ([server.go](lib/rsync/server.go), i.e. a real rsync client pushing into a Go server) does not yet implement receiver-side deletion; the daily SSH push/pull paths are fully supported. Filter rules (exclude/include) are not implemented yet, so deletion is not rule-filtered.
+> Note: the native server mode ([server.go](lib/rsync/server.go), i.e. a real rsync client pushing into a Go server) does not yet implement receiver-side deletion; the daily SSH push/pull paths are fully supported. Filter rules are applied to deletion (local tree walk) on both directions, and hard links are not yet linked in native server mode.
 
 ## Project layout
 
@@ -194,11 +195,11 @@ go test ./lib/rsync/... -v -run TestCompressed
 
 ### End-to-end tests against a real rsync
 
-`test/e2e_ssh.sh` connects to an SSH host running rsync 3.2.7 (the target is read from the script's top-level `HOST` / `PORT` / `USER` environment variables or built-in defaults — substitute your own server), covering push/pull, incremental delta, compression, `--delete` (both directions), symlinks (push preservation + pull `-r` skip / `-a` persistence), mtime, `-p/-o/-g` metadata persistence, `--backup` (including `--backup-dir` + `--delete`), dry-run, and v0.6 algorithm negotiation (explicit `--checksum-choice` / `--compress-choice` plus a compressed-delta assertion) — 34 assertions total, verified with md5 checksums:
+`test/e2e_ssh.sh` connects to an SSH host running rsync 3.2.7 (the target is read from the script's top-level `HOST` / `PORT` / `USER` environment variables or built-in defaults — substitute your own server), covering push/pull, incremental delta, compression, `--delete` (both directions), symlinks (push preservation + pull `-r` skip / `-a` persistence), mtime, `-p/-o/-g` metadata persistence, `--backup` (including `--backup-dir` + `--delete`), dry-run, v0.6 algorithm negotiation (explicit `--checksum-choice` / `--compress-choice` plus a compressed-delta assertion), v0.7 filter rules (push/pull `--exclude`, ordered `--filter` combinations, `--delete --exclude` protection, `--delete-excluded`) and v0.7 hard links (`-H` push grouping + incremental re-grouping, `-H` pull local linking + incremental re-linking) — 47 assertions total, verified with md5 checksums and remote/local inode comparison:
 
 ```bash
 ./test/e2e_ssh.sh
-# Latest run: PASS=34 FAIL=0
+# Latest run: PASS=47 FAIL=0
 ```
 
 The test target is read from `test/.e2e_target.sh` (local private config, not committed; e.g. `HOST=1.2.3.4 PORT=22 RUSER=root`), and can be overridden with the `HOST` / `PORT` / `USER` environment variables.
@@ -240,6 +241,7 @@ Contributions are welcome! Please make sure existing tests pass and add test cas
 5. **v0.4.1** ✅ — `--stats` transfer statistics + **fixed bidirectional delta degrading to full transfer** (block strong-sum seed order mismatched the peer; Matched data was always 0 and incremental transfers always sent everything)
 6. **v0.5** ✅ — transfer reliability: `--partial` / `--partial-dir`, pull `--delete` auto-creates the destination directory, fixed a basis-out-of-range panic in the pull signature generator (silent transfer loss when the basis file was smaller than the remote file), and e2e delta-effectiveness assertions (`Matched data > 0` on both push and pull)
 7. **v0.6** ✅ — algorithm negotiation (zstd/lz4/zlib compression + MD5/xxhash checksums via the rsync 3.2+ negotiated-strings handshake), `--checksum-choice` / `--compress-choice`, and delta transfer over all three compression codecs
-8. **v0.7** — metadata completeness (hard links, ACL, xattr), full filter syntax, and performance optimizations
+8. **v0.7** ✅ — full filter rule engine (exclude.c rule syntax + wildmatch port, socket-side rule transfer, delete protection/`--delete-excluded` in both directions) and hard link preservation (`-H`, proto>=30 abbreviated entries, verified bidirectionally against real rsync 3.2.7)
+9. **v0.8** — metadata completeness (ACL, xattr) and performance optimizations
 
 See [CHANGELOG.md](CHANGELOG.md) for the full change history.

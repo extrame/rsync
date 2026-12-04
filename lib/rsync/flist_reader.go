@@ -29,28 +29,34 @@ type FileEntry struct {
 	IsSymlink   bool   // 是否是符号链接
 	IsDevice    bool   // 是否是设备文件
 	IsSpecial   bool   // 是否是特殊文件
-	HlinkIndex  int    // 硬链接引用索引（-1 表示无硬链接）
-	Active      bool   // 排序去重后是否仍激活（对应 F_IS_ACTIVE；去重保留槽位）
+	HlinkIndex  int    // 硬链接组首的 wire 序索引（-1 表示无硬链接）
+	// HlinkFirst 标记组首条目（XMIT_HLINK_FIRST）；其 HlinkIndex 是自身
+	// 的 wire 序索引（对应 C 端 F_HL_GNUM=own，收端按 gnum 值分组）。
+	HlinkFirst bool
+	// HlinkLeaderName 是组首条目的名字（pull 落盘 os.Link 的目标源）。
+	// 在排序后依然有效（名字跨排序稳定），弥补 wire 序索引与排序槽位的错位。
+	HlinkLeaderName string
+	Active          bool // 排序去重后是否仍激活（对应 F_IS_ACTIVE；去重保留槽位）
 }
 
 // FileList 表示 rsync 的文件列表
 type FileList struct {
-	Entries   []FileEntry
-	IOError   int32
-	RawBytes  []byte // 原始字节记录
+	Entries  []FileEntry
+	IOError  int32
+	RawBytes []byte // 原始字节记录
 }
 
 // FileListReader 读取 file list，保持跨 entry 的状态（如 lastname, 上一个 mode/uid/gid 等）
 // 参考 flist.c:recv_file_list + recv_file_entry
 type FileListReader struct {
-	mplex     *MultiplexedReader
+	mplex       *MultiplexedReader
 	compatFlags int32
-	lastname  string
+	lastname    string
 	// 跨 entry 的 static 变量
-	prevMode    uint32
-	prevUID     uint32
-	prevGID     uint32
-	prevModTime int64
+	prevMode      uint32
+	prevUID       uint32
+	prevGID       uint32
+	prevModTime   int64
 	prevRdevMajor uint32
 	// preserve 标志 — 默认按 protocol 30 标准设置
 	preserveUID   bool
@@ -59,6 +65,9 @@ type FileListReader struct {
 	preserveDevs  bool
 	preserveSpecs bool
 	preserveAtime bool // atime 不是默认启用的
+	// -H 硬链接保留：必须与远端 sender 的 'H' 选项一致，否则
+	// XMIT_HLINKED 条目解析错位（缺失会死锁，多余会误读）
+	preserveHardLinks bool
 	incRecurse    bool
 	numericIDs    bool
 }
@@ -89,6 +98,9 @@ func (r *FileListReader) SetPreserveFlags(uid, gid, links, devs, specs bool) {
 	r.preserveDevs = devs
 	r.preserveSpecs = specs
 }
+
+// SetPreserveHardLinks 设置 -H（必须与远端 sender 的 'H' 选项一致）。
+func (r *FileListReader) SetPreserveHardLinks(v bool) { r.preserveHardLinks = v }
 
 // ReadFileList 从 MultiplexedReader 读取完整的 file list
 // 参考 flist.c:recv_file_list (line 2600)
@@ -161,7 +173,9 @@ func (r *FileListReader) ReadFileList() (*FileList, error) {
 			break
 		}
 
-		entry, err := r.readOneFileEntry(xflags)
+		// wireIdx = 当前条目的 wire 序索引（含 "." 条目）；wireEntries
+		// 是已按 wire 顺序读到的条目（排序前），供缩写硬链接条目复制组首属性。
+		entry, err := r.readOneFileEntry(xflags, len(flist.Entries), flist.Entries)
 		if err != nil {
 			return flist, err
 		}
@@ -179,7 +193,9 @@ func (r *FileListReader) ReadFileList() (*FileList, error) {
 
 // readOneFileEntry 读取一个 file list entry
 // 参考 flist.c:recv_file_entry (line 694)
-func (r *FileListReader) readOneFileEntry(xflags uint16) (*FileEntry, error) {
+// wireIdx 是本条目的 wire 序索引；wireEntries 是此前已读的条目（wire 顺序），
+// 供硬链接缩写条目复制组首属性。
+func (r *FileListReader) readOneFileEntry(xflags uint16, wireIdx int, wireEntries []FileEntry) (*FileEntry, error) {
 	entry := &FileEntry{
 		Flags:      xflags,
 		HlinkIndex: -1,
@@ -243,15 +259,44 @@ func (r *FileListReader) readOneFileEntry(xflags uint16) (*FileEntry, error) {
 	}
 
 	// ==========================================
-	// 读取 hard link index (protocol >= 30)
-	// 如果 XMIT_HLINKED 且不是 XMIT_HLINK_FIRST，读取引用索引
+	// 硬链接条目（protocol >= 30，flist.c:recv_file_entry XMIT_HLINKED 分支）
+	// 仅当双方 -H 一致时出现：组首（XMIT_HLINK_FIRST）继续正常字段；
+	// 后续条目为缩写条目——只读 varint(组首 wire 序 ndx) 后条目即结束，
+	// 属性从组首复制（C 端 goto create_object 复制 file 结构）。
 	// ==========================================
-	if xflags&XMIT_HLINKED != 0 && xflags&XMIT_HLINK_FIRST == 0 {
-		hlinkNdx, err := r.mplex.ReadVarint()
-		if err != nil {
-			return nil, fmt.Errorf("reading hlink_ndx: %w", err)
+	if r.preserveHardLinks && xflags&XMIT_HLINKED != 0 {
+		if xflags&XMIT_HLINK_FIRST != 0 {
+			// 组首条目：gnum = 自身 wire 序索引（F_HL_GNUM = ndx_start + used）
+			entry.HlinkFirst = true
+			entry.HlinkIndex = wireIdx
+		} else {
+			hlinkNdx, err := r.mplex.ReadVarint()
+			if err != nil {
+				return nil, fmt.Errorf("reading hlink_ndx: %w", err)
+			}
+			entry.HlinkIndex = int(hlinkNdx)
+			if entry.HlinkIndex < 0 || entry.HlinkIndex >= len(wireEntries) {
+				return nil, fmt.Errorf("hlink ndx %d out of range (%d entries read)",
+					entry.HlinkIndex, len(wireEntries))
+			}
+			leader := &wireEntries[entry.HlinkIndex]
+			entry.HlinkLeaderName = leader.Name
+			entry.Size = leader.Size
+			entry.ModTime = leader.ModTime
+			entry.Mode = leader.Mode
+			entry.UID = leader.UID
+			entry.GID = leader.GID
+			entry.UserName = leader.UserName
+			entry.GroupName = leader.GroupName
+			entry.IsDir = leader.IsDir
+			entry.IsSymlink = leader.IsSymlink
+			entry.LinkName = leader.LinkName
+			// 缩写条目到此结束：后面没有 size/mtime/mode/uid/gid/symlink 字段
+			return entry, nil
 		}
-		entry.HlinkIndex = int(hlinkNdx)
+	} else if xflags&XMIT_HLINKED != 0 {
+		// 对端带 -H 而本端未带 → 条目字段预期不一致，继续读必然错位死锁
+		return nil, fmt.Errorf("unexpected XMIT_HLINKED entry (remote has -H, local does not)")
 	}
 
 	// ==========================================

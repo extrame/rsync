@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/extrame/rsync/lib/checksum"
+	"github.com/extrame/rsync/lib/filter"
 	"github.com/extrame/rsync/lib/syscompat"
 )
 
@@ -31,6 +32,8 @@ type Sender struct {
 	preserveLinks bool
 	preserveDevs  bool
 	preserveSpecs bool
+	// -H 硬链接保留：非目录且 nlink>1 的条目参与分组（flist.c:1471）
+	preserveHardLinks bool
 	numericIDs    bool // --numeric-ids，不发送/接收用户名组名
 
 	// 上一个文件的 uid/gid/atime，用于 SAME_* 优化
@@ -60,6 +63,10 @@ type Sender struct {
 
 	// --delete 模式
 	deleteMode bool
+	// --delete-excluded：plain 规则按 sender-side 处理（wire 发送时剔除）
+	deleteExcluded bool
+	// 过滤规则集（push 本地 flist 过滤 + --delete 时线上发送给 receiver）
+	filterRules *filter.RuleSet
 
 	// 传输统计（SendFiles 成功后填充，供上层展示）
 	filesSent int
@@ -241,6 +248,43 @@ func (s *Sender) SetArchive(v bool) {
 // 启用后 sender 会发送 filter list 给 receiver，receiver 会删除目标端多余文件
 func (s *Sender) SetDelete(v bool) { s.deleteMode = v }
 
+// SetDeleteExcluded 设置 --delete-excluded 模式（影响 wire 规则剔除）
+func (s *Sender) SetDeleteExcluded(v bool) { s.deleteExcluded = v }
+
+// SetFilterRules 注入过滤规则集（push 本地过滤 + wire 发送共用）
+func (s *Sender) SetFilterRules(rs *filter.RuleSet) { s.filterRules = rs }
+
+// SetPreserveHardLinks 设置 -H：保留硬链接
+func (s *Sender) SetPreserveHardLinks(v bool) { s.preserveHardLinks = v }
+
+// markHardLinkGroups 在排序后的 files 上按 (dev,ino) 分组并标注硬链接信息。
+// 对齐 flist.c:1471-1479（tmp_dev 设置条件：非目录且 nlink>1）与
+// send_file_entry 的 first_hlink_ndx 语义（proto>=30 组首 XMIT_HLINK_FIRST，
+// 后续条目缩写为 varint(组首 ndx)）。
+// 组首 ndx 是排序后 file list 的绝对槽位："." 顶层条目占 0，普通条目从 1 起。
+func markHardLinkGroups(files []FileToSend) {
+	type hkey struct{ dev, ino uint64 }
+	leaders := make(map[hkey]int32)
+	for i := range files {
+		f := &files[i]
+		f.HlinkLeaderNdx = -1
+		if f.Nlink <= 1 || f.Mode&0o170000 == 0o040000 {
+			continue // 目录与单链接条目不参与
+		}
+		key := hkey{f.Dev, f.Ino}
+		if idx, ok := leaders[key]; ok {
+			// 后续条目：缩写条目，仅引用组首 ndx
+			f.HlinkLeaderNdx = idx
+			f.HlinkFirst = false
+		} else {
+			idx := int32(1 + i) // "." 条目占 ndx 0
+			leaders[key] = idx
+			f.HlinkLeaderNdx = idx
+			f.HlinkFirst = true
+		}
+	}
+}
+
 func (s *Sender) EnableRawLog() {
 	s.mplex.EnableRawLog()
 }
@@ -366,22 +410,32 @@ func (s *Sender) Handshake() error {
 }
 
 func (s *Sender) SendFilterRules() error {
-	// server receiver 只有在特定条件下才会读取 filter list：
-	//   receiver_wants_list = prune_empty_dirs || (delete_mode && ...)
-	// 当没有 --delete 或 --prune-empty-dirs 时，server receiver 不会读取 filter list。
-	// 因此我们不应该发送任何数据（连 4 字节的 0 都不发送）。
-	// 参考 exclude.c:1676-1687 和 main.c:1210
+	// server receiver 只在 receiver_wants_list = prune_empty_dirs ||
+	// (delete_mode && (!delete_excluded || proto>=29)) 时读取 filter list。
+	// gosync 无 --prune-empty-dirs，proto>=31，等价于：仅 --delete 时发送。
+	// 参考 exclude.c:1676-1687 和 main.c:1210。
 	//
-	// 当 --delete 启用时，server receiver 会读取 filter list，
-	// 我们必须发送 filter rules（如果有）+ 4 字节 0 终止标记。
-	// filter list 是 multiplexed 的（proto >= 30 时在 io_start_multiplex_out 之后发送）。
+	// 规则编码（exclude.c:send_rules）：每条 write_int(len) + 前缀 + pattern
+	// [+ '/']，最后 write_int(0) 终止；全部走 multiplexed MSG_DATA。
+	// sender-side 规则（H/S）只作用于本地 flist 构建，不上线；
+	// --delete-excluded 使 plain 规则退化为 sender-side（parse_rule_tok），
+	// 同样不上线；receiver-side 规则（P/R）始终上线。
 	if !s.deleteMode {
 		return nil
 	}
 
-	// 当前没有用户自定义 filter rules，只发送终止标记：write_int(0) = 4 字节 LE 0
-	// 参考 exclude.c:1660-1661: write_int(f_out, 0)
-	// 数据通过 multiplexed MSG_DATA 帧发送
+	if s.filterRules != nil {
+		for _, ruleStr := range s.filterRules.WireStrings(true, s.deleteExcluded) {
+			data := make([]byte, 4, 4+len(ruleStr))
+			binary.LittleEndian.PutUint32(data, uint32(len(ruleStr)))
+			data = append(data, ruleStr...)
+			if _, err := WriteMultiplexed(s.writer, data); err != nil {
+				return err
+			}
+		}
+	}
+
+	// 终止标记：write_int(0) = 4 字节 LE 0
 	endMarker := make([]byte, 4) // 00 00 00 00
 	_, err := WriteMultiplexed(s.writer, endMarker)
 	return err
@@ -1006,6 +1060,17 @@ type FileToSend struct {
 	// 以 varint30 长度 + 原始字节写入（send_file_entry / recv_file_entry）。
 	LinkTarget string
 	IsSymlink  bool
+
+	// -H 硬链接信息（CollectFilesToSend 填充，SendFileList 分组后标注）
+	Dev  uint64
+	Ino  uint64
+	Nlink uint64
+	// HlinkLeaderNdx 是组首条目在排序后 file list 中的绝对 NDX
+	//（"." 顶层条目占 ndx 0，普通条目从 1 开始）；-1 表示非硬链接条目。
+	// 组首条目自身也记录自己的 ndx（对应 C 端 F_HL_GNUM=own）。
+	HlinkLeaderNdx int32
+	// HlinkFirst 标记组首条目（XMIT_HLINK_FIRST）。
+	HlinkFirst bool
 }
 
 func (s *Sender) SendFileList(files []FileToSend) error {
@@ -1017,15 +1082,27 @@ func (s *Sender) SendFileList(files []FileToSend) error {
 	// 也会变成有序状态，从而 fileIdx = ndx-1 的映射保持正确。
 	SortFileToSendList(files)
 
+	// -H：排序后按 (dev,ino) 分组，组首记 XMIT_HLINK_FIRST、
+	// 后续条目缩写为 varint(组首 ndx)。分组必须在排序之后：
+	// ndx 引用的是排序后槽位，且 gosync 按排序后顺序发送（C 收端
+	// 收到的顺序即最终顺序，wire ndx = 排序后槽位）。
+	if s.preserveHardLinks {
+		markHardLinkGroups(files)
+	}
+
 	// 发送顶层目录条目 "."
 	// 参考 flist.c:2477-2493: send_file_name(..., FLAG_TOP_DIR | FLAG_CONTENT_DIR | flags, ...)
 	// 当 --delete 启用时，receiver 端的 generator 需要这个目录条目来执行 delete
 	// 目录条目带 XMIT_TOP_DIR（不设 XMIT_NO_CONTENT_DIR），receiver 会设置 FLAG_CONTENT_DIR
 	dotDir := FileToSend{
-		Name: ".",
-		Mode: 0x41ED, // S_IFDIR | 0755
-		UID:  s.prevUID,
-		GID:  s.prevGID,
+		Name:           ".",
+		Mode:           0x41ED, // S_IFDIR | 0755
+		UID:            s.prevUID,
+		GID:            s.prevGID,
+		// 显式置 -1：零值 0 会被 sendOneFileEntry 的 follower 条件
+		// （HlinkLeaderNdx >= 0）误判为硬链接缩写条目，导致远端
+		// "hard-link reference out of range: 0 (0)"。
+		HlinkLeaderNdx: -1,
 	}
 	if err := s.sendOneFileEntry(dotDir); err != nil {
 		return err
@@ -1262,6 +1339,19 @@ func (s *Sender) sendOneFileEntry(file FileToSend) error {
 		xflags |= XMIT_TOP_DIR
 	}
 
+	// -H 硬链接标志（flist.c:516-542）：
+	//   组首条目 XMIT_HLINKED|XMIT_HLINK_FIRST（继续正常字段）；
+	//   后续条目仅 XMIT_HLINKED（缩写条目，名字后只跟 varint 组首 ndx）。
+	followerAbbrev := false
+	if s.preserveHardLinks && file.HlinkLeaderNdx >= 0 {
+		xflags |= XMIT_HLINKED
+		if file.HlinkFirst {
+			xflags |= XMIT_HLINK_FIRST
+		} else {
+			followerAbbrev = true
+		}
+	}
+
 	// 写入 xflags
 	// varint 模式（xfer_flags_as_varint，client_info 'v' 协商启用）：
 	//   flist.c:2649: write_varint(f, xflags ? xflags : XMIT_EXTENDED_FLAGS)
@@ -1304,6 +1394,32 @@ func (s *Sender) sendOneFileEntry(file FileToSend) error {
 
 	// 写入文件名（l2 字节）
 	buf.WriteString(file.Name[l1:])
+
+	// -H 后续条目（缩写）：名字后写 varint(组首 ndx) 即结束条目
+	// （proto>=30 不传 dev/ino，收端按 gnum 分组；字段顺序见
+	// flist.c:recv_file_entry 的 XMIT_HLINKED 分支）。
+	if followerAbbrev {
+		buf.Write(EncodeVarint(file.HlinkLeaderNdx))
+
+		// 缩写条目仍更新跨条目状态（上游在 flags 计算阶段更新 uid/gid
+		// 等 static，lastname 在 the_end 更新），保持后续条目 SAME_* 一致。
+		if s.preserveUID {
+			s.prevUID = file.UID
+		}
+		if s.preserveGID {
+			s.prevGID = file.GID
+		}
+		if s.preserveAtime {
+			s.prevAtime = file.ModTime
+		}
+		s.lastFname = file.Name
+
+		data := buf.Bytes()
+		debugf("[FLIST_TRACE] send(hlink-follower) %s -> ndx %d: xflags=0x%04X\n",
+			file.Name, file.HlinkLeaderNdx, xflags)
+		_, err := WriteMultiplexed(s.writer, data)
+		return err
+	}
 
 	// 写入 size (varlong30, min_bytes=3) - 总是发送
 	sizeBuf := EncodeVarlong(file.Size, 3)
@@ -1375,8 +1491,9 @@ func (s *Sender) sendOneFileEntry(file FileToSend) error {
 	return err
 }
 
-func CollectFilesToSend(srcDir string) ([]FileToSend, error) {
+func CollectFilesToSend(srcDir string, rules *filter.RuleSet) ([]FileToSend, error) {
 	var files []FileToSend
+	hasRules := rules != nil && len(rules.Rules()) > 0
 
 	err := filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -1393,6 +1510,17 @@ func CollectFilesToSend(srcDir string) ([]FileToSend, error) {
 		}
 
 		relPath = filepath.ToSlash(relPath)
+
+		// 过滤规则（exclude.c 语义：第一条命中的规则生效；排除目录剪枝）
+		if hasRules {
+			switch rules.Check(relPath, info.IsDir(), true) {
+			case -1:
+				if info.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+		}
 
 		mode := FileModeToUnixMode(info.Mode())
 
@@ -1415,6 +1543,13 @@ func CollectFilesToSend(srcDir string) ([]FileToSend, error) {
 		// 获取 uid/gid（平台差异收敛在 syscompat 适配层）
 		uid, gid, _ := syscompat.StatOwner(info)
 
+		// -H 硬链接分组依据（dev, ino, nlink）；目录不参与硬链接
+		dev, ino, _ := syscompat.StatDevIno(info)
+		nlink := uint64(1)
+		if !info.IsDir() {
+			nlink = syscompat.StatNlink(info)
+		}
+
 		files = append(files, FileToSend{
 			Name:       relPath,
 			Size:       info.Size(),
@@ -1425,6 +1560,9 @@ func CollectFilesToSend(srcDir string) ([]FileToSend, error) {
 			Data:       data,
 			LinkTarget: linkTarget,
 			IsSymlink:  info.Mode()&os.ModeSymlink != 0,
+			Dev:        dev,
+			Ino:        ino,
+			Nlink:      nlink,
 		})
 
 		return nil
@@ -1449,7 +1587,7 @@ func CollectFilesToSend(srcDir string) ([]FileToSend, error) {
 // 关键：本方法是测试与生产共用的 sender 高层入口，避免在调用方重新编排协议步骤。
 func (s *Sender) SendFiles(srcDir string) error {
 	flGenStart := time.Now()
-	files, err := CollectFilesToSend(srcDir)
+	files, err := CollectFilesToSend(srcDir, s.filterRules)
 	if err != nil {
 		return fmt.Errorf("collect files: %w", err)
 	}
@@ -1573,6 +1711,23 @@ func (s *Sender) SendFiles(srcDir string) error {
 			iflags, err = s.ReadIflags()
 			if err != nil {
 				return fmt.Errorf("read iflags for ndx=%d: %w", ndx, err)
+			}
+			// 消费 iflags 的可选 payload（对应 sender.c:read_ndx_and_attrs）：
+			//   ITEM_BASIS_TYPE_FOLLOWS → fnamecmp_type（proto>=30 为 varint）；
+			//   ITEM_XNAME_FOLLOWS → vstring。-H 时硬链接条目的 itemize 恒带
+			//   ITEM_LOCAL_CHANGE|ITEM_XNAME_FOLLOWS（hlink.c:maybe_hard_link，
+			//   xname 为组首名字或空串），不消费会导致 ndx 流错位。
+			if iflags&ITEM_BASIS_TYPE_FOLLOWS != 0 {
+				// rsync.c:386 fnamecmp_type 统一 read_byte（与协议版本无关）
+				var b [1]byte
+				if _, err := io.ReadFull(s.mplex, b[:]); err != nil {
+					return fmt.Errorf("read fnamecmp_type byte for ndx=%d: %w", ndx, err)
+				}
+			}
+			if iflags&ITEM_XNAME_FOLLOWS != 0 {
+				if _, err := readVString(s.mplex); err != nil {
+					return fmt.Errorf("read xname for ndx=%d: %w", ndx, err)
+				}
 			}
 			debugf("[SEND] got iflags=0x%04X for ndx=%d\n", iflags, ndx)
 		}

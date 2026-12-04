@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/extrame/rsync/lib/filter"
 	"github.com/extrame/rsync/lib/flist"
 	"github.com/extrame/rsync/lib/remote"
 )
@@ -24,6 +25,12 @@ type RsyncOptions struct {
 	// --compress-choice）；为空时走线上协商。
 	ChecksumChoice string
 	CompressChoice string
+	// FilterRules 完整过滤规则集（--filter/--include/--exclude/... 按命令行
+	// 顺序构建）；push 本地过滤 + wire 发送，pull 线上发送 + delete 保护。
+	FilterRules    *filter.RuleSet
+	DeleteExcluded bool
+	// HardLinks -H：保留硬链接（push 分组编码 + 远端落盘；pull 解析 + 本地 link）
+	HardLinks bool
 	Delete         bool
 	Partial        bool
 	PartialDir     string

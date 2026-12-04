@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/extrame/rsync/lib/checksum"
+	"github.com/extrame/rsync/lib/filter"
+	"github.com/extrame/rsync/lib/syscompat"
 )
 
 type Receiver struct {
@@ -37,6 +39,14 @@ type Receiver struct {
 
 	// --delete 选项：删除本地存在但 server file list 中没有的条目
 	deleteMode bool
+	// --delete-excluded：影响 wire 规则剔除与本地 delete 保护语义
+	deleteExcluded bool
+	// 过滤规则集：pull 时按 sender 视角上线发送给 C sender（构建 flist），
+	// 本地 delete 扫描按 receiver 视角保护被排除条目
+	filterRules *filter.RuleSet
+	// -H 硬链接保留：与远端 sender 的 'H' 选项一致，决定 flist reader
+	// 是否解析 XMIT_HLINKED 条目
+	preserveHardLinks bool
 	// --partial / --partial-dir：传输中断时保留已接收的部分文件
 	keepPartial bool
 	partialDir  string
@@ -241,10 +251,24 @@ var int_byte_extra = []int{
 func (r *Receiver) Proto() int { return r.proto }
 
 func (r *Receiver) SendFilterRules() error {
-	// C sender 在 main.c:1295 启用 multiplexing 后才会读取 filter list
-	// 所以 receiver 必须用 multiplexed 格式发送
-	// 发送空 filter list：一个 4 字节的 0
-	// 对应 exclude.c:send_filter_list 的 write_int(f_out, 0)
+	// C sender 在 main.c:1295 启用 multiplexing 后读取 filter list
+	// （recv_filter_list：am_sender 恒读取），所以 pull 端必须总是发送
+	// 终止标记，规则以 write_int(len)+prefix+pattern 逐条发送。
+	// 视角为 am_sender=false（exclude.c:send_rules elide 语义）：
+	//   sender-side 规则（H/S）→ 上线（C sender 构建 flist 时使用）；
+	//   receiver-side 规则（P/R）→ 本地专用，不上线；
+	//   plain 规则 → 上线（--delete-excluded 时退化为 sender-side，仍上线）。
+	// 发送格式：每条 write_int(len)+字符串，最后 write_int(0)，全部 multiplexed。
+	if r.filterRules != nil {
+		for _, ruleStr := range r.filterRules.WireStrings(false, r.deleteExcluded) {
+			data := make([]byte, 4, 4+len(ruleStr))
+			binary.LittleEndian.PutUint32(data, uint32(len(ruleStr)))
+			data = append(data, ruleStr...)
+			if _, err := WriteMultiplexed(r.writer, data); err != nil {
+				return err
+			}
+		}
+	}
 	zero := make([]byte, 4)
 	_, err := WriteMultiplexed(r.writer, zero)
 	r.flushWriter()
@@ -289,6 +313,16 @@ func (r *Receiver) SetPreserveLinks(v bool) {
 func (r *Receiver) SetDelete(v bool) {
 	r.deleteMode = v
 }
+
+// SetDeleteExcluded 设置 --delete-excluded 模式。
+func (r *Receiver) SetDeleteExcluded(v bool) { r.deleteExcluded = v }
+
+// SetFilterRules 注入过滤规则集（pull 线上发送 + 本地 delete 保护共用）。
+func (r *Receiver) SetFilterRules(rs *filter.RuleSet) { r.filterRules = rs }
+
+// SetPreserveHardLinks 设置 -H（须与远端命令的 'H' 一致）。
+// FileListReader 在 PullFromRemote 创建时读取此标志。
+func (r *Receiver) SetPreserveHardLinks(v bool) { r.preserveHardLinks = v }
 
 // SetPartial 启用 --partial：传输中断时保留已接收的部分文件。
 // partialDir 为空时（纯 --partial）按官方语义以真实文件名保留，
@@ -797,6 +831,7 @@ func (r *Receiver) PullFromRemote() error {
 	flXferStart := time.Now()
 	flReader := NewFileListReader(r.mplex, r.compatFlags)
 	flReader.SetPreserveFlags(r.preserveUID, r.preserveGID, r.preserveLinks, false, false)
+	flReader.SetPreserveHardLinks(r.preserveHardLinks)
 	fl, err := flReader.ReadFileList()
 	if err != nil {
 		return fmt.Errorf("read file list: %w", err)
@@ -872,6 +907,11 @@ func (r *Receiver) PullFromRemote() error {
 	// 都属于 SIGNIFICANT_ITEM_FLAGS）。sender 对非 ITEM_TRANSFER 的请求只回写
 	// ndx+iflags echo（sender.c:write_ndx_and_attrs，无 sum_head/token），
 	// 必须消费掉，否则 NDX 增量编码状态与响应流全部错位。
+	//
+	// -H 硬链接后续条目收集：实际 os.Link 延后到主循环结束后统一执行，
+	// 因为排序序不保证组首条目先被处理（如 a.txt 引用 b.txt 的组首）。
+	type hlinkFollower struct{ name, leader string }
+	var pendingHlinks []hlinkFollower
 	for i := range fl.Entries {
 		entry := &fl.Entries[i]
 		if !entry.Active {
@@ -958,6 +998,19 @@ func (r *Receiver) PullFromRemote() error {
 				}
 			}
 
+		case r.preserveHardLinks && entry.HlinkIndex >= 0 && !entry.HlinkFirst && !entry.IsDir && !entry.IsSymlink:
+			// -H 硬链接后续条目：只回非传输 NDX echo（isNew 时），实际
+			// os.Link 延后到主循环结束后统一执行（见 pendingHlinks）。
+			// symlink follower 走上面的正常 symlink 分支（macOS 禁止链接 symlink）。
+			linkPath := filepath.Join(r.outputDir, entry.Name)
+			_, statErr := os.Lstat(linkPath)
+			if statErr != nil {
+				if err := r.sendNonTransferRequest(i, entry.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW); err != nil {
+					return err
+				}
+			}
+			pendingHlinks = append(pendingHlinks, hlinkFollower{name: entry.Name, leader: entry.HlinkLeaderName})
+
 		case entry.Mode&0170000 == 0040000|0020000 && false:
 			// 设备文件占位（不支持）
 
@@ -982,6 +1035,32 @@ func (r *Receiver) PullFromRemote() error {
 		for _, d := range pendingDirs {
 			r.applyFileMetadata(d.path, d.mode, d.uid, d.gid, false)
 		}
+	}
+
+	// 4c. -H 硬链接落地：把每个 follower 硬链接到其组首条目。
+	// 此时组首文件（无论传输还是本地已存在）都已就位。若 follower 本地
+	// 已存在且与 leader 同 inode（比如已硬链接过），则跳过。
+	for _, h := range pendingHlinks {
+		if h.leader == "" {
+			return fmt.Errorf("hard link follower %q has empty leader", h.name)
+		}
+		leaderPath := filepath.Join(r.outputDir, h.leader)
+		linkPath := filepath.Join(r.outputDir, h.name)
+		leaderDev, leaderIno, ok := syscompat.StatDevInoFromPath(leaderPath)
+		if !ok {
+			return fmt.Errorf("hard link leader %q missing on disk", h.leader)
+		}
+		if dev, ino, ok2 := syscompat.StatDevInoFromPath(linkPath); ok2 && dev == leaderDev && ino == leaderIno {
+			continue // 已经是同一个 inode，无需重复链接
+		}
+		if err := os.Remove(linkPath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove %s before hardlink: %w", h.name, err)
+		}
+		if err := os.Link(leaderPath, linkPath); err != nil {
+			return fmt.Errorf("hardlink %s -> %s: %w", h.leader, h.name, err)
+		}
+		r.createdLinks++
+		fmt.Printf("created hardlink: %s => %s\n", h.name, h.leader)
 	}
 
 	// progress2：传输全部结束后打印最终全局行。
@@ -1100,6 +1179,9 @@ func isEOLError(err error) bool {
 // （NDX + iflags），并消费 sender 回写的 ndx+iflags echo。
 // 对应 sender.c：iflags 无 ITEM_TRANSFER 时 write_ndx_and_attrs 只回写
 // ndx+iflags（无 sum_head/token），不消费会导致响应流错位。
+// echo 若带 ITEM_BASIS_TYPE_FOLLOWS（1 字节 fnamecmp_type）或
+// ITEM_XNAME_FOLLOWS（vstring，-H 硬链接条目恒带，值为组首名字），
+// 必须一并消费（sender.c:write_ndx_and_attrs）。
 func (r *Receiver) sendNonTransferRequest(ndx int, name string, iflags uint16) error {
 	if err := r.SendNdx(int32(ndx)); err != nil {
 		return fmt.Errorf("send ndx for %s: %w", name, err)
@@ -1114,9 +1196,22 @@ func (r *Receiver) sendNonTransferRequest(ndx int, name string, iflags uint16) e
 	if echoNdx != int32(ndx) {
 		return fmt.Errorf("echo ndx mismatch for %s: got %d, want %d", name, echoNdx, ndx)
 	}
+	var echoIflags uint16
 	if r.proto >= 29 {
-		if _, err := ReadShortInt(r.mplex); err != nil {
+		echoIflags, err = ReadShortInt(r.mplex)
+		if err != nil {
 			return fmt.Errorf("read echo iflags for %s: %w", name, err)
+		}
+	}
+	if echoIflags&ITEM_BASIS_TYPE_FOLLOWS != 0 {
+		var b [1]byte
+		if _, err := io.ReadFull(r.mplex, b[:]); err != nil {
+			return fmt.Errorf("read echo fnamecmp_type for %s: %w", name, err)
+		}
+	}
+	if echoIflags&ITEM_XNAME_FOLLOWS != 0 {
+		if _, err := readVString(r.mplex); err != nil {
+			return fmt.Errorf("read echo xname for %s: %w", name, err)
 		}
 	}
 	return nil
@@ -1212,8 +1307,22 @@ func (r *Receiver) pullOneFile(ndx int, entry *FileEntry) error {
 		return fmt.Errorf("response ndx mismatch for %s: got %d, want %d", entry.Name, respNdx, ndx)
 	}
 	if r.proto >= 29 {
-		if _, err := ReadShortInt(r.mplex); err != nil {
+		respIflags, err := ReadShortInt(r.mplex)
+		if err != nil {
 			return fmt.Errorf("read response iflags for %s: %w", entry.Name, err)
+		}
+		// 对应 receiver.c:557 read_ndx_and_attrs：echo 带 BASIS/XNAME 标志时
+		// 消费 fnamecmp_type（1 字节）与 xname（vstring），否则流错位。
+		if respIflags&ITEM_BASIS_TYPE_FOLLOWS != 0 {
+			var b [1]byte
+			if _, err := io.ReadFull(r.mplex, b[:]); err != nil {
+				return fmt.Errorf("read response fnamecmp_type for %s: %w", entry.Name, err)
+			}
+		}
+		if respIflags&ITEM_XNAME_FOLLOWS != 0 {
+			if _, err := readVString(r.mplex); err != nil {
+				return fmt.Errorf("read response xname for %s: %w", entry.Name, err)
+			}
 		}
 	}
 	respCount, respBlength, respS2length, respRemainder, err := ReadSumHead(r.mplex)
