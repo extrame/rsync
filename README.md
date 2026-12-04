@@ -242,6 +242,8 @@ Contributions are welcome! Please make sure existing tests pass and add test cas
 6. **v0.5** ✅ — transfer reliability: `--partial` / `--partial-dir`, pull `--delete` auto-creates the destination directory, fixed a basis-out-of-range panic in the pull signature generator (silent transfer loss when the basis file was smaller than the remote file), and e2e delta-effectiveness assertions (`Matched data > 0` on both push and pull)
 7. **v0.6** ✅ — algorithm negotiation (zstd/lz4/zlib compression + MD5/xxhash checksums via the rsync 3.2+ negotiated-strings handshake), `--checksum-choice` / `--compress-choice`, and delta transfer over all three compression codecs
 8. **v0.7** ✅ — full filter rule engine (exclude.c rule syntax + wildmatch port, socket-side rule transfer, delete protection/`--delete-excluded` in both directions) and hard link preservation (`-H`, proto>=30 abbreviated entries, verified bidirectionally against real rsync 3.2.7)
-9. **v0.8** — metadata completeness (ACL, xattr) and performance optimizations
+9. **v0.8** — metadata completeness: ACL (`-A`), xattr (`-X`), device/special files (`-D`). Merge-file filter rules are deliberately dropped (rarely used; the v0.7 engine covers practical usage)
+10. **v0.9** — large-scale performance: incremental recursion (inc_recurse), `--inplace` / `--append(-verify)`, `--bwlimit`; the highest-risk protocol change and therefore isolated in its own release
+11. **v0.10** — beyond-SSH: rsync daemon client mode (`rsync://` handshake + auth), completing the native Go server (receiver-side `--delete`, filter rules, `-H`), IPv6. Batch mode, zlibx and SHA1 stay out of the roadmap (low value)
 
 See [CHANGELOG.md](CHANGELOG.md) for the full change history.
