@@ -25,16 +25,16 @@ const (
 )
 
 type Matcher struct {
-	blocks      []Block
-	sums        map[uint32][]int
+	blocks       []Block
+	sums         map[uint32][]int
 	strongSumLen int
 }
 
 func NewMatcher() *Matcher {
 	return &Matcher{
-		blocks:        []Block{},
-		sums:          make(map[uint32][]int),
-		strongSumLen:   checksum.MD4_DIGEST_LEN,
+		blocks:       []Block{},
+		sums:         make(map[uint32][]int),
+		strongSumLen: checksum.MD4_DIGEST_LEN,
 	}
 }
 
@@ -95,20 +95,20 @@ func (m *Matcher) FindMatch(data []byte) []Match {
 }
 
 type Generator struct {
-	blkSize   int
+	blkSize  int
 	protocol int
 }
 
 func NewGenerator(blkSize int) *Generator {
 	return &Generator{
-		blkSize:   blkSize,
-		protocol:  31,
+		blkSize:  blkSize,
+		protocol: 31,
 	}
 }
 
 type Receiver struct {
 	outputPath string
-	protocol  int
+	protocol   int
 }
 
 func NewReceiver(outputPath string) *Receiver {

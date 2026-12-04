@@ -10,7 +10,9 @@ import (
 // TestBuildGeneratorRequestLocal 验证 BuildGeneratorRequest 生成正确的 NDX+iflags+sum_head
 //
 // 当 Go 端自己当 generator 时（SSH 模式），它必须为每个文件构造：
-//   NDX(1 byte) + iflags(2 bytes) + sum_head(16 bytes) = 19 字节
+//
+//	NDX(1 byte) + iflags(2 bytes) + sum_head(16 bytes) = 19 字节
+//
 // 然后通过 multiplexed MSG_DATA 帧发给 receiver
 func TestBuildGeneratorRequestLocal(t *testing.T) {
 	// 第一个文件：ndx=0

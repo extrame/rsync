@@ -16,7 +16,6 @@ const (
 	MSG_LOG    = 3
 )
 
-
 // debugEnabled 由环境变量 GOSYNC_DEBUG 控制，调试输出默认关闭
 var debugEnabled = os.Getenv("GOSYNC_DEBUG") != ""
 
@@ -30,44 +29,44 @@ func debugf(format string, args ...interface{}) {
 // XMIT flags — file list entry 传输标志
 // 参考 rsync.h:47-65
 const (
-	XMIT_TOP_DIR          = 0x0001
-	XMIT_SAME_MODE        = 0x0002
-	XMIT_EXTENDED_FLAGS   = 0x0004
-	XMIT_SAME_UID         = 0x0008
-	XMIT_SAME_GID         = 0x0010
-	XMIT_SAME_NAME        = 0x0020
-	XMIT_LONG_NAME        = 0x0040
-	XMIT_SAME_TIME        = 0x0080
-	XMIT_SAME_RDEV_MAJOR  = 0x0100
-	XMIT_HLINKED          = 0x0200
-	XMIT_USER_NAME_FOLLOWS = 0x0400
+	XMIT_TOP_DIR            = 0x0001
+	XMIT_SAME_MODE          = 0x0002
+	XMIT_EXTENDED_FLAGS     = 0x0004
+	XMIT_SAME_UID           = 0x0008
+	XMIT_SAME_GID           = 0x0010
+	XMIT_SAME_NAME          = 0x0020
+	XMIT_LONG_NAME          = 0x0040
+	XMIT_SAME_TIME          = 0x0080
+	XMIT_SAME_RDEV_MAJOR    = 0x0100
+	XMIT_HLINKED            = 0x0200
+	XMIT_USER_NAME_FOLLOWS  = 0x0400
 	XMIT_GROUP_NAME_FOLLOWS = 0x0800
-	XMIT_NO_CONTENT_DIR   = 0x1000
-	XMIT_HLINK_FIRST      = 0x1000
-	XMIT_IO_ERROR_ENDLIST = 0x1000
-	XMIT_MOD_NSEC         = 0x2000
-	XMIT_SAME_ATIME       = 0x4000
+	XMIT_NO_CONTENT_DIR     = 0x1000
+	XMIT_HLINK_FIRST        = 0x1000
+	XMIT_IO_ERROR_ENDLIST   = 0x1000
+	XMIT_MOD_NSEC           = 0x2000
+	XMIT_SAME_ATIME         = 0x4000
 )
 
 // Item flags — generator.itemize() 输出的 iflags 字段位定义
 // 参考 rsync.h:237-252
 const (
-	ITEM_REPORT_ATIME         = 1 << 0
-	ITEM_REPORT_CHANGE        = 1 << 1
-	ITEM_REPORT_SIZE          = 1 << 2
-	ITEM_REPORT_TIMEFAIL      = 1 << 2 // symlinks only
-	ITEM_REPORT_TIME          = 1 << 3
-	ITEM_REPORT_PERMS         = 1 << 4
-	ITEM_REPORT_OWNER         = 1 << 5
-	ITEM_REPORT_GROUP         = 1 << 6
-	ITEM_REPORT_ACL           = 1 << 7
-	ITEM_REPORT_XATTR         = 1 << 8
-	ITEM_REPORT_CRTIME        = 1 << 10
-	ITEM_BASIS_TYPE_FOLLOWS   = 1 << 11
-	ITEM_XNAME_FOLLOWS        = 1 << 12
-	ITEM_IS_NEW               = 1 << 13
-	ITEM_LOCAL_CHANGE         = 1 << 14
-	ITEM_TRANSFER             = 1 << 15
+	ITEM_REPORT_ATIME       = 1 << 0
+	ITEM_REPORT_CHANGE      = 1 << 1
+	ITEM_REPORT_SIZE        = 1 << 2
+	ITEM_REPORT_TIMEFAIL    = 1 << 2 // symlinks only
+	ITEM_REPORT_TIME        = 1 << 3
+	ITEM_REPORT_PERMS       = 1 << 4
+	ITEM_REPORT_OWNER       = 1 << 5
+	ITEM_REPORT_GROUP       = 1 << 6
+	ITEM_REPORT_ACL         = 1 << 7
+	ITEM_REPORT_XATTR       = 1 << 8
+	ITEM_REPORT_CRTIME      = 1 << 10
+	ITEM_BASIS_TYPE_FOLLOWS = 1 << 11
+	ITEM_XNAME_FOLLOWS      = 1 << 12
+	ITEM_IS_NEW             = 1 << 13
+	ITEM_LOCAL_CHANGE       = 1 << 14
+	ITEM_TRANSFER           = 1 << 15
 )
 
 // Compat flags — 协议兼容性标志

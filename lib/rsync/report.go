@@ -56,7 +56,7 @@ func formatElapsed(d time.Duration) string {
 
 // formatTransferLine 生成单文件统计行（不含文件名行）：
 //
-//	          2 100%    0.00kB/s    0:00:00 (xfr#1, to-chk=0/1)
+//	2 100%    0.00kB/s    0:00:00 (xfr#1, to-chk=0/1)
 //
 // 与原版 log.c 一致：此行在文件传输完成后打印，百分比恒为 100%；
 // toChk/total 与原版 to-chk 语义一致：剩余待检查条目 / 文件列表总条目数。

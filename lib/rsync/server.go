@@ -82,7 +82,7 @@ func (s *ServerSender) Run() error {
 	}
 
 	// 2. 收集文件并发送 file list
-	files, err := CollectFilesToSend(s.srcDir)
+	files, err := CollectFilesToSend(s.srcDir, nil)
 	if err != nil {
 		return fmt.Errorf("collect files: %w", err)
 	}

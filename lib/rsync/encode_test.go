@@ -551,10 +551,10 @@ func TestVarintConfusionWithFixedInt(t *testing.T) {
 	//   下一字节 0x20: extra=0, returns 32
 	// 完全错位！count 应是 0 但 blength 应是 8192
 	wire := make([]byte, 16)
-	binary.LittleEndian.PutUint32(wire[0:4], 0)      // count=0
-	binary.LittleEndian.PutUint32(wire[4:8], 8192)   // blength=8192
-	binary.LittleEndian.PutUint32(wire[8:12], 16)     // s2length=16
-	binary.LittleEndian.PutUint32(wire[12:16], 0)     // remainder=0
+	binary.LittleEndian.PutUint32(wire[0:4], 0)    // count=0
+	binary.LittleEndian.PutUint32(wire[4:8], 8192) // blength=8192
+	binary.LittleEndian.PutUint32(wire[8:12], 16)  // s2length=16
+	binary.LittleEndian.PutUint32(wire[12:16], 0)  // remainder=0
 
 	// 错用 ReadVarint — 应该得到混乱的值
 	{

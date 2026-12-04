@@ -144,10 +144,10 @@ func (r *dataReader) Read(p []byte) (int, error) {
 }
 
 type CompressionStats struct {
-	OriginalSize  int
+	OriginalSize   int
 	CompressedSize int
-	Ratio        float64
-	TimeMs       int64
+	Ratio          float64
+	TimeMs         int64
 }
 
 func (cs *CompressionStats) String() string {

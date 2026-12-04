@@ -42,7 +42,7 @@ type FileEntry struct {
 }
 
 type FileList struct {
-	Entries        []*FileEntry
+	Entries         []*FileEntry
 	DirMap          map[string]int
 	ExcludePatterns []string
 	IncludePatterns []string
@@ -342,7 +342,7 @@ type FileListDelta struct {
 
 type FileChange struct {
 	Type   ChangeType
-	Path  string
+	Path   string
 	OldSum []byte
 	NewSum []byte
 }
@@ -378,13 +378,13 @@ func CompareFileLists(oldList, newList *FileList) *FileListDelta {
 		if !exists {
 			delta.Changes = append(delta.Changes, FileChange{
 				Type:   ChangeAdd,
-				Path:  path,
+				Path:   path,
 				NewSum: newEntry.Sum,
 			})
 		} else if !bytes.Equal(oldEntry.Sum, newEntry.Sum) {
 			delta.Changes = append(delta.Changes, FileChange{
 				Type:   ChangeModify,
-				Path:  path,
+				Path:   path,
 				OldSum: oldEntry.Sum,
 				NewSum: newEntry.Sum,
 			})
@@ -400,7 +400,7 @@ func CompareFileLists(oldList, newList *FileList) *FileListDelta {
 		if _, exists := newMap[path]; !exists {
 			delta.Changes = append(delta.Changes, FileChange{
 				Type:   ChangeDelete,
-				Path:  path,
+				Path:   path,
 				OldSum: oldMap[path].Sum,
 			})
 		}

@@ -13,18 +13,18 @@ import (
 // 使用 Go flate.NewReader 作为 raw deflate inflater（等价于 C inflateInit2(-15)）
 // 严格按照 token.c:recv_deflated_token 的 r_init/r_idle/r_inflating/r_inflated 状态转换
 type cRecvDeflatedSim struct {
-	raw      io.Reader     // token 流的 reader（已剥除 mplex）
-	inflater io.ReadCloser // 持久 raw deflate inflater
-	inBuf    bytes.Buffer  // 当前 DEFLATED_DATA 块的压缩数据
-	inPos    int           // inBuf 中已喂给 inflate 的位置
-	state    int           // r_init=0, r_idle=1, r_inflating=2, r_inflated=3
-	savedFlag int          // saved flag（跨调用保存）
+	raw       io.Reader     // token 流的 reader（已剥除 mplex）
+	inflater  io.ReadCloser // 持久 raw deflate inflater
+	inBuf     bytes.Buffer  // 当前 DEFLATED_DATA 块的压缩数据
+	inPos     int           // inBuf 中已喂给 inflate 的位置
+	state     int           // r_init=0, r_idle=1, r_inflating=2, r_inflated=3
+	savedFlag int           // saved flag（跨调用保存）
 	hasSaved  bool
 }
 
 const (
-	rInit     = 0
-	rIdle     = 1
+	rInit      = 0
+	rIdle      = 1
 	rInflating = 2
 	rInflated  = 3
 )
@@ -46,7 +46,7 @@ func (s *cRecvDeflatedSim) inflateNoFlush() ([]byte, error) {
 	// 实际上，我们需要一个可以持续喂数据的 inflater
 	// Go flate.Reader 是 io.ReadCloser，可以通过 Reset 方法重置输入
 	// 但 Reset 会重置字典——这不对，我们需要持久字典
-	// 
+	//
 	// 替代方案：用 bytes.Buffer 作为 inflater 的输入源，但不 Reset，
 	// 而是把所有 DEFLATED_DATA 块的数据都追加到 buffer 中
 	// 这样 inflater 可以持续读取
@@ -198,7 +198,7 @@ func TestCReceiverCompatLarge(t *testing.T) {
 	// 生成 ~4MB 的伪随机数据（模拟 JS 文件）
 	var src bytes.Buffer
 	for i := 0; i < 500*1024; i++ {
-		src.WriteByte(byte(i%256))
+		src.WriteByte(byte(i % 256))
 		if i%50 == 0 {
 			src.WriteString("function() { return null; }")
 		}
