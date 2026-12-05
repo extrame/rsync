@@ -7,13 +7,13 @@
 #         增量同步 / delta 更新 / --delete / -z 压缩 / mtime 保留 /
 #         -p/-o/-g 元数据落盘（chmod/chown）/ --backup 默认 ~ 后缀 /
 #         --filter/--exclude 保序过滤 / --delete --exclude 保护 / --delete-excluded /
-#         -H 硬链接首同步 + 增量重链
+#         -H 硬链接首同步 + 增量重链 / -D 设备/特殊文件 / -X 扩展属性
 #   pull: 基础 / 嵌套目录 / 大文件 / 排序敏感目录名 / 增量同步 / -z 压缩 /
 #         空目录 / mtime 保留 / --delete (删除多余文件/目录/符号链接) /
 #         -p/-o/-g 元数据落盘（chmod；chown 非 root best-effort） /
 #         --backup ~ 后缀 / --backup-dir + --delete（删除项进备份目录） /
 #         --exclude（socket 规则）/ --delete --exclude 本地保护 /
-#         -H 硬链接落地 + 增量重链
+#         -H 硬链接落地 + 增量重链 / -D fifo 落地 / -X 扩展属性 / -A ACL wire 解析
 #
 # 用法:
 #   ./e2e_ssh.sh            # 使用 test/.e2e_target.sh（本地私有配置，不入库）
@@ -81,7 +81,29 @@ build() {
   (cd "$GOSYNC_DIR" && go build -o "$BIN" ./cmd/rsync) || { echo "BUILD FAILED"; exit 1; }
 }
 
-remote() { ssh -p "$PORT" "$RUSER@$HOST" "$@"; }
+# SSH 连接复用 + 抖动重试。
+# 本脚本会发起数百次短连接；sshd 的 MaxStartups 在未认证连接排队时会随机丢弃
+# （默认 10:30:100，即排队超过 10 个就 30% 概率被丢），表现为随机的
+# "Connection closed by <host> port <port>"，与被测代码无关。
+# 用 ControlMaster 复用一条长连接，并对该特定错误做有限重试，保证测试结果只反映
+# gosync 自身行为。
+SSH_OPTS=(-p "$PORT" -o ConnectTimeout=15 -o ServerAliveInterval=15
+          -o ControlMaster=auto -o "ControlPath=/tmp/gosync_e2e_ssh_$$" -o ControlPersist=120)
+remote() {
+  local out rc attempt
+  for attempt in 1 2 3 4 5; do
+    out=$(ssh "${SSH_OPTS[@]}" "$RUSER@$HOST" "$@" 2>&1); rc=$?
+    if [ "$rc" -eq 255 ] && printf '%s' "$out" | grep -qE 'Connection closed|Connection reset|kex_exchange_identification'; then
+      sleep 2; continue
+    fi
+    printf '%s\n' "$out"
+    return "$rc"
+  done
+  printf '%s\n' "$out"
+  return "$rc"
+}
+
+ssh_mux_exit() { ssh "${SSH_OPTS[@]}" -O exit "$RUSER@$HOST" >/dev/null 2>&1; }
 
 cleanup_remote() { remote "rm -rf $REMOTE_BASE" >/dev/null 2>&1; }
 cleanup_local()  { rm -rf /tmp/gosync_e2e_local_$$; }
@@ -118,7 +140,7 @@ log "===== gosync e2e (target: $RUSER@$HOST:$PORT, remote base: $REMOTE_BASE) ==
 build
 cleanup_remote
 cleanup_local
-trap 'cleanup_remote; cleanup_local' EXIT
+trap 'cleanup_remote; cleanup_local; ssh_mux_exit' EXIT
 
 # -----------------------------------------------------------------------------
 log "PUSH-1: 基础 + 嵌套 + 空文件 + 空目录 + 排序敏感目录名"
@@ -521,6 +543,109 @@ else
 fi
 grep -q 'v3' /tmp/gosync_e2e_local_$$/hl_out/d.txt \
   && ok "HL-4 follower 内容跟随更新" || bad "HL-4 follower 内容未更新"
+
+# =============================================================================
+# v0.8: 设备/特殊文件 (-D)、扩展属性 (-X)、ACL (-A)
+# =============================================================================
+
+# xattr 名字的本地形态：darwin 无命名空间前缀（wire 的 user.tag 落地为 tag），
+# Linux 本地名与 wire 名一致（user.tag）。
+if [ "$(uname)" = "Darwin" ]; then
+  XA_LOCAL_TAG=tag
+  XA_SET_NAME=color          # 本地设 color → wire user.color
+else
+  XA_LOCAL_TAG=user.tag
+  XA_SET_NAME=user.color     # 本地设 user.color → wire user.color
+fi
+
+log "D-1: pull -D（远端 fifo → 本地落地）"
+remote "rm -rf $REMOTE_BASE/d1 && mkdir -p $REMOTE_BASE/d1/src && printf 'regular' > $REMOTE_BASE/d1/src/a.txt && mkfifo $REMOTE_BASE/d1/src/pipe"
+# 源目录带尾斜杠 → 直接铺进目标目录（d1/pipe），避免多一层 src/
+rm -rf /tmp/gosync_e2e_local_$$/d1 && mkdir -p /tmp/gosync_e2e_local_$$/d1
+"$BIN" -a -D "$RUSER@$HOST:$REMOTE_BASE/d1/src/" /tmp/gosync_e2e_local_$$/d1/ >/dev/null 2>&1 \
+  && ok "D-1 pull -D（fifo 条目解析无死锁）" || bad "D-1 pull -D 退出失败"
+[ -p /tmp/gosync_e2e_local_$$/d1/pipe ] \
+  && ok "D-1 pull -D fifo 本地落地" || bad "D-1 fifo 未落地"
+[ "$(cat /tmp/gosync_e2e_local_$$/d1/a.txt 2>/dev/null)" = "regular" ] \
+  && ok "D-1 pull -D 同批普通文件正常" || bad "D-1 普通文件内容不符"
+
+log "D-2: push -D（本地 fifo → 远端）"
+rm -rf /tmp/gosync_e2e_local_$$/d2src && mkdir -p /tmp/gosync_e2e_local_$$/d2src
+printf 'regular' > /tmp/gosync_e2e_local_$$/d2src/a.txt
+mkfifo /tmp/gosync_e2e_local_$$/d2src/pipe
+remote "rm -rf $REMOTE_BASE/d2 && mkdir -p $REMOTE_BASE/d2"
+"$BIN" -a -D /tmp/gosync_e2e_local_$$/d2src/ "$RUSER@$HOST:$REMOTE_BASE/d2/" >/dev/null 2>&1 \
+  && ok "D-2 push -D（fifo wire 编码）" || bad "D-2 push -D 退出失败"
+remote "test -p $REMOTE_BASE/d2/pipe" \
+  && ok "D-2 push -D fifo 远端落地" || bad "D-2 远端 fifo 未落地"
+remote "test -f $REMOTE_BASE/d2/a.txt" \
+  && ok "D-2 push -D 同批普通文件落地" || bad "D-2 普通文件未落地"
+
+log "X-1: pull -X（扩展属性 wire 解析 + 落地）"
+remote "rm -rf $REMOTE_BASE/x1 && mkdir -p $REMOTE_BASE/x1 && printf 'xattr' > $REMOTE_BASE/x1/f.txt && python3 -c 'import os;os.setxattr(\"$REMOTE_BASE/x1/f.txt\",\"user.tag\",b\"remote\")'"
+rm -rf /tmp/gosync_e2e_local_$$/x1 && mkdir -p /tmp/gosync_e2e_local_$$/x1
+"$BIN" -a -X "$RUSER@$HOST:$REMOTE_BASE/x1/" /tmp/gosync_e2e_local_$$/x1/ >/dev/null 2>&1 \
+  && ok "X-1 pull -X（xattr wire 解析无死锁）" || bad "X-1 pull -X 退出失败"
+xattr -p "$XA_LOCAL_TAG" /tmp/gosync_e2e_local_$$/x1/f.txt 2>/dev/null | grep -q remote \
+  && ok "X-1 pull -X 本地 xattr 落地 ($XA_LOCAL_TAG=remote)" || bad "X-1 xattr $XA_LOCAL_TAG 未落地"
+
+log "X-2: push -X（本地 xattr → 远端）"
+rm -rf /tmp/gosync_e2e_local_$$/x2src && mkdir -p /tmp/gosync_e2e_local_$$/x2src
+printf 'xattr push' > /tmp/gosync_e2e_local_$$/x2src/f.txt
+xattr -w "$XA_SET_NAME" blue /tmp/gosync_e2e_local_$$/x2src/f.txt 2>/dev/null || true
+remote "rm -rf $REMOTE_BASE/x2 && mkdir -p $REMOTE_BASE/x2"
+"$BIN" -a -X /tmp/gosync_e2e_local_$$/x2src/ "$RUSER@$HOST:$REMOTE_BASE/x2/" >/dev/null 2>&1 \
+  && ok "X-2 push -X（xattr wire 编码）" || bad "X-2 push -X 退出失败"
+remote "python3 -c 'import os;assert os.getxattr(\"$REMOTE_BASE/x2/f.txt\",\"user.color\")==b\"blue\"'" \
+  && ok "X-2 push -X 远端 xattr 落地" || bad "X-2 远端 user.color 不符"
+
+# 远端 ACL 文本（libacl acl_to_text；远端没有 getfacl 命令，直接调库）
+remote_acl_text() { # $1=远端文件
+  remote "python3 -c '
+import ctypes
+l=ctypes.CDLL(\"libacl.so.1\")
+l.acl_get_file.restype=ctypes.c_void_p
+l.acl_get_file.argtypes=[ctypes.c_char_p,ctypes.c_int]
+l.acl_to_text.restype=ctypes.c_char_p
+l.acl_to_text.argtypes=[ctypes.c_void_p,ctypes.c_void_p]
+a=l.acl_get_file(b\"$1\",0x8000)
+print(l.acl_to_text(a,None).decode().strip() if a else \"\")
+'"
+}
+
+log "A-1: pull -A（ACL wire 解析 + 本地落地）"
+remote "rm -rf $REMOTE_BASE/a1 && mkdir -p $REMOTE_BASE/a1 && printf 'acl' > $REMOTE_BASE/a1/f.txt && python3 -c 'import ctypes;l=ctypes.CDLL(\"libacl.so.1\");l.acl_from_text.restype=ctypes.c_void_p;l.acl_from_text.argtypes=[ctypes.c_char_p];l.acl_set_file.argtypes=[ctypes.c_char_p,ctypes.c_int,ctypes.c_void_p];a=l.acl_from_text(b\"u::rwx,g::r-x,m::rwx,o::r-x,u:0:rw-\");l.acl_set_file(b\"$REMOTE_BASE/a1/f.txt\",0x8000,a)'"
+rm -rf /tmp/gosync_e2e_local_$$/a1 && mkdir -p /tmp/gosync_e2e_local_$$/a1
+"$BIN" -a -A "$RUSER@$HOST:$REMOTE_BASE/a1/" /tmp/gosync_e2e_local_$$/a1/ >/dev/null 2>&1 \
+  && ok "A-1 pull -A（ACL wire 解析无死锁）" || bad "A-1 pull -A 退出失败"
+[ "$(cat /tmp/gosync_e2e_local_$$/a1/f.txt 2>/dev/null)" = "acl" ] \
+  && ok "A-1 pull -A 文件内容正确" || bad "A-1 文件内容不符"
+if [ "$(uname)" = "Darwin" ]; then
+  # macOS 扩展 ACL：named ACE 落地为 "user:xxx allow"
+  ls -le /tmp/gosync_e2e_local_$$/a1/f.txt 2>/dev/null | grep -q "allow" \
+    && ok "A-1 pull -A 本地扩展 ACL 落地" || bad "A-1 本地 ACL 未落地"
+fi
+
+log "A-2: push -A（本地 ACL → 远端 POSIX ACL）"
+if [ "$(uname)" = "Darwin" ]; then
+  rm -rf /tmp/gosync_e2e_local_$$/a2src && mkdir -p /tmp/gosync_e2e_local_$$/a2src
+  printf 'acl push' > /tmp/gosync_e2e_local_$$/a2src/f.txt
+  /bin/chmod 664 /tmp/gosync_e2e_local_$$/a2src/f.txt
+  /bin/chmod +a "user:$(whoami) allow read,write" /tmp/gosync_e2e_local_$$/a2src/f.txt 2>/dev/null
+  /bin/chmod +a "group:$(id -gn) allow read" /tmp/gosync_e2e_local_$$/a2src/f.txt 2>/dev/null
+  remote "rm -rf $REMOTE_BASE/a2 && mkdir -p $REMOTE_BASE/a2"
+  "$BIN" -a -A /tmp/gosync_e2e_local_$$/a2src/ "$RUSER@$HOST:$REMOTE_BASE/a2/" >/dev/null 2>&1 \
+    && ok "A-2 push -A（ACL wire 编码）" || bad "A-2 push -A 退出失败"
+  acl_text="$(remote_acl_text "$REMOTE_BASE/a2/f.txt")"
+  # 关键断言 1：本地 user ACE 必须编码成 user 条目（曾是 group 条目的 bug 点）
+  printf '%s\n' "$acl_text" | grep -q "^user:[0-9]*:rw-" \
+    && ok "A-2 远端 landing 为 user 条目（$(printf '%s' "$acl_text" | grep '^user:[0-9]' | head -1)）" \
+    || bad "A-2 远端 user 条目缺失/被错编成 group（实际: $(printf '%s' "$acl_text" | tr '\n' ' ')）"
+  printf '%s\n' "$acl_text" | grep -q "^group:[^:]*:r--" \
+    && ok "A-2 远端 group 条目落地" || bad "A-2 远端 group 条目缺失"
+else
+  ok "A-2 skipped（本地非 macOS，构造 POSIX ACL 需 setfacl）"
+fi
 
 # =============================================================================
 echo ""

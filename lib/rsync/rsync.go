@@ -31,16 +31,24 @@ type RsyncOptions struct {
 	DeleteExcluded bool
 	// HardLinks -H：保留硬链接（push 分组编码 + 远端落盘；pull 解析 + 本地 link）
 	HardLinks bool
-	Delete         bool
-	Partial        bool
-	PartialDir     string
-	Backup         bool
-	BackupDir      string
-	Suffix         string
-	Update         bool
-	UpdateLinks    bool
-	PlacementLog   string
-	Progress       bool
+	// Devices -D：设备/特殊文件保留（push 编码 rdev + 远端 mknod；pull 解析 + 本地创建）。
+	// 上游 'D' 绑定 devices+specials，Specials 独立字段仅为 CLI 完整性保留。
+	Devices  bool
+	Specials bool
+	// Xattrs -X：扩展属性（≤32 字节值完整传输；长值的二次请求未实现）
+	Xattrs bool
+	// Acls -A：ACL（access + 目录 default）。
+	Acls         bool
+	Delete       bool
+	Partial      bool
+	PartialDir   string
+	Backup       bool
+	BackupDir    string
+	Suffix       string
+	Update       bool
+	UpdateLinks  bool
+	PlacementLog string
+	Progress     bool
 	// ProgressMode 由 --progress / --info=progress2 决定：
 	// PerFile（单文件实时行）、Total（全局全量进度行）、Off。
 	ProgressMode ProgressMode

@@ -82,7 +82,8 @@ func (s *ServerSender) Run() error {
 	}
 
 	// 2. 收集文件并发送 file list
-	files, err := CollectFilesToSend(s.srcDir, nil)
+	// 原生 server 模式尚未实现 -X（SSH 路径完整支持）；传 false 保持一致。
+	files, err := CollectFilesToSend(s.srcDir, nil, false, false)
 	if err != nil {
 		return fmt.Errorf("collect files: %w", err)
 	}

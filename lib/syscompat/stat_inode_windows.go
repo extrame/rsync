@@ -19,3 +19,23 @@ func StatNlink(info os.FileInfo) uint64 {
 func StatDevInoFromPath(path string) (uint64, uint64, bool) {
 	return 0, 0, false
 }
+
+// StatRdev Windows 没有 POSIX 设备号语义，返回 0,0,false。
+func StatRdev(info os.FileInfo) (uint32, uint32, bool) {
+	return 0, 0, false
+}
+
+// Mknod / Mkfifo Windows 上不支持 POSIX 设备节点创建。
+func Mknod(path string, mode uint32, rdevMajor, rdevMinor uint32) error {
+	return errUnsupportedNode
+}
+
+func Mkfifo(path string, mode uint32) error {
+	return errUnsupportedNode
+}
+
+var errUnsupportedNode = errorString("device/special file creation not supported on this platform")
+
+type errorString string
+
+func (e errorString) Error() string { return string(e) }

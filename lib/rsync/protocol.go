@@ -81,6 +81,9 @@ type Protocol struct {
 	preserveGID       bool
 	preserveLinks     bool
 	preserveHardLinks bool
+	preserveDevs      bool // -D：设备 + 特殊文件（上游 'D' 不区分两者）
+	preserveXattrs    bool // -X：扩展属性（远端须在 flist entry 尾部收发 xattr 字段）
+	preserveAcls      bool // -A：ACL（远端须在 flist entry 尾部收发 ACL 字段）
 }
 
 func NewProtocol() *Protocol {
@@ -103,6 +106,17 @@ func (p *Protocol) SetPreserveLinks(v bool) { p.preserveLinks = v }
 // SetPreserveHardLinks 设置 -H（硬链接）选项。双方必须一致：远端据此在
 // flist 中发送 XMIT_HLINKED 条目（pull）/执行硬链接落盘（push）。
 func (p *Protocol) SetPreserveHardLinks(v bool) { p.preserveHardLinks = v }
+
+// SetPreserveDevices 设置 -D（设备 + 特殊文件）选项。上游 server_options
+// 只发 'D' 一个字母（preserve_specials 在此被忽略），gosync 同样两者绑定。
+func (p *Protocol) SetPreserveDevices(v bool) { p.preserveDevs = v }
+
+// SetPreserveXattrs 设置 -X（扩展属性）。双方必须一致，否则 flist entry
+// 尾部的 xattr 字段会造成流错位。
+func (p *Protocol) SetPreserveXattrs(v bool) { p.preserveXattrs = v }
+
+// SetPreserveAcls 设置 -A（ACL）。
+func (p *Protocol) SetPreserveAcls(v bool) { p.preserveAcls = v }
 
 // shellQuote 用单引号包裹参数供远端 shell 解析，防止 ~ 被展开、
 // 空格被拆词。内部的单引号按 POSIX 惯例转义为 '\”。
@@ -259,6 +273,17 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		if p.preserveHardLinks {
 			opts += "H"
 		}
+		// -D：远端 receiver 据此 mknod/mkfifo 落盘设备/特殊文件
+		if p.preserveDevs {
+			opts += "D"
+		}
+		// -X：远端 receiver 据此在 flist entry 尾部读取 xattr 字段
+		if p.preserveXattrs {
+			opts += "X"
+		}
+		if p.preserveAcls {
+			opts += "A"
+		}
 		// --delete 作为独立长参数传递（不是短选项字符）
 		// 参考 options.c:2824-2846，仅 am_sender 时追加
 		deleteArg := ""
@@ -323,6 +348,17 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		// -H：远端 sender 据此在 flist 中发送 XMIT_HLINKED 条目
 		if p.preserveHardLinks {
 			opts += "H"
+		}
+		// -D：远端 sender 据此在 flist 中发送设备/特殊文件条目
+		if p.preserveDevs {
+			opts += "D"
+		}
+		// -X：远端 sender 据此在 flist entry 尾部写入 xattr 字段
+		if p.preserveXattrs {
+			opts += "X"
+		}
+		if p.preserveAcls {
+			opts += "A"
 		}
 		choiceArg := ""
 		if p.checksumChoiceOpt != "" {

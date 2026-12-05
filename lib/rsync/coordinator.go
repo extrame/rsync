@@ -28,6 +28,12 @@ type SyncCoordinator struct {
 	preserveGID   bool
 	// -H 硬链接保留（远端命令 + sender 分组编码）
 	preserveHardLinks bool
+	// -D 设备/特殊文件保留（远端命令 + sender rdev 编码）
+	preserveDevs bool
+	// -X 扩展属性保留（远端命令 + sender xattr 字段）
+	preserveXattrs bool
+	// -A ACL 保留
+	preserveAcls bool
 	// 实时进度模式（--progress / --info=progress2），client push 侧传入
 	progressMode ProgressMode
 	// --stats 线路字节计数（client push 侧）
@@ -62,6 +68,9 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 	sc.protocol.SetBackup(sc.backup, sc.backupDir, sc.suffix)
 	sc.protocol.SetPreserveMetadata(sc.preservePerms, sc.preserveUID, sc.preserveGID)
 	sc.protocol.SetPreserveHardLinks(sc.preserveHardLinks)
+	sc.protocol.SetPreserveDevices(sc.preserveDevs)
+	sc.protocol.SetPreserveXattrs(sc.preserveXattrs)
+	sc.protocol.SetPreserveAcls(sc.preserveAcls)
 	sc.protocol.SetChecksumChoice(sc.checksumChoice)
 	sc.protocol.SetCompressChoice(sc.compressChoice)
 	if err := sc.protocol.Connect(sc.sshConfig, remotePath, isSender); err != nil {
@@ -91,6 +100,9 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 		sc.sender.SetFilterRules(sc.filterRules)
 		sc.sender.SetDeleteExcluded(sc.deleteExcluded)
 		sc.sender.SetPreserveHardLinks(sc.preserveHardLinks)
+		sc.sender.SetPreserveDevices(sc.preserveDevs)
+		sc.sender.SetPreserveXattrs(sc.preserveXattrs)
+		sc.sender.SetPreserveAcls(sc.preserveAcls)
 		// 非 archive 模式下显式 -p/-o/-g 也要让 sender 发送对应元数据。
 		if !sc.archive {
 			sc.sender.SetPreserveUID(sc.preserveUID)
@@ -133,6 +145,15 @@ func (sc *SyncCoordinator) SetPreserveMetadata(perms, uid, gid bool) {
 
 // SetPreserveHardLinks 设置 -H（须在 Connect 前调用）。
 func (sc *SyncCoordinator) SetPreserveHardLinks(v bool) { sc.preserveHardLinks = v }
+
+// SetPreserveDevices 设置 -D（须在 Connect 前调用）。
+func (sc *SyncCoordinator) SetPreserveDevices(v bool) { sc.preserveDevs = v }
+
+// SetPreserveXattrs 设置 -X（须在 Connect 前调用）。
+func (sc *SyncCoordinator) SetPreserveXattrs(v bool) { sc.preserveXattrs = v }
+
+// SetPreserveAcls 设置 -A（须在 Connect 前调用）。
+func (sc *SyncCoordinator) SetPreserveAcls(v bool) { sc.preserveAcls = v }
 
 // SetAlgorithmChoices 设置显式校验和/压缩算法（须在 Connect 前调用）。
 func (sc *SyncCoordinator) SetAlgorithmChoices(checksum, compress string) {

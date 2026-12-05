@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+
+	"github.com/extrame/rsync/lib/syscompat"
 )
 
 // FileEntry 表示 rsync file list 中的一个条目
@@ -37,6 +39,12 @@ type FileEntry struct {
 	// 在排序后依然有效（名字跨排序稳定），弥补 wire 序索引与排序槽位的错位。
 	HlinkLeaderName string
 	Active          bool // 排序去重后是否仍激活（对应 F_IS_ACTIVE；去重保留槽位）
+	// Xattrs 是 -X 模式的扩展属性列表（wire ndx=0 时逐条读取）。
+	// 引用条目（ndx>0）由 FileListReader 的缓存还原，同样填到这里。
+	Xattrs []syscompat.XAttr
+	// AccessACL / DefaultACL 是 -A 模式的 ACL（nil 表示不涉及）。
+	AccessACL  *syscompat.ACL
+	DefaultACL *syscompat.ACL
 }
 
 // FileList 表示 rsync 的文件列表
@@ -59,17 +67,24 @@ type FileListReader struct {
 	prevModTime   int64
 	prevRdevMajor uint32
 	// preserve 标志 — 默认按 protocol 30 标准设置
-	preserveUID   bool
-	preserveGID   bool
-	preserveLinks bool
-	preserveDevs  bool
-	preserveSpecs bool
-	preserveAtime bool // atime 不是默认启用的
+	preserveUID    bool
+	preserveGID    bool
+	preserveLinks  bool
+	preserveDevs   bool
+	preserveSpecs  bool
+	preserveAtime  bool     // atime 不是默认启用的
+	preserveXattrs bool     // -X：扩展属性（entry 尾部字段）
+	preserveAcls   bool     // -A：ACL（entry 尾部字段）
+	aclCacheState  aclCache // ACL 去重缓存
+	// xattrSumLen 是缩写 xattr 值（>32 字节）的摘要字节数（默认 MD5=16）。
+	xattrSumLen int
+	// xattrCache 保存 ndx=0 的字面列表，供 ndx>0 的引用条目还原。
+	xattrCache [][]syscompat.XAttr
 	// -H 硬链接保留：必须与远端 sender 的 'H' 选项一致，否则
 	// XMIT_HLINKED 条目解析错位（缺失会死锁，多余会误读）
 	preserveHardLinks bool
-	incRecurse    bool
-	numericIDs    bool
+	incRecurse        bool
+	numericIDs        bool
 }
 
 // NewFileListReader 创建一个 FileListReader
@@ -85,6 +100,7 @@ func NewFileListReader(mplex *MultiplexedReader, compatFlags int32) *FileListRea
 		preserveLinks: false,
 		preserveDevs:  false,
 		preserveSpecs: false,
+		xattrSumLen:   16, // 默认 MD5；Receiver 会按协商 checksum 覆盖
 		incRecurse:    compatFlags&CF_INC_RECURSE != 0,
 		numericIDs:    false,
 	}
@@ -102,6 +118,17 @@ func (r *FileListReader) SetPreserveFlags(uid, gid, links, devs, specs bool) {
 // SetPreserveHardLinks 设置 -H（必须与远端 sender 的 'H' 选项一致）。
 func (r *FileListReader) SetPreserveHardLinks(v bool) { r.preserveHardLinks = v }
 
+// SetPreserveAcls 设置 -A（须与远端 sender 的 'A' 选项一致）。
+func (r *FileListReader) SetPreserveAcls(v bool) { r.preserveAcls = v }
+
+// SetPreserveXattrs 设置 -X 及缩写值的摘要长度（须与远端 sender 的协商算法一致）。
+func (r *FileListReader) SetPreserveXattrs(v bool, sumLen int) {
+	r.preserveXattrs = v
+	if sumLen > 0 {
+		r.xattrSumLen = sumLen
+	}
+}
+
 // ReadFileList 从 MultiplexedReader 读取完整的 file list
 // 参考 flist.c:recv_file_list (line 2600)
 // 注意：调用者应该先调用 mplex.EnableRawLog() 来记录原始字节
@@ -115,6 +142,7 @@ func (r *FileListReader) ReadFileList() (*FileList, error) {
 	flist := &FileList{
 		Entries: make([]FileEntry, 0),
 	}
+	r.aclCacheState.reset()
 
 	xferFlagsAsVarint := r.compatFlags&CF_VARINT_FLIST_FLAGS != 0
 
@@ -405,10 +433,14 @@ func (r *FileListReader) readOneFileEntry(xflags uint16, wireIdx int, wireEntrie
 	entry.GID = r.prevGID
 
 	// ==========================================
-	// 读取 rdev (设备文件或特殊文件)
-	// 注意：只要是设备/特殊文件就必须读取，不取决于 preserve 选项。
+	// 读取 rdev（flist.c:904-922 recv_file_entry）
+	// 仅字符/块设备携带 rdev 字段；fifo/socket（IS_SPECIAL）在
+	// protocol >= 31 起不再传输 rdev（flist.c:905 的条件），gosync
+	// 协商的协议为 30+，若对 special 也读两个 varint 会与 C sender
+	// 错位（v0.8 修复）。sender 未启用 -D 时根本不写这些字段，
+	// 但同样只在它写了设备条目时才读。
 	// ==========================================
-	if entry.IsDevice || entry.IsSpecial {
+	if entry.IsDevice && r.preserveDevs {
 		if xflags&XMIT_SAME_RDEV_MAJOR == 0 {
 			rdevMajor, err := r.mplex.ReadVarint30()
 			if err != nil {
@@ -447,7 +479,108 @@ func (r *FileListReader) readOneFileEntry(xflags uint16, wireIdx int, wireEntrie
 		}
 	}
 
+	// 读取 ACL（flist.c:1207 receive_acl，位于 checksum 之后、xattr 之前）：
+	// 非符号链接恒读 access ACL，目录额外读 default ACL。
+	if r.preserveAcls && !entry.IsSymlink {
+		acc, err := readRSyncACL(r.mplex, &r.aclCacheState.access, entry.Mode, false)
+		if err != nil {
+			return nil, fmt.Errorf("reading access ACL for %s: %w", entry.Name, err)
+		}
+		entry.AccessACL = acc
+		if entry.IsDir {
+			def, err := readRSyncACL(r.mplex, &r.aclCacheState.defaultACL, 0, true)
+			if err != nil {
+				return nil, fmt.Errorf("reading default ACL for %s: %w", entry.Name, err)
+			}
+			entry.DefaultACL = def
+		}
+	}
+
+	// ==========================================
+	// 读取 xattr（flist.c:1210 receive_xattr，位于 entry 尾部）
+	// wire 格式：varint(ndx+1)；ndx==0 → 字面列表 varint(count) +
+	// 每条 varint(name_len) + varint(datum_len) + name(含 '\0') + datum。
+	// 只保留 ≤32 字节的完整值；长值为缩写（datum_len>32 时只发 1+sumlen
+	// 字节的 digest + 二次请求），gosync 消费字节但不落地，避免流错位。
+	// ==========================================
+	if r.preserveXattrs {
+		xa, err := r.readXattrs()
+		if err != nil {
+			return nil, fmt.Errorf("reading xattrs for %s: %w", entry.Name, err)
+		}
+		entry.Xattrs = xa
+	}
+
 	return entry, nil
+}
+
+// readXattrs 读取一条 file entry 尾部的 xattr 字段，返回可落地的短值列表。
+// 引用条目（ndx>0）从 r.xattrCache 还原（缓存索引 = ndx-1）。
+func (r *FileListReader) readXattrs() ([]syscompat.XAttr, error) {
+	ndx, err := r.mplex.ReadVarint()
+	if err != nil {
+		return nil, err
+	}
+	if ndx > 0 {
+		idx := int(ndx) - 1
+		if idx < 0 || idx >= len(r.xattrCache) {
+			return nil, fmt.Errorf("xattr index %d out of range (%d cached)", idx, len(r.xattrCache))
+		}
+		return r.xattrCache[idx], nil
+	}
+	// ndx==0：字面列表
+	count, err := r.mplex.ReadVarint()
+	if err != nil {
+		return nil, err
+	}
+	list := make([]syscompat.XAttr, 0, int(count))
+	for i := int32(0); i < count; i++ {
+		nameLen, err := r.mplex.ReadVarint()
+		if err != nil {
+			return nil, err
+		}
+		datumLen, err := r.mplex.ReadVarint()
+		if err != nil {
+			return nil, err
+		}
+		// name 含结尾 '\0'
+		nameBuf := make([]byte, nameLen)
+		if _, err := io.ReadFull(r.mplex, nameBuf); err != nil {
+			return nil, err
+		}
+		if nameLen < 1 || nameBuf[nameLen-1] != 0 {
+			return nil, fmt.Errorf("invalid xattr name (missing trailing NUL)")
+		}
+		// datum_len > 32 为缩写：实际线上 1 + xattr_sum_len 字节，
+		// gosync 不实现二次请求，消费后跳过落地。
+		readLen := int(datumLen)
+		shortValue := true
+		if datumLen > 32 {
+			readLen = 1 + r.xattrSumLenValue()
+			shortValue = false
+		}
+		buf := make([]byte, readLen)
+		if _, err := io.ReadFull(r.mplex, buf); err != nil {
+			return nil, err
+		}
+		if shortValue {
+			list = append(list, syscompat.XAttr{
+				Name:  string(nameBuf[:len(nameBuf)-1]),
+				Value: buf,
+			})
+		}
+	}
+	r.xattrCache = append(r.xattrCache, list)
+	return list, nil
+}
+
+// xattrSumLen 返回缩写 xattr 值的摘要字节数（xattr_sum_nni 的长度）。
+// 默认 MD5 = 16；与 checksum choice 的一致性通过协商参数对齐。
+func (r *FileListReader) xattrSumLenValue() int {
+	if r.xattrSumLen > 0 {
+		return r.xattrSumLen
+	}
+	return 16
 }
 
 // fromWireMode 将 wire 格式的 mode 转换为内部格式

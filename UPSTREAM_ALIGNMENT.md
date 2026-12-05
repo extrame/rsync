@@ -75,7 +75,42 @@ v0.6 is not a port of a single upstream commit; it implements the rsync 3.2+ neg
 
 Baseline commit is unchanged: v0.6 added new protocol capability rather than porting commits newer than `df0bb4e`.
 
-## 5. Next incremental alignment procedure
+## 5. Protocol alignment for v0.8 (metadata: `-D` / `-X` / `-A`)
+
+Like v0.6, v0.8 is not a port of individual upstream commits but a source-level port of
+the metadata wire formats (reference: rsync 3.2.7 `/tmp/rsync-3.2.7`).
+
+| C source reference | gosync-side implementation | status |
+|---|---|---|
+| `flist.c:621-635` (send) / `904-922` (recv) device entry encoding (`XMIT_SAME_RDEV_MAJOR`, `write_varint30` major, always-written minor, no rdev for `IS_SPECIAL` on proto>=31) | `lib/rsync/sender.go` (`sendOneFileEntry`), `lib/rsync/flist_reader.go` (`readOneFileEntry`), `lib/syscompat/node_unix.go` (`StatRdev`) | ✅ verified (FIFO both directions vs. real 3.2.7) |
+| `generator.c:1615-1673` node materialization (`do_mknod` / `do_mkfifo`, `quick_check_ok`) | `lib/rsync/receiver.go` device/special branch, `lib/syscompat/node_unix.go` (`Mknod` / `Mkfifo`) | ✅ verified (non-root degrades to a warning like upstream) |
+| `xattrs.c:receive_xattr` / `send_xattr_request` / `recv_xattr_request` | `lib/rsync/sender.go` (`collectXattrs`, xattr block after the ACL field), `lib/rsync/flist_reader.go` (`readXattrs`), `lib/rsync/receiver.go` (4d landing) | ⚠️ values ≤32 bytes only — the abbreviated-digest secondary request is not implemented (skipped with a warning) |
+| `xattrs.c` index dedup (`varint(ndx+1)`, literal `varint(count)` list) | same files, per-ACL-style cache | ✅ verified |
+| `acls.c:send_rsync_acl` / `recv_rsync_acl` / `recv_acl_access` (`XFLAG_NAME_IS_USER=0x0002`, `XFLAG_NAME_FOLLOWS=0x0001`, `XMIT_*_OBJ` flags, `NO_ENTRY=0x80`) | `lib/rsync/acl.go` (`writeRSyncACL` / `readRSyncACL`), unit tests in `lib/rsync/acl_test.go` | ✅ verified |
+| `acls.c:rsync_acl_strip_perms` / `rsync_acl_fake_perms` / mask back-fill in `recv_rsync_acl` | `lib/rsync/acl.go` (`stripACL`), `lib/rsync/receiver.go` (mode-derived object bits before landing) | ✅ verified |
+| `acls.c:id_access_sorter` (users first, then by id — required by `SMB_ACL_NEED_SORT`) | `lib/rsync/acl.go` (`sortACLNames`, called from `CollectFilesToSend`) | ✅ verified (was a real bug: user entries landed as group entries) |
+| `lib/sysacls.c` `HAVE_OSX_ACLS` branch (`acl_get_entry` / `acl_get_qualifier` + `mbr_uuid_to_id`; `sys_acl_set_info` via `acl_create_entry` + `mbr_uid_to_uuid` + `acl_set_file(ACL_TYPE_EXTENDED)`) | `lib/syscompat/acl_darwin.go` (cgo, read + write) | ✅ verified (macOS → Linux → macOS round trip preserves named ACEs) |
+| Linux POSIX ACL xattr binary layout (`linux/posix_acl_xattr.h`: version 2 + `{u16 tag, u16 perm, u32 id}` entries) | `lib/syscompat/acl_linux.go` (pure Go, keeps `CGO_ENABLED=0` for linux builds) | ✅ verified |
+
+### Documented divergences
+
+1. **macOS xattr names gain a `user.` namespace on the wire.** macOS xattr names carry no
+   namespace prefix, while Linux `setxattr` rejects names without one. `XattrNameForWire`
+   adds `user.` on darwin (and `XattrNameFromWire` strips it back), so `tag` ↔ `user.tag`
+   round-trips. Upstream sends names verbatim and therefore loses macOS→Linux attributes.
+   `system.*` names are filtered on Linux, matching upstream's "non-root can only save the
+   user namespace" behavior.
+2. **macOS ACLs are extended (NFSv4-style) ACLs, not POSIX ACLs.** Only allow ACEs are
+   mapped; deny ACEs have no POSIX counterpart and are dropped, and the POSIX object
+   bits (`user_obj`/`group_obj`/`mask_obj`/`other_obj`) are carried by the file mode
+   instead (`GetFileACL` reports `NO_ENTRY` for all four). macOS↔macOS and
+   macOS↔Linux round trips preserve named user/group entries; deny semantics do not
+   survive a cross-platform hop.
+3. **xattr values longer than 32 bytes are skipped** (with a warning) because upstream
+   sends only `XSTATE_ABBREV` + digest for them and expects a `send_xattr_request`
+   round-trip, which is not implemented yet.
+
+## 6. Next incremental alignment procedure
 
 1. **Refresh the upstream repo**: `git -C /tmp/rsync-official fetch`; re-clone the mirror if the temp dir is gone.
 2. **List new commits**: `git log --date=short --pretty=format:"%h %ad %s" df0bb4e..HEAD`.

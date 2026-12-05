@@ -33,6 +33,16 @@ type Receiver struct {
 	// preserveLinks 决定 sender 是否在 file entry 内写符号链接目标；
 	// receiver 据此决定是否读取，缺失会导致 file list 解析错位死锁。
 	preserveLinks bool
+	// preserveDevs 决定设备/特殊文件是否落地（-D）。远端 sender 带 'D'
+	// 时 flist 中才会有设备条目，两端必须一致。
+	preserveDevs   bool
+	preserveXattrs bool
+	preserveAcls   bool
+	xattrSumLen    int // 缩写 xattr 值摘要字节数（与协商 checksum 一致）
+	// metaWarns 限制 -X/-A 落地失败的告警条数（上游 rsync 每文件一条，
+	// 这里前 20 条原样打印，之后只计数，避免刷屏掩盖真正的问题）。
+	metaWarns     int
+	metaWarnTotal int
 
 	// --backup 选项：覆盖/删除前把旧条目移到备份位置
 	backup BackupMode
@@ -324,6 +334,18 @@ func (r *Receiver) SetFilterRules(rs *filter.RuleSet) { r.filterRules = rs }
 // FileListReader 在 PullFromRemote 创建时读取此标志。
 func (r *Receiver) SetPreserveHardLinks(v bool) { r.preserveHardLinks = v }
 
+// SetPreserveDevices 设置 -D（设备 + 特殊文件）。须与远端命令的 'D' 一致。
+func (r *Receiver) SetPreserveDevices(v bool) { r.preserveDevs = v }
+
+// SetPreserveAcls 设置 -A。
+func (r *Receiver) SetPreserveAcls(v bool) { r.preserveAcls = v }
+
+// SetPreserveXattrs 设置 -X。sumLen 为协商 checksum 的字节数（缩写值摘要长度）。
+func (r *Receiver) SetPreserveXattrs(v bool, sumLen int) {
+	r.preserveXattrs = v
+	r.xattrSumLen = sumLen
+}
+
 // SetPartial 启用 --partial：传输中断时保留已接收的部分文件。
 // partialDir 为空时（纯 --partial）按官方语义以真实文件名保留，
 // 下次传输自动将其作为 delta basis；指定 --partial-dir 时保留到该目录。
@@ -607,7 +629,9 @@ func (r *Receiver) receiveCompressedTokens(basisPath string, blength int) ([]byt
 func (r *Receiver) ReceiveFileList() ([]FileToSend, error) {
 	var files []FileToSend
 	flReader := NewFileListReader(r.mplex, r.compatFlags)
-	flReader.SetPreserveFlags(r.preserveUID, r.preserveGID, r.preserveLinks, false, false)
+	flReader.SetPreserveFlags(r.preserveUID, r.preserveGID, r.preserveLinks, r.preserveDevs, r.preserveDevs)
+	flReader.SetPreserveXattrs(r.preserveXattrs, r.xattrSumLen)
+	flReader.SetPreserveAcls(r.preserveAcls)
 
 	flist, err := flReader.ReadFileList()
 	if err != nil {
@@ -830,8 +854,10 @@ func (r *Receiver) PullFromRemote() error {
 	}
 	flXferStart := time.Now()
 	flReader := NewFileListReader(r.mplex, r.compatFlags)
-	flReader.SetPreserveFlags(r.preserveUID, r.preserveGID, r.preserveLinks, false, false)
+	flReader.SetPreserveFlags(r.preserveUID, r.preserveGID, r.preserveLinks, r.preserveDevs, r.preserveDevs)
 	flReader.SetPreserveHardLinks(r.preserveHardLinks)
+	flReader.SetPreserveXattrs(r.preserveXattrs, r.xattrSumLen)
+	flReader.SetPreserveAcls(r.preserveAcls)
 	fl, err := flReader.ReadFileList()
 	if err != nil {
 		return fmt.Errorf("read file list: %w", err)
@@ -912,10 +938,42 @@ func (r *Receiver) PullFromRemote() error {
 	// 因为排序序不保证组首条目先被处理（如 a.txt 引用 b.txt 的组首）。
 	type hlinkFollower struct{ name, leader string }
 	var pendingHlinks []hlinkFollower
+	// -X 扩展属性落地：主循环只收集，循环后统一设置（此时文件/目录已就位）。
+	type xattrApply struct {
+		path   string
+		xattrs []syscompat.XAttr
+	}
+	var pendingXattrs []xattrApply
+	// -A ACL 落地：同样延后到主循环结束后统一设置。
+	type aclApply struct {
+		path  string
+		mode  uint32
+		isDir bool
+		acc   *syscompat.ACL
+		def   *syscompat.ACL
+	}
+	var pendingACLs []aclApply
 	for i := range fl.Entries {
 		entry := &fl.Entries[i]
 		if !entry.Active {
 			continue
+		}
+		// 收集 xattr（所有类型：普通文件/目录/符号链接/设备）。
+		if r.preserveXattrs && len(entry.Xattrs) > 0 {
+			pendingXattrs = append(pendingXattrs, xattrApply{
+				path:   filepath.Join(r.outputDir, entry.Name),
+				xattrs: entry.Xattrs,
+			})
+		}
+		// 收集 ACL（非符号链接）。
+		if r.preserveAcls && !entry.IsSymlink && entry.AccessACL != nil {
+			pendingACLs = append(pendingACLs, aclApply{
+				path:  filepath.Join(r.outputDir, entry.Name),
+				mode:  entry.Mode,
+				isDir: entry.IsDir,
+				acc:   entry.AccessACL,
+				def:   entry.DefaultACL,
+			})
 		}
 		r.entriesSeen++
 		// generator 每检查完一个条目（传输或跳过）都递减 progress2 的 to-chk
@@ -1011,11 +1069,54 @@ func (r *Receiver) PullFromRemote() error {
 			}
 			pendingHlinks = append(pendingHlinks, hlinkFollower{name: entry.Name, leader: entry.HlinkLeaderName})
 
-		case entry.Mode&0170000 == 0040000|0020000 && false:
-			// 设备文件占位（不支持）
+		case (entry.IsDevice || entry.IsSpecial) && r.preserveDevs:
+			// -D 设备/特殊文件落地（generator.c:1615-1673：设备用 rdev
+			// mknod，fifo 用 mkfifo，socket 用 mknod(S_IFSOCK)；后两者
+			// 与设备通常都需要 root，失败时降级为警告而非中断）。
+			// 不请求传输：generator 对这类条目只 itemize 本地创建结果。
+			nodePath := filepath.Join(r.outputDir, entry.Name)
+			destInfo, statErr := os.Lstat(nodePath)
+			isNew := statErr != nil
+			if statErr == nil {
+				// 已存在：类型一致且 mtime 未变则跳过（quick_check_ok），
+				// 否则删除重建。
+				wantType := destInfo.Mode() & os.ModeType
+				gotType := nodeModeType(entry.Mode)
+				if wantType == gotType &&
+					destInfo.ModTime().Unix() == entry.ModTime {
+					continue
+				}
+				if err := os.Remove(nodePath); err != nil {
+					return fmt.Errorf("remove stale node %s: %w", entry.Name, err)
+				}
+			}
+			if entry.IsDevice {
+				if err := syscompat.Mknod(nodePath, entry.Mode, entry.RdevMajor, entry.RdevMinor); err != nil {
+					debugf("[PULL] warning: mknod %s (0%o, %d:%d): %v\n",
+						nodePath, entry.Mode, entry.RdevMajor, entry.RdevMinor, err)
+					continue
+				}
+			} else if entry.Mode&0170000 == 0010000 {
+				if err := syscompat.Mkfifo(nodePath, entry.Mode&07777); err != nil {
+					debugf("[PULL] warning: mkfifo %s: %v\n", nodePath, err)
+					continue
+				}
+			} else {
+				if err := syscompat.Mknod(nodePath, entry.Mode, 0, 0); err != nil {
+					debugf("[PULL] warning: mknod socket %s: %v\n", nodePath, err)
+					continue
+				}
+			}
+			r.applyFileMetadata(nodePath, entry.Mode, entry.UID, entry.GID, false)
+			fmt.Printf("created %s: %s\n", nodeKindName(entry.Mode), entry.Name)
+			if isNew {
+				if err := r.sendNonTransferRequest(i, entry.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW); err != nil {
+					return err
+				}
+			}
 
 		default:
-			// 普通文件（含设备/特殊文件的降级处理）：完整传输
+			// 普通文件（未启用 -D 时的设备/特殊文件条目也走这里跳过）
 			if !entry.IsDir && !entry.IsSymlink && (entry.IsDevice || entry.IsSpecial) {
 				debugf("[PULL] warning: skipping %s (device/special not supported)\n", entry.Name)
 				continue
@@ -1061,6 +1162,63 @@ func (r *Receiver) PullFromRemote() error {
 		}
 		r.createdLinks++
 		fmt.Printf("created hardlink: %s => %s\n", h.name, h.leader)
+	}
+
+	// 4d. -X 扩展属性落地：对文件/目录上存在的条目设置 user.* xattr。
+	// 符号链接用 lsetxattr 语义（x/sys/unix.Setxattr 默认不跟随链接吗？
+	// 为避免跟随，符号链接跳过 xattr 落地——与上游 -X 对 symlink 的行为
+	// 差异可接受，且 macOS 符号链接 xattr 支持有限）。
+	for _, xa := range pendingXattrs {
+		if _, err := os.Lstat(xa.path); err != nil {
+			continue // 条目未落地（如权限不足设备），跳过
+		}
+		for _, attr := range xa.xattrs {
+			localName := syscompat.XattrNameFromWire(attr.Name)
+			if err := syscompat.SetXattr(xa.path, localName, attr.Value); err != nil {
+				r.warnMeta("set_xattr %s on %s: %v", localName, xa.path, err)
+			}
+		}
+	}
+
+	// 4e. -A ACL 落地：先补齐可从 mode 推导的 obj perms
+	// （user_obj=mode>>6、other_obj=mode&7，group_obj/mask 按上游恢复），
+	// 再写入 access ACL；目录的 default ACL 单独处理。
+	for _, a := range pendingACLs {
+		if _, err := os.Lstat(a.path); err != nil {
+			continue
+		}
+		acc := a.acc
+		if acc != nil {
+			acc = &syscompat.ACL{UserObj: acc.UserObj, GroupObj: acc.GroupObj, MaskObj: acc.MaskObj, OtherObj: acc.OtherObj, Names: acc.Names}
+			if acc.UserObj == aclNoEntry {
+				acc.UserObj = int((a.mode >> 6) & 7)
+			}
+			if acc.OtherObj == aclNoEntry {
+				acc.OtherObj = int(a.mode & 7)
+			}
+			if acc.GroupObj == aclNoEntry {
+				acc.GroupObj = int((a.mode >> 3) & 7)
+			}
+			if acc.MaskObj == aclNoEntry && len(acc.Names) > 0 {
+				acc.MaskObj = int((a.mode >> 3) & 7)
+			}
+			if err := syscompat.SetFileACL(a.path, acc); err != nil {
+				r.warnMeta("set_acl %s: %v", a.path, err)
+			}
+		}
+		if a.isDir && a.def != nil {
+			if a.def.UserObj == aclNoEntry && len(a.def.Names) == 0 {
+				if err := syscompat.RemoveDefaultACL(a.path); err != nil {
+					r.warnMeta("del_def_acl %s: %v", a.path, err)
+				}
+			} else if err := syscompat.SetDefaultACL(a.path, a.def); err != nil {
+				r.warnMeta("set_def_acl %s: %v", a.path, err)
+			}
+		}
+	}
+	if r.metaWarnTotal > r.metaWarns {
+		fmt.Fprintf(os.Stderr, "rsync warning: %d more -X/-A metadata warnings suppressed\n",
+			r.metaWarnTotal-r.metaWarns)
 	}
 
 	// progress2：传输全部结束后打印最终全局行。
@@ -1494,5 +1652,49 @@ func (r *Receiver) compressedReaderPull(basisData []byte, blength, remainder, fi
 			return nil, fmt.Errorf("read compressed token: %w", err)
 		}
 		return data, nil
+	}
+}
+
+// warnMeta 打印 -X/-A 落地失败告警：前 20 条原样输出，之后只累计，
+// 收尾时打印被抑制的条数（避免大量同类失败刷屏）。
+func (r *Receiver) warnMeta(format string, args ...any) {
+	r.metaWarnTotal++
+	if r.metaWarns >= 20 {
+		return
+	}
+	r.metaWarns++
+	fmt.Fprintf(os.Stderr, "rsync warning: "+format+"\n", args...)
+}
+
+// nodeModeType 将 wire 上的 Unix mode（S_IFxxx 位）映射为 Go os.FileMode
+// 的类型位，用于 -D 设备/特殊文件的类型比对（quick_check_ok 语义）。
+func nodeModeType(unixMode uint32) os.FileMode {
+	switch unixMode & 0170000 {
+	case 0020000: // S_IFCHR
+		return os.ModeDevice | os.ModeCharDevice
+	case 0060000: // S_IFBLK
+		return os.ModeDevice
+	case 0010000: // S_IFIFO
+		return os.ModeNamedPipe
+	case 0140000: // S_IFSOCK
+		return os.ModeSocket
+	default:
+		return 0
+	}
+}
+
+// nodeKindName 返回设备/特殊文件的可读类型名（创建日志用）。
+func nodeKindName(unixMode uint32) string {
+	switch unixMode & 0170000 {
+	case 0020000:
+		return "char device"
+	case 0060000:
+		return "block device"
+	case 0010000:
+		return "fifo"
+	case 0140000:
+		return "socket"
+	default:
+		return "node"
 	}
 }

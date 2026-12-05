@@ -26,20 +26,24 @@ type Sender struct {
 	lastFname    string // 上一个文件名，用于 SAME_NAME 优化
 
 	// preserve 选项（对应 -a 的各个子选项）
-	preserveUID   bool
-	preserveGID   bool
-	preserveAtime bool
-	preserveLinks bool
-	preserveDevs  bool
-	preserveSpecs bool
+	preserveUID    bool
+	preserveGID    bool
+	preserveAtime  bool
+	preserveLinks  bool
+	preserveDevs   bool
+	preserveSpecs  bool
+	preserveXattrs bool     // -X：扩展属性（≤32 字节值完整传输；长值跳过）
+	preserveAcls   bool     // -A：ACL（access + 目录 default）
+	aclCacheState  aclCache // ACL 去重缓存（每条 file list 独立）
 	// -H 硬链接保留：非目录且 nlink>1 的条目参与分组（flist.c:1471）
 	preserveHardLinks bool
-	numericIDs    bool // --numeric-ids，不发送/接收用户名组名
+	numericIDs        bool // --numeric-ids，不发送/接收用户名组名
 
 	// 上一个文件的 uid/gid/atime，用于 SAME_* 优化
-	prevUID   uint32
-	prevGID   uint32
-	prevAtime int64
+	prevUID       uint32
+	prevGID       uint32
+	prevAtime     int64
+	prevRdevMajor uint32 // 上一个设备条目的 rdev major（XMIT_SAME_RDEV_MAJOR 优化）
 
 	// id list：收集所有出现过的 uid/gid，用于发送 id list
 	uidList map[uint32]string
@@ -229,6 +233,12 @@ func (s *Sender) SetPreserveLinks(v bool) { s.preserveLinks = v }
 
 // SetPreserveDevices 设置是否保留设备文件（对应 -D 或 -a）
 func (s *Sender) SetPreserveDevices(v bool) { s.preserveDevs = v }
+
+// SetPreserveXattrs 设置 -X（扩展属性）。
+func (s *Sender) SetPreserveXattrs(v bool) { s.preserveXattrs = v }
+
+// SetPreserveAcls 设置 -A（ACL）。
+func (s *Sender) SetPreserveAcls(v bool) { s.preserveAcls = v }
 
 // SetNumericIDs 设置是否使用数字 ID（对应 --numeric-ids）
 // 启用后不发送用户名/组名，只发送数字 uid/gid
@@ -909,6 +919,19 @@ func (s *Sender) ForwardToReceiver(ndx int32, iflags uint16, meta *BlockMetadata
 		WriteSumHead(&buf, meta.Count, meta.BlockLength, meta.S2Length, meta.Remainder)
 	}
 
+	// ITEM_REPORT_XATTR：C sender 在 read_ndx_and_attrs 消费 generator 的
+	// xattr 请求后，会调用 send_xattr_request(fname, file, f_out) 把完整
+	// 长值发给 receiver（receiver.c:607 recv_xattr_request 期待）。
+	// gosync 只传 ≤32 字节值（无 abbrev），因此请求恒为空，写 1 字节 0
+	// 终止即可；否则 receiver 侧从 sum_head/token 流误读导致错位。
+	if s.preserveXattrs && iflags&ITEM_REPORT_XATTR != 0 {
+		wantXattrOptim := s.proto >= 31
+		hasXnameLocal := iflags&ITEM_XNAME_FOLLOWS != 0 && iflags&ITEM_LOCAL_CHANGE != 0
+		if !(wantXattrOptim && hasXnameLocal) {
+			buf.WriteByte(0)
+		}
+	}
+
 	// 通过 multiplexed MSG_DATA 帧发送
 	_, err := WriteMultiplexed(s.writer, buf.Bytes())
 	return err
@@ -1061,9 +1084,19 @@ type FileToSend struct {
 	LinkTarget string
 	IsSymlink  bool
 
+	// -D 设备文件的 rdev（仅 S_IFCHR/S_IFBLK 条目有效；fifo/socket 在
+	// proto>=31 不携带 rdev 字段，见 send_file_entry flist.c:621-635）。
+	RdevMajor uint32
+	RdevMinor uint32
+	// -X 扩展属性（仅 ≤32 字节值完整传输；长值跳过，见 collectXattrs）。
+	Xattrs []syscompat.XAttr
+	// -A ACL（access + 目录 default）。
+	AccessACL  *syscompat.ACL
+	DefaultACL *syscompat.ACL
+
 	// -H 硬链接信息（CollectFilesToSend 填充，SendFileList 分组后标注）
-	Dev  uint64
-	Ino  uint64
+	Dev   uint64
+	Ino   uint64
 	Nlink uint64
 	// HlinkLeaderNdx 是组首条目在排序后 file list 中的绝对 NDX
 	//（"." 顶层条目占 ndx 0，普通条目从 1 开始）；-1 表示非硬链接条目。
@@ -1074,6 +1107,7 @@ type FileToSend struct {
 }
 
 func (s *Sender) SendFileList(files []FileToSend) error {
+	s.aclCacheState.reset()
 	// 关键：按 rsync 排序语义排序后再发送。
 	// server 收到 flist 后会调用 flist_sort_and_clean 排序，其 generator
 	// 回传的 NDX 引用的是"排序后"的数组位置（wire 顺序 ≠ 索引顺序，
@@ -1095,10 +1129,10 @@ func (s *Sender) SendFileList(files []FileToSend) error {
 	// 当 --delete 启用时，receiver 端的 generator 需要这个目录条目来执行 delete
 	// 目录条目带 XMIT_TOP_DIR（不设 XMIT_NO_CONTENT_DIR），receiver 会设置 FLAG_CONTENT_DIR
 	dotDir := FileToSend{
-		Name:           ".",
-		Mode:           0x41ED, // S_IFDIR | 0755
-		UID:            s.prevUID,
-		GID:            s.prevGID,
+		Name: ".",
+		Mode: 0x41ED, // S_IFDIR | 0755
+		UID:  s.prevUID,
+		GID:  s.prevGID,
 		// 显式置 -1：零值 0 会被 sendOneFileEntry 的 follower 条件
 		// （HlinkLeaderNdx >= 0）误判为硬链接缩写条目，导致远端
 		// "hard-link reference out of range: 0 (0)"。
@@ -1334,6 +1368,18 @@ func (s *Sender) sendOneFileEntry(file FileToSend) error {
 		xflags |= XMIT_SAME_ATIME
 	}
 
+	// -D 设备条目：rdev major 与上一设备条目相同时置位 XMIT_SAME_RDEV_MAJOR
+	// （flist.c:435-448：static rdev_major 仅在设备条目间比较/更新；
+	// proto>=31 的 fifo/socket 条目不携带 rdev 字段，不参与此优化）
+	isDevice := file.Mode&0170000 == 0020000 || file.Mode&0170000 == 0060000
+	if isDevice && s.preserveDevs {
+		if file.RdevMajor == s.prevRdevMajor {
+			xflags |= XMIT_SAME_RDEV_MAJOR
+		} else {
+			s.prevRdevMajor = file.RdevMajor
+		}
+	}
+
 	// 如果没有 SAME_NAME 标志且 xflags 低字节为 0，添加 XMIT_TOP_DIR
 	if (xflags & 0xFF) == 0 {
 		xflags |= XMIT_TOP_DIR
@@ -1459,6 +1505,17 @@ func (s *Sender) sendOneFileEntry(file FileToSend) error {
 		// 注意：XMIT_GROUP_NAME_FOLLOWS 暂不支持
 	}
 
+	// 写入 rdev（-D 设备条目，flist.c:621-635）：
+	//   major 在 XMIT_SAME_RDEV_MAJOR 未置位时写 varint30；minor 总是写 varint。
+	//   proto>=31 时 fifo/socket 条目不携带 rdev 字段（C 端 IS_SPECIAL 分支
+	//   仅 protocol_version < 31 才写），gosync 协商的协议为 30+，照此实现。
+	if s.preserveDevs && isDevice {
+		if xflags&XMIT_SAME_RDEV_MAJOR == 0 {
+			buf.Write(EncodeVarint(int32(file.RdevMajor)))
+		}
+		buf.Write(EncodeVarint(int32(file.RdevMinor)))
+	}
+
 	// 写入 symlink 目标 (flist.c:651-653 send_file_entry)
 	// 仅当 preserve_links 且条目为 S_IFLNK 时写：varint30(len) + 原始字节。
 	// 对端 recv_file_entry (flist.c:953) 在 preserve_links && S_ISLNK 时读取，
@@ -1469,6 +1526,39 @@ func (s *Sender) sendOneFileEntry(file FileToSend) error {
 		link := []byte(file.LinkTarget)
 		buf.Write(EncodeVarint(int32(len(link)))) // varint30 与 varint 等价（ReadVarint30→ReadVarint）
 		buf.Write(link)
+	}
+
+	// 写入 ACL（flist.c:1654 send_acl，位于 symlink 之后、xattr 之前）：
+	// 非符号链接条目恒写 access ACL，目录额外写 default ACL。
+	if s.preserveAcls && !file.IsSymlink {
+		acc := file.AccessACL
+		if acc == nil {
+			acc = fakeACL(file.Mode)
+		}
+		writeRSyncACL(&buf, acc, &s.aclCacheState.access)
+		if file.Mode&0170000 == 0040000 {
+			def := file.DefaultACL
+			if def == nil {
+				def = &syscompat.ACL{UserObj: aclNoEntry, GroupObj: aclNoEntry, MaskObj: aclNoEntry, OtherObj: aclNoEntry}
+			}
+			writeRSyncACL(&buf, def, &s.aclCacheState.defaultACL)
+		}
+	}
+
+	// 写入 xattr（flist.c:1660 send_xattr，位于 entry 尾部）：
+	// 始终写 varint(0) 表示 literal follows（不做去重，C 端 ndx=0 分支合法），
+	// 后跟 varint(count) + 每条 varint(name_len) + varint(datum_len) +
+	// name(含 '\0') + value。只传 ≤32 字节值（collectXattrs 已过滤）。
+	if s.preserveXattrs {
+		buf.Write(EncodeVarint(0))
+		buf.Write(EncodeVarint(int32(len(file.Xattrs))))
+		for _, xa := range file.Xattrs {
+			name := xa.Name + "\x00"
+			buf.Write(EncodeVarint(int32(len(name))))
+			buf.Write(EncodeVarint(int32(len(xa.Value))))
+			buf.WriteString(name)
+			buf.Write(xa.Value)
+		}
 	}
 
 	// 更新上一个文件的 uid/gid/atime 供下一个条目使用
@@ -1491,8 +1581,40 @@ func (s *Sender) sendOneFileEntry(file FileToSend) error {
 	return err
 }
 
-func CollectFilesToSend(srcDir string, rules *filter.RuleSet) ([]FileToSend, error) {
+// collectXattrs 读取 path 上的 xattr，返回值列表与被跳过的「超长值」条数。
+//
+// 只收集 ≤32 字节的值：上游对超过 MAX_FULL_DATUM(32) 的值只发送
+// XSTATE_ABBREV + 摘要，接收端再通过 send_xattr_request 二次索取完整值。
+// 该二次请求的协商路径尚未实现（见 README "Not implemented"），因此这里
+// 直接跳过并在收集结束后统一告警，避免「静默丢属性」。
+func collectXattrs(path string) ([]syscompat.XAttr, int) {
+	names, err := syscompat.ListXattrs(path)
+	if err != nil || len(names) == 0 {
+		return nil, 0
+	}
+	var out []syscompat.XAttr
+	skipped := 0
+	for _, name := range names {
+		value, err := syscompat.GetXattr(path, name)
+		if err != nil {
+			continue
+		}
+		if len(value) > 32 {
+			debugf("[XATTR] skip long value %s on %s (%d bytes)\n", name, path, len(value))
+			skipped++
+			continue
+		}
+		out = append(out, syscompat.XAttr{
+			Name:  syscompat.XattrNameForWire(name),
+			Value: value,
+		})
+	}
+	return out, skipped
+}
+
+func CollectFilesToSend(srcDir string, rules *filter.RuleSet, preserveXattrs, preserveAcls bool) ([]FileToSend, error) {
 	var files []FileToSend
+	skippedLongXattrs := 0
 	hasRules := rules != nil && len(rules.Rules()) > 0
 
 	err := filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
@@ -1526,6 +1648,8 @@ func CollectFilesToSend(srcDir string, rules *filter.RuleSet) ([]FileToSend, err
 
 		var data []byte
 		var linkTarget string
+		size := info.Size()
+		isSpecial := !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0
 		if info.Mode().IsRegular() {
 			data, err = os.ReadFile(path)
 			if err != nil {
@@ -1537,6 +1661,46 @@ func CollectFilesToSend(srcDir string, rules *filter.RuleSet) ([]FileToSend, err
 			linkTarget, err = os.Readlink(path)
 			if err != nil {
 				return err
+			}
+		} else if isSpecial {
+			// 设备/特殊文件：上游 make_file 将 st_size 置 0（flist.c:1450-1453），
+			// fifo/socket/block 设备的 st_size 值无意义且对端忽略。
+			size = 0
+		}
+
+		// 设备号（-D）：仅字符/块设备有效，fifo/socket 忽略
+		var rdevMajor, rdevMinor uint32
+		if mode&0170000 == 0020000 || mode&0170000 == 0060000 {
+			if maj, min, ok := syscompat.StatRdev(info); ok {
+				rdevMajor, rdevMinor = maj, min
+			}
+		}
+
+		// 扩展属性（-X）：读取所有 user.* xattr；只传 ≤32 字节值，
+		// 长值需 C 端二次请求机制（未实现），跳过并 debug 告警。
+		var xattrs []syscompat.XAttr
+		if preserveXattrs {
+			var skipped int
+			xattrs, skipped = collectXattrs(path)
+			skippedLongXattrs += skipped
+		}
+
+		// ACL（-A）：读取 access ACL；目录额外读 default ACL。
+		var accACL, defACL *syscompat.ACL
+		if preserveAcls && !info.IsDir() && info.Mode()&os.ModeSymlink != 0 {
+			// 符号链接：上游 preserve_acls && !S_ISLNK 才发送，跳过。
+		} else if preserveAcls {
+			accACL, _ = syscompat.GetFileACL(path)
+			if info.IsDir() {
+				defACL, _ = syscompat.GetDefaultACL(path)
+			}
+			// strip_perms：去掉可从 mode 推导的 obj perms（flist.c:send_acl）。
+			if accACL != nil {
+				stripACL(accACL, mode)
+				sortACLNames(accACL)
+			}
+			if defACL != nil {
+				sortACLNames(defACL)
 			}
 		}
 
@@ -1552,7 +1716,7 @@ func CollectFilesToSend(srcDir string, rules *filter.RuleSet) ([]FileToSend, err
 
 		files = append(files, FileToSend{
 			Name:       relPath,
-			Size:       info.Size(),
+			Size:       size,
 			Mode:       mode,
 			ModTime:    info.ModTime().Unix(),
 			UID:        uid,
@@ -1560,6 +1724,11 @@ func CollectFilesToSend(srcDir string, rules *filter.RuleSet) ([]FileToSend, err
 			Data:       data,
 			LinkTarget: linkTarget,
 			IsSymlink:  info.Mode()&os.ModeSymlink != 0,
+			RdevMajor:  rdevMajor,
+			RdevMinor:  rdevMinor,
+			Xattrs:     xattrs,
+			AccessACL:  accACL,
+			DefaultACL: defACL,
 			Dev:        dev,
 			Ino:        ino,
 			Nlink:      nlink,
@@ -1567,6 +1736,12 @@ func CollectFilesToSend(srcDir string, rules *filter.RuleSet) ([]FileToSend, err
 
 		return nil
 	})
+
+	if skippedLongXattrs > 0 {
+		fmt.Fprintf(os.Stderr,
+			"rsync warning: %d extended attribute value(s) larger than 32 bytes were skipped "+
+				"(abbreviated-value request round-trip is not implemented)\n", skippedLongXattrs)
+	}
 
 	return files, err
 }
@@ -1587,7 +1762,7 @@ func CollectFilesToSend(srcDir string, rules *filter.RuleSet) ([]FileToSend, err
 // 关键：本方法是测试与生产共用的 sender 高层入口，避免在调用方重新编排协议步骤。
 func (s *Sender) SendFiles(srcDir string) error {
 	flGenStart := time.Now()
-	files, err := CollectFilesToSend(srcDir, s.filterRules)
+	files, err := CollectFilesToSend(srcDir, s.filterRules, s.preserveXattrs, s.preserveAcls)
 	if err != nil {
 		return fmt.Errorf("collect files: %w", err)
 	}
@@ -1727,6 +1902,25 @@ func (s *Sender) SendFiles(srcDir string) error {
 			if iflags&ITEM_XNAME_FOLLOWS != 0 {
 				if _, err := readVString(s.mplex); err != nil {
 					return fmt.Errorf("read xname for ndx=%d: %w", ndx, err)
+				}
+			}
+			// ITEM_REPORT_XATTR：generator 在 itemize 后附 send_xattr_request
+			// 序列（xattrs.c:623：varint(num 差) 列表 + byte(0) 终止）。
+			// 条件对齐 generator.c:587-590：
+			//   preserve_xattrs && iflags&(REPORT_XATTR|TRANSFER) &&
+			//   !(want_xattr_optim && XNAME_FOLLOWS && LOCAL_CHANGE)
+			// 时 generator 才写 payload（fd=sock_f_out）。gosync 的 eFlag
+			// 无 'x'，proto>=31 → want_xattr_optim=1。
+			// gosync 只传 ≤32 字节完整值（无 abbrev），列表恒为空，
+			// 只需消费终止 byte(0)；不消费会让 sum_head 从此处错位。
+			wantXattrOptim := s.proto >= 31
+			hasXnameLocal := iflags&ITEM_XNAME_FOLLOWS != 0 && iflags&ITEM_LOCAL_CHANGE != 0
+			generatorSendsXattrReq := s.preserveXattrs &&
+				iflags&(ITEM_REPORT_XATTR|ITEM_TRANSFER) != 0 &&
+				!(wantXattrOptim && hasXnameLocal)
+			if generatorSendsXattrReq {
+				if _, err := s.mplex.ReadVarint(); err != nil {
+					return fmt.Errorf("read xattr request terminator for ndx=%d: %w", ndx, err)
 				}
 			}
 			debugf("[SEND] got iflags=0x%04X for ndx=%d\n", iflags, ndx)

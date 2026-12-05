@@ -47,6 +47,8 @@ type Options struct {
 	Group          bool
 	Devices        bool
 	Specials       bool
+	Xattrs         bool
+	Acls           bool
 	Existing       bool
 	IgnoreExisting bool
 	MaxSize        string
@@ -162,6 +164,9 @@ func (p *Parser) setupFlags() {
 	fs.BoolVarP(&p.options.Group, "group", "g", false, "preserve group")
 	fs.BoolVar(&p.options.Devices, "devices", false, "preserve devices")
 	fs.BoolVar(&p.options.Specials, "specials", false, "preserve specials")
+	fs.BoolVarP(&p.options.Devices, "D", "D", false, "preserve devices and specials (-D)")
+	fs.BoolVarP(&p.options.Xattrs, "xattrs", "X", false, "preserve extended attributes")
+	fs.BoolVarP(&p.options.Acls, "acls", "A", false, "preserve ACLs")
 	fs.BoolVar(&p.options.Existing, "existing", false, "skip creating new files")
 	fs.BoolVar(&p.options.IgnoreExisting, "ignore-existing", false, "skip existing files")
 	fs.StringVar(&p.options.MaxSize, "max-size", "", "max file size")
@@ -338,6 +343,12 @@ func BuildArgv(options *Options, source []string, dest string) []string {
 	}
 	if options.Specials {
 		argv = append(argv, "--specials")
+	}
+	if options.Xattrs {
+		argv = append(argv, "--xattrs")
+	}
+	if options.Acls {
+		argv = append(argv, "--acls")
 	}
 
 	// filter 规则不经 argv 转发：官方 rsync 的 server_options 不携带

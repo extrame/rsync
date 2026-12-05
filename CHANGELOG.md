@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented here. Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - 2026-12-05
+
+Metadata completeness: devices and special files (`-D`), extended attributes (`-X`) and ACLs (`-A`).
+
+### Added
+
+- **Device and special file support (`-D` = `--devices --specials`)**: `flist.c` wire encoding (major via `write_varint30` guarded by `XMIT_SAME_RDEV_MAJOR`, minor always as `write_varint`; on proto>=31 FIFOs and sockets carry no rdev at all), `st_size` forced to 0 for node entries, and generator-side materialization (`mknod` for char/block devices, `mkfifo` for FIFOs, `mknod(S_IFSOCK)` for sockets) including `quick_check_ok` type/mtime skip logic and non-root degradation to a warning instead of aborting.
+- **Extended attribute support (`-X`)**: full `xattrs.c` entry format — index-based list deduplication (`varint(ndx+1)`), per-entry `varint(name_len) + varint(datum_len) + name\0 + datum`, `system.*` filtered on Linux, applied after the file transfer in both directions.
+- **ACL support (`-A`)**: `acls.c` wire format — access ACL for every non-symlink entry (placed between the checksum and the xattr field), default ACL for directories, `rsync_acl_strip_perms` NO_ENTRY stripping of mode-derivable object bits, and ACL list deduplication. Linux uses the `system.posix_acl_access` / `system.posix_acl_default` xattr binary layout (a pure-Go implementation, so the Linux build stays `CGO_ENABLED=0`); macOS maps to and from extended ACLs through cgo (`acl_get_file` / `acl_create_entry` + `mbr_uid_to_uuid`, allow ACEs only).
+- `lib/syscompat` gains `node_unix.go` (`StatRdev` / `Mknod` / `Mkfifo`), `xattr_unix.go`, `acl_linux.go`, `acl_darwin.go` and no-op stubs for unsupported platforms, keeping every platform difference behind the adapter layer.
+- `-D`, `-X` and `-A` CLI options; `-a` continues to expand to `-rlptgoD`.
+
+### Fixed
+
+- **Push NDX stream desynchronized with `-X`** (`protocol incompatibility (code 2)`, `Invalid remainder length 218103808`): when the generator itemizes a file with `ITEM_REPORT_XATTR` it also writes an xattr request payload (a varint index list terminated by a zero byte) on the same channel. The push loop now consumes that request and forwards an empty request to the receiver, matching `sender.c:280` / `receiver.c:607`.
+- **`-A` push aborted with `recv_acl_access: value out of range: ffffffff`**: the named-entry user flag is `XFLAG_NAME_IS_USER = 0x0002` (low 2 bits of the access varint, `acls.c:53`); it was encoded as `1<<31`, which sign-extended into `0xffffffff` and tripped the receiver's range check.
+- **`-A` push turned `user:<id>` entries into `group:<id>`**: `unpack_smb_acl` sorts named entries with `id_access_sorter` (users first, then by id) and the receiver's `SMB_ACL_NEED_SORT` path splits the list by breaking at the first group entry. Sender-side entries are now sorted the same way; before the fix a macOS ACL whose ACE order was group-first landed as a group entry (verified: `user:501:rw-` is now correct).
+- **xattr names were translated on the wrong platform**: the `user.` namespace mapping is a macOS-only concern (Linux names already carry their namespace). It used to also strip `user.` on Linux receivers, which made `setxattr` fail with `EOPNOTSUPP`; the mapping now lives in `xattr_ns_darwin.go` / `xattr_ns_other.go`.
+- **macOS ACL reads reported `GroupObj: -1`** instead of `NO_ENTRY` (0x80), so `strip_perms` never cleared the group/mask bits and the transmitted flags were wrong; macOS now returns NO_ENTRY for all four object slots, since object permissions are expressed by the file mode there.
+- `-X`/`-A` landing failures are now reported as `rsync warning:` lines (first 20, then a suppressed-count summary) instead of debug-only output; xattr values longer than 32 bytes are skipped with an explicit warning instead of silently disappearing.
+
+### Compatibility
+
+- `test/e2e_ssh.sh` grows from 47 to 63 assertions: `-D` FIFO push/pull, `-X` xattr push/pull (with namespace-checked local landing), and `-A` both ways (remote `acl_to_text` inspection after a push, local extended-ACL landing after a pull).
+- The e2e harness now multiplexes its SSH connections (`ControlMaster`/`ControlPersist`) and retries connection-level drops. A busy test host whose sshd `MaxStartups` budget is consumed by unrelated clients used to fail random assertions with `Connection closed by <host> port <port>`, which looked like a gosync regression.
+
 ## [0.7.0] - 2026-12-04
 
 Filter rule engine (full exclude.c syntax) and hard link preservation.

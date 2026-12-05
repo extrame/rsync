@@ -17,6 +17,14 @@ func FileModeToUnixMode(m os.FileMode) uint32 {
 		mode |= 0o120000 // S_IFLNK
 	case m.IsDir():
 		mode |= 0o040000 // S_IFDIR
+	case m&os.ModeNamedPipe != 0:
+		mode |= 0o010000 // S_IFIFO
+	case m&os.ModeSocket != 0:
+		mode |= 0o140000 // S_IFSOCK
+	case m&os.ModeDevice != 0 && m&os.ModeCharDevice != 0:
+		mode |= 0o020000 // S_IFCHR
+	case m&os.ModeDevice != 0:
+		mode |= 0o060000 // S_IFBLK
 	default:
 		mode |= 0o100000 // S_IFREG
 	}
