@@ -25,7 +25,6 @@ const (
 	aclXmitNameList  = 1 << 4
 	aclNoEntry       = 0x80
 	aclNameIsUserBit = 1 << 1 // XFLAG_NAME_IS_USER（wire access 低 2 位）
-	aclMaxFullDatum  = 32     // 与 xattrs.c 对齐（未直接用）
 )
 
 // aclCache 是 send/recv 双方各自的 ACL 去重缓存。

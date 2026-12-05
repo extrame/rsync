@@ -552,9 +552,11 @@ grep -q 'v3' /tmp/gosync_e2e_local_$$/hl_out/d.txt \
 # Linux 本地名与 wire 名一致（user.tag）。
 if [ "$(uname)" = "Darwin" ]; then
   XA_LOCAL_TAG=tag
+  XA_LOCAL_SMALL=small       # wire user.small → 本地 small
   XA_SET_NAME=color          # 本地设 color → wire user.color
 else
   XA_LOCAL_TAG=user.tag
+  XA_LOCAL_SMALL=user.small
   XA_SET_NAME=user.color     # 本地设 user.color → wire user.color
 fi
 
@@ -598,6 +600,45 @@ remote "rm -rf $REMOTE_BASE/x2 && mkdir -p $REMOTE_BASE/x2"
   && ok "X-2 push -X（xattr wire 编码）" || bad "X-2 push -X 退出失败"
 remote "python3 -c 'import os;assert os.getxattr(\"$REMOTE_BASE/x2/f.txt\",\"user.color\")==b\"blue\"'" \
   && ok "X-2 push -X 远端 xattr 落地" || bad "X-2 远端 user.color 不符"
+
+# 超长值（>MAX_FULL_DATUM=32）在线上只发摘要，接收端本版跳过落地：
+# 关键在于「跳过后流不能错位」，否则后续条目/文件会整体解析失败。
+log "X-3: pull -X 超长值（缩写摘要）不破坏后续解析"
+remote "rm -rf $REMOTE_BASE/x3 && mkdir -p $REMOTE_BASE/x3 && printf 'big xattr\n' > $REMOTE_BASE/x3/a.txt && printf 'plain\n' > $REMOTE_BASE/x3/b.txt && python3 -c '
+import os
+os.setxattr(\"$REMOTE_BASE/x3/a.txt\",\"user.big\",b\"B\"*40)
+os.setxattr(\"$REMOTE_BASE/x3/a.txt\",\"user.small\",b\"ok\")
+'"
+rm -rf /tmp/gosync_e2e_local_$$/x3 && mkdir -p /tmp/gosync_e2e_local_$$/x3
+x3_err=$(mktemp /tmp/gosync_x3_err.XXXXXX)
+"$BIN" -a -X "$RUSER@$HOST:$REMOTE_BASE/x3/" /tmp/gosync_e2e_local_$$/x3/ >/dev/null 2>"$x3_err" \
+  && ok "X-3 pull -X 超长值（无流错位）" || bad "X-3 pull -X 超长值退出失败"
+[ "$(cat /tmp/gosync_e2e_local_$$/x3/a.txt 2>/dev/null)" = "big xattr" ] \
+  && [ "$(cat /tmp/gosync_e2e_local_$$/x3/b.txt 2>/dev/null)" = "plain" ] \
+  && ok "X-3 后续条目/文件未受影响" || bad "X-3 文件内容受损（流错位）"
+grep -q "larger than 32 bytes were skipped" "$x3_err" \
+  && ok "X-3 超长值跳过有显式告警" || bad "X-3 超长值静默丢弃（应有 warning）"
+xattr -p "$XA_LOCAL_SMALL" /tmp/gosync_e2e_local_$$/x3/a.txt 2>/dev/null | grep -q ok \
+  && ok "X-3 同条目的小值仍然落地" || bad "X-3 同条目小值未落地"
+rm -f "$x3_err"
+
+log "X-4: push -X 超长值（跳过但不影响其他条目）"
+rm -rf /tmp/gosync_e2e_local_$$/x4src && mkdir -p /tmp/gosync_e2e_local_$$/x4src
+printf 'big push\n' > /tmp/gosync_e2e_local_$$/x4src/a.txt
+printf 'plain\n' > /tmp/gosync_e2e_local_$$/x4src/b.txt
+xattr -w "$XA_SET_NAME" blue /tmp/gosync_e2e_local_$$/x4src/a.txt 2>/dev/null || true
+xattr -w big "$(python3 -c 'print("B"*40)')" /tmp/gosync_e2e_local_$$/x4src/a.txt 2>/dev/null || true
+remote "rm -rf $REMOTE_BASE/x4 && mkdir -p $REMOTE_BASE/x4"
+x4_err=$(mktemp /tmp/gosync_x4_err.XXXXXX)
+"$BIN" -a -X /tmp/gosync_e2e_local_$$/x4src/ "$RUSER@$HOST:$REMOTE_BASE/x4/" >/dev/null 2>"$x4_err" \
+  && ok "X-4 push -X 含超长值仍成功" || bad "X-4 push -X 退出失败"
+remote "python3 -c 'import os;assert os.getxattr(\"$REMOTE_BASE/x4/a.txt\",\"user.color\")==b\"blue\"'" \
+  && ok "X-4 超长值旁的小值仍落地" || bad "X-4 小值未落地"
+remote "test -f $REMOTE_BASE/x4/b.txt" \
+  && ok "X-4 同批其他文件正常" || bad "X-4 其他文件缺失"
+grep -q "larger than 32 bytes were skipped" "$x4_err" \
+  && ok "X-4 超长值跳过有显式告警" || bad "X-4 超长值静默丢弃（应有 warning）"
+rm -f "$x4_err"
 
 # 远端 ACL 文本（libacl acl_to_text；远端没有 getfacl 命令，直接调库）
 remote_acl_text() { # $1=远端文件

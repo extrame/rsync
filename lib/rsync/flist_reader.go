@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/extrame/rsync/lib/syscompat"
 )
@@ -76,10 +77,13 @@ type FileListReader struct {
 	preserveXattrs bool     // -X：扩展属性（entry 尾部字段）
 	preserveAcls   bool     // -A：ACL（entry 尾部字段）
 	aclCacheState  aclCache // ACL 去重缓存
-	// xattrSumLen 是缩写 xattr 值（>32 字节）的摘要字节数（默认 MD5=16）。
+	// xattrSumLen 是缩写 xattr 值（>32 字节）的摘要字节数（固定 MD5=16）。
 	xattrSumLen int
 	// xattrCache 保存 ndx=0 的字面列表，供 ndx>0 的引用条目还原。
 	xattrCache [][]syscompat.XAttr
+	// skippedLongXattrs 统计因「二次请求未实现」而被跳过的超长值条数，
+	// 由 ReadFileList 结束时统一告警（避免静默丢属性）。
+	skippedLongXattrs int
 	// -H 硬链接保留：必须与远端 sender 的 'H' 选项一致，否则
 	// XMIT_HLINKED 条目解析错位（缺失会死锁，多余会误读）
 	preserveHardLinks bool
@@ -214,6 +218,13 @@ func (r *FileListReader) ReadFileList() (*FileList, error) {
 	// sender 在 wire 上按遍历顺序发送，收端必须排序后才能让 NDX 索引与
 	// sender 端排序后的数组对齐（wire 顺序 ≠ 索引顺序）。
 	flist.SortAndClean()
+
+	if r.skippedLongXattrs > 0 {
+		fmt.Fprintf(os.Stderr,
+			"rsync warning: %d extended attribute value(s) larger than 32 bytes were skipped "+
+				"(abbreviated-value request round-trip is not implemented)\n", r.skippedLongXattrs)
+		r.skippedLongXattrs = 0
+	}
 
 	flist.RawBytes = r.mplex.GetRawLog()
 	return flist, nil
@@ -534,6 +545,7 @@ func (r *FileListReader) readXattrs() ([]syscompat.XAttr, error) {
 		return nil, err
 	}
 	list := make([]syscompat.XAttr, 0, int(count))
+	skippedLong := 0
 	for i := int32(0); i < count; i++ {
 		nameLen, err := r.mplex.ReadVarint()
 		if err != nil {
@@ -551,13 +563,16 @@ func (r *FileListReader) readXattrs() ([]syscompat.XAttr, error) {
 		if nameLen < 1 || nameBuf[nameLen-1] != 0 {
 			return nil, fmt.Errorf("invalid xattr name (missing trailing NUL)")
 		}
-		// datum_len > 32 为缩写：实际线上 1 + xattr_sum_len 字节，
-		// gosync 不实现二次请求，消费后跳过落地。
+		// datum_len > 32 为缩写值：线上只发 xattr_sum_len 字节的摘要
+		// （xattrs.c:533 `write_buf(f, rxa->datum + 1, xattr_sum_len)`，
+		// 注意 XSTATE_ABBREV 状态字节不上线，只有摘要本身）。
+		// gosync 不实现二次请求，消费摘要后跳过落地。
 		readLen := int(datumLen)
 		shortValue := true
-		if datumLen > 32 {
-			readLen = 1 + r.xattrSumLenValue()
+		if datumLen > xattrMaxFullDatum {
+			readLen = r.xattrSumLenValue()
 			shortValue = false
+			skippedLong++
 		}
 		buf := make([]byte, readLen)
 		if _, err := io.ReadFull(r.mplex, buf); err != nil {
@@ -570,17 +585,17 @@ func (r *FileListReader) readXattrs() ([]syscompat.XAttr, error) {
 			})
 		}
 	}
+	r.skippedLongXattrs += skippedLong
 	r.xattrCache = append(r.xattrCache, list)
 	return list, nil
 }
 
-// xattrSumLen 返回缩写 xattr 值的摘要字节数（xattr_sum_nni 的长度）。
-// 默认 MD5 = 16；与 checksum choice 的一致性通过协商参数对齐。
+// xattrSumLen 返回缩写 xattr 值的摘要字节数（固定 16，见 xattrAbbrevSumLen）。
 func (r *FileListReader) xattrSumLenValue() int {
 	if r.xattrSumLen > 0 {
 		return r.xattrSumLen
 	}
-	return 16
+	return xattrAbbrevSumLen
 }
 
 // fromWireMode 将 wire 格式的 mode 转换为内部格式

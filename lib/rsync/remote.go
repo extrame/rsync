@@ -264,7 +264,11 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	recv.SetFilterRules(r.options.FilterRules)
 	recv.SetPreserveHardLinks(r.options.HardLinks)
 	recv.SetPreserveDevices(r.options.Devices || r.options.Specials)
-	recv.SetPreserveXattrs(r.options.Xattrs, int(proto.XferSumLen()))
+	// 缩写 xattr 值的摘要长度是固定 16（MD5_DIGEST_LEN），不是协商后的
+	// file sum 长度：上游 compat.c:823 用 parse_csum_name(NULL,0)，
+	// proto>=30 恒返回 implied_checksum_md5。用协商长度（xxh64=8）会少读
+	// 8 字节，直接把后续 file entry 解析带偏。
+	recv.SetPreserveXattrs(r.options.Xattrs, xattrAbbrevSumLen)
 	recv.SetPreserveAcls(r.options.Acls)
 	recv.SetPartial(r.options.Partial, r.options.PartialDir)
 	recv.SetBackup(newBackupMode(r.options.Backup, r.options.BackupDir, r.options.Suffix))

@@ -1599,7 +1599,7 @@ func collectXattrs(path string) ([]syscompat.XAttr, int) {
 		if err != nil {
 			continue
 		}
-		if len(value) > 32 {
+		if len(value) > xattrMaxFullDatum {
 			debugf("[XATTR] skip long value %s on %s (%d bytes)\n", name, path, len(value))
 			skipped++
 			continue

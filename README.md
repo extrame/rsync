@@ -31,7 +31,7 @@ make
 
 The project is under active development. The core protocol stack has passed end-to-end testing against a real rsync 3.2.7 server (SSH mode): both push and pull, incremental delta transfer, compression, `--delete`, symlinks, mtime, and permission/ownership persistence (`-p/-o/-g`) all work. Functionality is still incomplete — not recommended for production.
 
-`test/e2e_ssh.sh` passes 63/63 assertions against a real rsync 3.2.7 server (see "Testing" below).
+`test/e2e_ssh.sh` passes 71/71 assertions against a real rsync 3.2.7 server (see "Testing" below).
 
 ## Implemented features
 
@@ -196,11 +196,11 @@ go test ./lib/rsync/... -v -run TestCompressed
 
 ### End-to-end tests against a real rsync
 
-`test/e2e_ssh.sh` connects to an SSH host running rsync 3.2.7 (the target is read from the script's top-level `HOST` / `PORT` / `USER` environment variables or built-in defaults — substitute your own server), covering push/pull, incremental delta, compression, `--delete` (both directions), symlinks (push preservation + pull `-r` skip / `-a` persistence), mtime, `-p/-o/-g` metadata persistence, `--backup` (including `--backup-dir` + `--delete`), dry-run, v0.6 algorithm negotiation (explicit `--checksum-choice` / `--compress-choice` plus a compressed-delta assertion), v0.7 filter rules (push/pull `--exclude`, ordered `--filter` combinations, `--delete --exclude` protection, `--delete-excluded`) v0.7 hard links (`-H` push grouping + incremental re-grouping, `-H` pull local linking + incremental re-linking), and v0.8 metadata (`-D` FIFO in both directions, `-X` xattr in both directions, `-A` ACL wire parse + landing) — 63 assertions total, verified with md5 checksums and remote/local inode comparison:
+`test/e2e_ssh.sh` connects to an SSH host running rsync 3.2.7 (the target is read from the script's top-level `HOST` / `PORT` / `USER` environment variables or built-in defaults — substitute your own server), covering push/pull, incremental delta, compression, `--delete` (both directions), symlinks (push preservation + pull `-r` skip / `-a` persistence), mtime, `-p/-o/-g` metadata persistence, `--backup` (including `--backup-dir` + `--delete`), dry-run, v0.6 algorithm negotiation (explicit `--checksum-choice` / `--compress-choice` plus a compressed-delta assertion), v0.7 filter rules (push/pull `--exclude`, ordered `--filter` combinations, `--delete --exclude` protection, `--delete-excluded`) v0.7 hard links (`-H` push grouping + incremental re-grouping, `-H` pull local linking + incremental re-linking), and v0.8 metadata (`-D` FIFO in both directions, `-X` xattr in both directions, `-A` ACL wire parse + landing, plus >32-byte abbreviated xattr values in both directions) — 71 assertions total, verified with md5 checksums and remote/local inode comparison:
 
 ```bash
 ./test/e2e_ssh.sh
-# Latest run: PASS=63 FAIL=0
+# Latest run: PASS=71 FAIL=0
 ```
 
 The test target is read from `test/.e2e_target.sh` (local private config, not committed; e.g. `HOST=1.2.3.4 PORT=22 RUSER=root`), and can be overridden with the `HOST` / `PORT` / `USER` environment variables.
