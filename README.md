@@ -64,6 +64,9 @@ The project is under active development. The core protocol stack has passed end-
 - ✅ ACL support (`-A`): `acls.c` wire format (access ACL for every non-symlink, default ACL for directories, NO_ENTRY stripping, named-entry deduplication). Linux uses the `system.posix_acl_*` xattr layout directly; macOS maps to/from extended ACLs via `acl_get_file`/`acl_from_text`-free cgo (`acl_create_entry` + `mbr_uid_to_uuid`), so `-A` round-trips in both directions
 - ✅ Go sender ↔ rsync 3.x server (SSH mode, with `--delete` and mtime preservation)
 - ✅ rsync 3.x server → Go receiver (SSH pull, with incremental delta and `-z` compression)
+- ✅ Bandwidth limiting (`--bwlimit`): cumulative-average output throttle ported from `io.c:sleep_for_bwlimit` (bursts allowed, long-term rate capped; chunking mirrors `bwlimit_writemax`). The value is forwarded to the remote server as a server option (`options.c:server_options`), so pull (remote sender) is throttled on the remote side while push is throttled locally
+- ✅ In-place updates (`--inplace`): the receiver writes the destination file directly instead of tmp+rename, preserving the inode (verified by e2e across an incremental update)
+- ✅ Resumable append (`--append` / `--append-verify`): the destination file is treated as a prefix of the source; only the trailing bytes are transferred (generator sends a bare sum_head, the sender emits the tail as literal data — `generator.c:786`, `sender.c:89`, `match.c:match_sums` append branch). `--append-verify` validates existing bytes against the token-stream file sum and falls back to a full re-transfer on mismatch (upstream phase-2 semantics; push honors the generator's phase-2 re-send by switching back to regular delta). Files that are already at least as long as the source are skipped, matching `generator.c:1845`. Append implies inplace; both reject `--partial-dir` and `--append` rejects `--whole-file` (as upstream)
 
 > Key protocol details learned from integrating with real rsync 3.2.7: file lists are received in wire traversal order and must be sorted with `f_name_cmp` to align with NDX indices; `read_ndx` incremental encoding starts with prev=-1; the generator also sends NDX for non-transfer entries such as directories (each needs an echo); push teardown requires reading the generator's final goodbye DONE, writing back the echo DONE, then reading the echo confirmation (`read_final_goodbye`) — otherwise the generator reports code 12; the sender unconditionally reads the filter list terminator; the SSH exec payload must be marshalled with `ssh.Marshal`.
 
@@ -91,7 +94,7 @@ The project is under active development. The core protocol stack has passed end-
 
 ### Protocol layer
 - ❌ Batch mode
-- ⚠️ Incremental recursion (inc_recurse): protocol field is parsed, but the incremental file-list mode is not enabled
+- ⚠️ Incremental recursion (inc_recurse): the client never advertises `CF_INC_RECURSE`, so real servers fall back to the batch file-list mode; gosync itself has no incremental file-list mode. Enabling it upstream requires select-driven interleaving of extra flist chunks between every NDX read (`sender.c:229-238`), which the sequential write model cannot express
 - ⚠️ Abbreviated xattrs on non-transfer entries (directories/symlinks/devices) are not requested; regular files transfer >32-byte values fully via the secondary request. macOS deny ACEs are dropped — upstream rsync 3.2.7 itself rejects them on a POSIX receiver (`recv_acl_access: value out of range`), so this is a protocol boundary, not a gosync defect
 
 ### Compression algorithms
@@ -101,12 +104,9 @@ The project is under active development. The core protocol stack has passed end-
 ### Networking
 - ❌ rsync daemon mode (rsyncd)
 - ❌ IPv6 support
-- ❌ Bandwidth limiting (`--bwlimit`)
 - ✅ `--partial` / `--partial-dir` (pull: interrupted transfers keep received bytes; without `--partial-dir` the partial is kept under its real name and automatically serves as the delta basis on the next run; push forwards the option to the remote receiver)
-- ❌ `--append` / `--append-verify` (resumable transfer without re-sending matched ranges)
 
 ### Advanced options
-- ❌ In-place updates (`--inplace`)
 - ❌ `--copy-links` / `--safe-links` and other link-policy options
 - ❌ Merge-file filter rules (`.` / `:` / merge modifiers); `.cvsignore` files are read only via `--cvs-exclude`'s built-in default list
 
@@ -244,7 +244,7 @@ Contributions are welcome! Please make sure existing tests pass and add test cas
 7. **v0.6** ✅ — algorithm negotiation (zstd/lz4/zlib compression + MD5/xxhash checksums via the rsync 3.2+ negotiated-strings handshake), `--checksum-choice` / `--compress-choice`, and delta transfer over all three compression codecs
 8. **v0.7** ✅ — full filter rule engine (exclude.c rule syntax + wildmatch port, socket-side rule transfer, delete protection/`--delete-excluded` in both directions) and hard link preservation (`-H`, proto>=30 abbreviated entries, verified bidirectionally against real rsync 3.2.7)
 9. **v0.8** ✅ — metadata completeness: ACL (`-A`), xattr (`-X`), device/special files (`-D`). Merge-file filter rules are deliberately dropped (rarely used; the v0.7 engine covers practical usage)
-10. **v0.9** — large-scale performance: incremental recursion (inc_recurse), `--inplace` / `--append(-verify)`, `--bwlimit`; the highest-risk protocol change and therefore isolated in its own release
+10. **v0.9** ✅ — large-scale performance: `--bwlimit` (cumulative-average throttle, both directions via server-option forwarding), `--inplace` and `--append(-verify)` (bare-sum_head tail transfers, append-verify fallback, upstream phase-2 handling). Incremental recursion (inc_recurse) was evaluated and deliberately kept out — its sender-side interleaved flist chunks require the select-driven multi-IO loop that gosync's sequential write model cannot express; documented as a protocol boundary (real servers fall back to batch mode since gosync never advertises `CF_INC_RECURSE`)
 11. **v0.10** — beyond-SSH: rsync daemon client mode (`rsync://` handshake + auth), completing the native Go server (receiver-side `--delete`, filter rules, `-H`), IPv6. Batch mode, zlibx and SHA1 stay out of the roadmap (low value)
 
 See [CHANGELOG.md](CHANGELOG.md) for the full change history.

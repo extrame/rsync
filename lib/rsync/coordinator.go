@@ -45,6 +45,20 @@ type SyncCoordinator struct {
 	// 过滤规则集与 --delete-excluded（push 本地过滤 + wire 发送）
 	filterRules    *filter.RuleSet
 	deleteExcluded bool
+	// --bwlimit：输出限速（rsync 语义）。空串/0 表示不限速。
+	bwlimit string
+	// --inplace / --append（appendMode: 0/1/2），push 时传给远端命令与 sender。
+	inplace    bool
+	appendMode int
+}
+
+// SetBwLimit 设置 --bwlimit（须在 Connect 前调用）。
+func (sc *SyncCoordinator) SetBwLimit(v string) { sc.bwlimit = v }
+
+// SetTransferMode 设置 --inplace / --append 模式（须在 Connect 前调用）。
+func (sc *SyncCoordinator) SetTransferMode(inplace bool, appendMode int) {
+	sc.inplace = inplace
+	sc.appendMode = appendMode
 }
 
 // SetFilterRules 注入过滤规则集（转发给 Sender）。
@@ -73,6 +87,8 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 	sc.protocol.SetPreserveAcls(sc.preserveAcls)
 	sc.protocol.SetChecksumChoice(sc.checksumChoice)
 	sc.protocol.SetCompressChoice(sc.compressChoice)
+	sc.protocol.SetBwLimit(sc.bwlimit)
+	sc.protocol.SetTransferMode(sc.inplace, sc.appendMode)
 	if err := sc.protocol.Connect(sc.sshConfig, remotePath, isSender); err != nil {
 		return err
 	}
@@ -84,7 +100,10 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 		// Sender 负责 handshake 之后的所有协议逻辑（file list、NDX loop 等）。
 		// --stats 线路字节计数：包装协议读写（对读写完全透明）
 		sc.wireIn = &countingReader{r: sc.protocol.GetReader()}
-		sc.wireOut = &countingWriter{w: sc.protocol.GetWriter()}
+		// --bwlimit：client 写侧限速（push 的数据主体方向）。限速器在
+		// countingWriter 内层，字节计数不受影响；Flush 经接口逐层透传到
+		// SSH 通道上的 bufio.Writer。
+		sc.wireOut = &countingWriter{w: newRateLimitedWriter(sc.protocol.GetWriter(), sc.bwlimit)}
 		sc.sender = NewSender(sc.wireIn, sc.wireOut)
 		sc.sender.SetWireCounters(sc.wireOut, sc.wireIn)
 		// 实时进度：--progress / --info=progress2（client 侧才注入）
@@ -100,6 +119,7 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 		sc.sender.SetFilterRules(sc.filterRules)
 		sc.sender.SetDeleteExcluded(sc.deleteExcluded)
 		sc.sender.SetPreserveHardLinks(sc.preserveHardLinks)
+		sc.sender.SetAppendMode(sc.appendMode)
 		sc.sender.SetPreserveDevices(sc.preserveDevs)
 		sc.sender.SetPreserveXattrs(sc.preserveXattrs)
 		sc.sender.SetPreserveAcls(sc.preserveAcls)

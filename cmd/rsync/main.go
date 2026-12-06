@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	version         = "0.7.0"
+	version         = "0.9.0"
 	protocolVersion = 32
 )
 
@@ -89,6 +89,10 @@ func run(args []string) error {
 		ProgressMode:   progressMode(options),
 		Checksum:       options.Checksum,
 		Stats:          options.Stats,
+		BwLimit:        options.BwLimit,
+		Inplace:        options.Inplace,
+		Append:         options.Append,
+		AppendVerify:   options.AppendVerify,
 		Perms:          options.Perms,
 		Owner:          options.Owner,
 		Group:          options.Group,

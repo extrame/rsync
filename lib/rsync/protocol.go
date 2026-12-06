@@ -84,6 +84,39 @@ type Protocol struct {
 	preserveDevs      bool // -D：设备 + 特殊文件（上游 'D' 不区分两者）
 	preserveXattrs    bool // -X：扩展属性（远端须在 flist entry 尾部收发 xattr 字段）
 	preserveAcls      bool // -A：ACL（远端须在 flist entry 尾部收发 ACL 字段）
+	// --bwlimit：原样转发给远端 rsync（options.c:server_options 把 client
+	// 的 bwlimit 作为 server option 转发，两端各限自己的写方向）。
+	bwlimitOpt string
+	// --inplace / --append（appendMode: 0=off, 1=append, 2=append-verify）。
+	// 转发规则对齐 options.c:2950：append 时只发 --append（server 自己置
+	// inplace），append-verify 先发 --append-verify，否则 --inplace。
+	inplaceOpt    bool
+	appendModeOpt int
+}
+
+// SetBwLimit 设置转发给远端 rsync --server 的 --bwlimit 值（原样字符串，
+// 远端自行解析；须在 Connect 前调用）。
+func (p *Protocol) SetBwLimit(v string) { p.bwlimitOpt = v }
+
+// SetTransferMode 设置转发给远端 rsync 的 --inplace / --append 模式
+// （须在 Connect 前调用）。
+func (p *Protocol) SetTransferMode(inplace bool, appendMode int) {
+	p.inplaceOpt = inplace
+	p.appendModeOpt = appendMode
+}
+
+// transferModeArgs 按上游 server_options 的转发规则生成本次传输模式参数。
+func (p *Protocol) transferModeArgs() string {
+	if p.appendModeOpt > 1 {
+		return " --append-verify"
+	}
+	if p.appendModeOpt > 0 {
+		return " --append"
+	}
+	if p.inplaceOpt {
+		return " --inplace"
+	}
+	return ""
 }
 
 func NewProtocol() *Protocol {
@@ -312,6 +345,15 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		if p.compressChoiceOpt != "" {
 			choiceArg += " --compress-choice=" + shellQuote(p.compressChoiceOpt)
 		}
+		// --inplace/--append 转发（options.c:2950）：远端 generator 依据
+		// append 模式决定只发 sum_head 不发块和（generator.c:786）。
+		modeArg := p.transferModeArgs()
+		// --bwlimit：server option 转发（options.c:2798-2800），远端对它
+		// 自己的 socket 输出限速；client 侧由 rateLimitedWriter 限速。
+		bwArg := ""
+		if p.bwlimitOpt != "" && p.bwlimitOpt != "0" {
+			bwArg = " --bwlimit=" + shellQuote(p.bwlimitOpt)
+		}
 		// 两个关键点（均为真实 rsync 3.2.7 对接踩坑）：
 		// 1. eFlag 与 opts 之间必须有空格：否则 "-e.Cv" + "-rtz" 拼成
 		//    "-e.Cv-rtz"，远端把 "-rtz" 整体当作 -e 参数吞掉 → 丢 -r/-z。
@@ -319,7 +361,7 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		//    "rsync --server <opts> . <path>"。若把 --server 放到末尾，远端走
 		//    旧式参数解析分支，-z 不会置位 do_compression → 服务端不发送
 		//    compress 协商列表，而客户端发了并等待读取 → 握手死锁。
-		rsyncCmd = fmt.Sprintf("rsync --server %s %s%s%s . %s", eFlag, opts, deleteArg, backupArg+choiceArg, remotePath)
+		rsyncCmd = fmt.Sprintf("rsync --server %s %s%s%s%s%s . %s", eFlag, opts, deleteArg, backupArg+choiceArg, modeArg, bwArg, remotePath)
 	} else {
 		// 本地是 receiver，远程启动 sender 模式
 		opts := "-rt"
@@ -367,9 +409,18 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		if p.compressChoiceOpt != "" {
 			choiceArg += " --compress-choice=" + shellQuote(p.compressChoiceOpt)
 		}
+		// --inplace/--append 转发：pull 时远端 sender 依据 append 模式只发
+		// 目标长度之后的尾部字面数据（sender.c:89 receive_sums append 分支）。
+		modeArg := p.transferModeArgs()
+		// --bwlimit：pull 时远端是数据发送方，server option 转发让它限速
+		// 自己的输出；client 侧写入仅为 NDX 控制字节。
+		bwArg := ""
+		if p.bwlimitOpt != "" && p.bwlimitOpt != "0" {
+			bwArg = " --bwlimit=" + shellQuote(p.bwlimitOpt)
+		}
 		// --server --sender 必须在选项之前（见 push 路径注释）：放在末尾会让
 		// 远端走旧式参数解析，-z 不置位 do_compression，默认压缩协商死锁。
-		rsyncCmd = fmt.Sprintf("rsync --server --sender -e.Cv %s%s . %s", opts, choiceArg, remotePath)
+		rsyncCmd = fmt.Sprintf("rsync --server --sender -e.Cv %s%s%s%s . %s", opts, choiceArg, modeArg, bwArg, remotePath)
 	}
 	debugf("[HS_TRACE] rsyncCmd: %s\n", rsyncCmd)
 

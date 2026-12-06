@@ -54,6 +54,17 @@ type RsyncOptions struct {
 	ProgressMode ProgressMode
 	Checksum     bool
 	Stats        bool
+	// BwLimit --bwlimit：输出带宽上限（rsync 语义，默认单位 KB/s，支持
+	// K/M/G/T 后缀）。client 侧对线路写限速，并以 server option 形式转发
+	// 给远端 rsync（options.c:server_options 会转发 --bwlimit）。
+	BwLimit string
+	// Inplace --inplace：直接写目标文件（不做 tmp+rename）。
+	Inplace bool
+	// Append --append / AppendVerify --append-verify：把目标文件当作源文件
+	// 的前缀，只传尾部字面数据；append-verify 用 file sum 校验已有字节，
+	// 失败回退全量。append 隐含 inplace（对齐 options.c）。
+	Append       bool
+	AppendVerify bool
 	Links        bool
 	Perms        bool
 	Owner        bool
@@ -90,6 +101,18 @@ func NewRsync(opts *RsyncOptions) *Rsync {
 		options: opts,
 		stats:   &SyncStats{},
 	}
+}
+
+// appendModeOf 把 CLI 的 Append/AppendVerify 组合映射为协议 append 模式
+// （0=off, 1=--append, 2=--append-verify；对齐 options.c 的 append_mode）。
+func appendModeOf(o *RsyncOptions) int {
+	switch {
+	case o.AppendVerify:
+		return 2
+	case o.Append:
+		return 1
+	}
+	return 0
 }
 
 func (r *Rsync) Printf(format string, args ...interface{}) {

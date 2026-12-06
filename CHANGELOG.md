@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented here. Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.9.0] - 2026-12-06
+
+Large-scale performance: bandwidth limiting, in-place updates and resumable append. Incremental recursion (inc_recurse) was evaluated and is deliberately kept out (protocol boundary, see below). Also fixes the CLI version string, which had been stale since v0.8.
+
+### Added
+
+- **Bandwidth limiting (`--bwlimit`)**: a cumulative-average output throttle ported from `io.c:sleep_for_bwlimit` — write bursts are allowed but a sleeping "debt" is accrued so the long-term rate stays at or below the configured bytes/second. Large buffers are split into paced chunks mirroring `options.c:bwlimit_writemax` (rate/8, min 512 bytes). The value is forwarded to the remote `rsync --server` command as a server option (`options.c:2798`), so pull (remote sender) is throttled on the remote side while push is throttled locally; the limiter sits inside the wire `countingWriter`, keeping `--stats` byte counts intact and the `Flush` chain (interface-based) transparent. Default unit is KB/s with K/M/G/T suffixes, matching `parse_size_arg(..., 'K', ...)`. Verified by e2e: a 1 MB push at `--bwlimit=128` takes the expected 8 s (asserted >= 5 s) with byte-identical content.
+- **In-place updates (`--inplace`)**: the pull receiver writes the destination file directly instead of tmp+rename, preserving the inode across incremental updates (e2e-verified via inode identity). Push forwards the option so the remote C receiver updates in place.
+- **Resumable append (`--append` / `--append-verify`)**, both directions:
+  - pull (gosync = generator + receiver): a destination file that is shorter than the source gets a bare sum_head describing the existing prefix, with **no block-sum body** (`generator.c:786`); the remote sender derives the basis length from the head (`sender.c:89`) and sends only the trailing bytes as literal data (`match.c:match_sums` append branch). Landing writes the destination file directly (append implies inplace).
+  - push (gosync = sender): `ReadBlockMetadata` skips the block-sum body in append mode and derives `flength`; `SendTokens` emits the tail literal plus the file sum over the whole source.
+  - `--append-verify` validates existing bytes against the token-stream file sum (`receiver.c:352` semantics) and falls back to a full re-transfer of the same file on mismatch — the gosync pull loop simply re-issues the NDX request in non-append mode (upstream does it via phase 2; the wire effect is identical).
+  - **Phase-2 handling on push**: upstream append/inplace is a two-phase protocol — the generator re-sends transfer requests for phase-1-transferred files with append disabled (`sender.c:318-330`, `append_mode = -append_mode`), expecting a regular delta. gosync's sender now switches to normal delta semantics from the second phase; before this, phase-2 sum_heads with a body were parsed as append heads, desynchronized the NDX stream (`ndx 9 out of range`) and aborted the transfer.
+  - Files already at least as long as the source are skipped without an NDX, matching `generator.c:1845` (e2e-verified via unchanged mtime).
+  - CLI conflicts mirror `options.c:2399-2440`: append implies inplace, append/append-verify reject `--whole-file`, inplace/append reject `--partial-dir`.
+- e2e suite grows from 71 to 95 assertions: BW-1..3 (bwlimit accepted both ways + throttle effectiveness), IP-1 (inplace inode preservation + content), AP-1..5 (append tail-only transfer with exact literal-byte accounting, push append, append-verify round trip, verify-failure fallback to full transfer, skip semantics).
+
+### Fixed
+
+- **`cli.Parser` never called `cobra.Command.SetArgs`**: cobra was silently parsing `os.Args[1:]` instead of the argv handed to `NewParser`. Interactive CLI runs worked only by coincidence (os.Args *is* the CLI argv); library and test callers got the wrong argument source outright.
+- `cmd/rsync` reported `version 0.7.0` — stale since v0.8; now reports the real release.
+
+### Evaluation: inc_recurse kept out (protocol boundary)
+
+Incremental recursion was evaluated against the 3.5.0dev reference tree and deliberately **not** implemented in this release. Enabling it requires the sender to interleave extra file-list chunks into the socket *between* every `read_ndx_and_attrs` call (`sender.c:229-238`, `io.c:754-775` `extra_flist_sending_enabled`), which upstream implements on its select-driven multi-IO loop; gosync's single-threaded sequential write model has no such interleaving point, and the generator side additionally needs `NDX_FLIST_OFFSET`-based chunk requesting plus `maybe_flush_socket` lookahead flow control. Porting this safely means reworking the core I/O layer that every one of the 95 e2e assertions depends on — disproportionate risk for this release, so the batch file-list mode remains the documented boundary (and gosync continues to interoperate with real rsync servers, which fall back to batch mode whenever the client does not advertise `CF_INC_RECURSE`).
+
 ## [0.8.1] - 2026-12-06
 
 Closes the two metadata gaps that v0.8.0 left open: abbreviated xattr values now round-trip in both directions, and macOS deny ACEs are documented as an upstream protocol boundary.

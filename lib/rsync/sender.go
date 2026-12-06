@@ -106,7 +106,15 @@ type Sender struct {
 	// 由 client 侧（coordinator）注入，server.go 不设置。
 	wireOut *countingWriter
 	wireIn  *countingReader
+
+	// --append 模式（0=off, 1=--append, 2=--append-verify）：push 时
+	// generator 只发 sum_head 不发块和，sender 发送目标长度之后的尾部
+	// 字面数据（match.c:match_sums append 分支）。
+	appendMode int
 }
+
+// SetAppendMode 设置 --append 模式（须在 NDX 循环前调用）。
+func (s *Sender) SetAppendMode(v int) { s.appendMode = v }
 
 // SetProgressReporter 注入实时进度报告器（client 侧 opt-in）。
 func (s *Sender) SetProgressReporter(p *ProgressReporter) { s.progress = p }
@@ -475,6 +483,11 @@ type BlockMetadata struct {
 	Remainder   int32
 	WeakSums    []uint32
 	StrongSums  [][]byte
+	// AppendOnly 标记 --append 模式的 sum_head：generator 只发 head 不发
+	// 块和 body（generator.c:786），BasisLen 是由 head 推出的目标文件长度
+	// （sender.c:89：flength = count*blength - (remainder? blength-remainder)）。
+	AppendOnly bool
+	BasisLen   int64
 }
 
 // ReadIflags 读取 generator 在 NDX 之后写入的 iflags 字段（对应 rsync
@@ -494,6 +507,25 @@ func (s *Sender) ReadBlockMetadata() (*BlockMetadata, error) {
 	count, blength, s2length, remainder, err := ReadSumHead(s.mplex)
 	if err != nil {
 		return nil, fmt.Errorf("read sum_head: %w", err)
+	}
+
+	// --append：generator 只发 sum_head 不发块和 body（generator.c:786
+	// append_mode > 0 时 write_sum_head 后直接 return）。sender 由 head
+	// 推出目标文件长度（sender.c:89 receive_sums append 分支），后续
+	// match.c 直接从该偏移发送尾部字面数据。
+	if s.appendMode > 0 && count > 0 {
+		flength := int64(count) * int64(blength)
+		if remainder != 0 {
+			flength -= int64(blength) - int64(remainder)
+		}
+		return &BlockMetadata{
+			Count:       count,
+			BlockLength: blength,
+			S2Length:    s2length,
+			Remainder:   remainder,
+			AppendOnly:  true,
+			BasisLen:    flength,
+		}, nil
 	}
 
 	if count <= 0 {
@@ -543,6 +575,27 @@ type Token struct {
 
 func (s *Sender) SendTokens(meta *BlockMetadata, localData []byte) error {
 	s.ResetCompression()
+	// --append：generator 只发 sum_head（BasisLen=目标文件长度），不发块和。
+	// 对应 match.c:match_sums append 分支（last_match = s->flength; count=0）：
+	// 从 BasisLen 起把剩余字节作为字面数据发送，file sum 仍覆盖整个源文件
+	// （append-verify 时 receiver 用已有字节+新字节重算后与该 sum 比对）。
+	if meta != nil && meta.AppendOnly {
+		tail := localData
+		if meta.BasisLen >= 0 && meta.BasisLen <= int64(len(localData)) {
+			tail = localData[meta.BasisLen:]
+		} else {
+			// 目标比源还长（源文件在 generator 扫描后被截断）：sender.c:402
+			// 会跳过该文件（MSG_NO_SEND）；gosync 保守回退为全量发送，
+			// 让 receiver 的长度校验暴露问题而非静默出错。
+			debugf("[SEND] append basis %d exceeds source %d, sending full\n",
+				meta.BasisLen, len(localData))
+			tail = localData
+		}
+		if err := s.writeSumTokensAllLiteral(tail); err != nil {
+			return err
+		}
+		return s.sendFileChecksum(localData)
+	}
 	if meta.Count <= 0 {
 		// server 没有发送 block checksum，整个文件作为 literal 发送
 		// 参考 token.c:simple_send_token 与 match.c:match_sums (count=0 分支)
@@ -1995,7 +2048,18 @@ func (s *Sender) SendFiles(srcDir string) error {
 				s.progress.ExpectFile(int64(len(file.Data)))
 				s.progress.FileStart(file.Name, int64(len(file.Data)))
 			}
-			meta, err := s.ReadBlockMetadata()
+			meta, err := func() (*BlockMetadata, error) {
+				// --append 是两阶段协议（sender.c:318-330）：phase 2 时
+				// generator 重发 phase 1 已传输的文件并期待普通 delta——
+				// sender 此时要关闭 append（append_mode 取负），否则
+				// sum_head 之后的块和 body 不会被消费，流错位。
+				savedAppend := s.appendMode
+				if phase >= 1 {
+					s.appendMode = 0
+				}
+				defer func() { s.appendMode = savedAppend }()
+				return s.ReadBlockMetadata()
+			}()
 			if err != nil {
 				return fmt.Errorf("read block metadata for %s: %w", file.Name, err)
 			}

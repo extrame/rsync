@@ -119,6 +119,10 @@ func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.S
 	coordinator.SetFilterRules(r.options.FilterRules)
 	coordinator.SetDeleteExcluded(r.options.DeleteExcluded)
 	coordinator.SetPreserveHardLinks(r.options.HardLinks)
+	coordinator.SetBwLimit(r.options.BwLimit)
+	// --inplace/--append：appendMode 语义（0=off 1=append 2=append-verify），
+	// append 隐含 inplace（对齐 options.c）。
+	coordinator.SetTransferMode(r.options.Inplace, appendModeOf(r.options))
 	// -D：上游 server_options 把 devices/specials 绑定为 'D'；任一开启
 	// 都需远端处理设备/特殊文件条目（单独 --specials 上游走长参数，
 	// gosync 统一按 'D' 绑定，两端行为一致）。
@@ -238,6 +242,10 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	proto.SetPreserveDevices(r.options.Devices || r.options.Specials)
 	proto.SetPreserveXattrs(r.options.Xattrs)
 	proto.SetPreserveAcls(r.options.Acls)
+	// --inplace/--append / --bwlimit：pull 时远端 sender 是数据发送方，
+	// append 模式与带宽上限都经 server option 转发。
+	proto.SetTransferMode(r.options.Inplace, appendModeOf(r.options))
+	proto.SetBwLimit(r.options.BwLimit)
 	if err := proto.Connect(sshConfig, remotePath, false); err != nil {
 		return fmt.Errorf("rsync protocol connection failed: %w", err)
 	}
@@ -246,7 +254,9 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	// 构建 Go receiver（generator + receiver 双角色）
 	// --stats 线路字节计数：包装协议读写（对读写完全透明）
 	wireIn := &countingReader{r: proto.GetReader()}
-	wireOut := &countingWriter{w: proto.GetWriter()}
+	// --bwlimit：client 写侧限速（pull 时写入仅为 NDX 控制字节，量小，
+	// 但与 rsync 的双侧限速语义一致）
+	wireOut := &countingWriter{w: newRateLimitedWriter(proto.GetWriter(), r.options.BwLimit)}
 	recv := NewReceiver(wireIn, wireOut, localPath)
 	recv.SetWireCounters(wireOut, wireIn)
 	// 实时进度：--progress / --info=progress2（client 侧才注入）
@@ -272,6 +282,9 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	recv.SetPreserveAcls(r.options.Acls)
 	recv.SetPartial(r.options.Partial, r.options.PartialDir)
 	recv.SetBackup(newBackupMode(r.options.Backup, r.options.BackupDir, r.options.Suffix))
+	// --inplace/--append：append 落盘直接写目标文件（append 隐含 inplace）
+	recv.SetInplace(r.options.Inplace)
+	recv.SetAppendMode(appendModeOf(r.options))
 	// 复刻官方 rsync 88610d3 / 30f649d
 	recv.SetUpdateLinks(r.options.UpdateLinks)
 	if err := recv.SetPlacementLog(r.options.PlacementLog); err != nil {

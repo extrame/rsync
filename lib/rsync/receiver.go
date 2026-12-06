@@ -3,6 +3,7 @@ package rsync
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -125,7 +126,22 @@ type Receiver struct {
 	// 由 client 侧（syncRemoteToLocal）注入，server.go 不设置。
 	wireOut *countingWriter
 	wireIn  *countingReader
+
+	// --inplace / --append（0=off, 1=--append, 2=--append-verify）：
+	// append 时 generator 只发 sum_head 不发块和（generator.c:786），sender
+	// 发送目标长度之后的尾部字面数据；append-verify 用 token 流尾部的 file
+	// sum 校验「已有字节+新字节」，失败回退全量重传（对应 C 的 phase 2）。
+	// inplace/append 落盘直接写目标文件，不做 tmp+rename。
+	inplace     bool
+	appendMode  int
+	lastFileSum []byte
 }
+
+// SetInplace 设置 --inplace（落盘直接写目标文件，须在 PullFromRemote 前调用）。
+func (r *Receiver) SetInplace(v bool) { r.inplace = v }
+
+// SetAppendMode 设置 --append 模式（须在 PullFromRemote 前调用）。
+func (r *Receiver) SetAppendMode(v int) { r.appendMode = v }
 
 // SetChecksumParams 注入协商后的校验和参数。
 // properSeedOrder 对外只影响 md5 块校验和的 seed 顺序（CF_CHKSUM_SEED_FIX）。
@@ -607,10 +623,31 @@ func (r *Receiver) SendBlockMetadata(localPath string, fileSize int64) error {
 	return err
 }
 
+// sendBlockMetadataAppendOnly 发送 --append 模式的 sum_head：按 basis 长度
+// 计算 count/blength/remainder（与普通分块一致），但不发送块和 body——
+// 对应 generator.c:generate_and_send_sums 的 append 分支（write_sum_head
+// 之后直接 return）。sender 由 head 推出 basis 长度并发送尾部字面数据。
+func (r *Receiver) sendBlockMetadataAppendOnly(basisLen int64) error {
+	var count, blength, s2length, remainder int32
+	blength = int32(r.blockSize)
+	s2length = r.xferSumLen
+	if basisLen > 0 {
+		remainder = int32(basisLen % int64(r.blockSize))
+		count = int32(basisLen / int64(r.blockSize))
+		if remainder != 0 {
+			count++
+		}
+	}
+	if err := r.writeMultiplexedSumHead(count, blength, s2length, remainder); err != nil {
+		return err
+	}
+	r.flushWriter()
+	return nil
+}
+
 // writeMultiplexedSumHead 把 4 个 sum_head 字段打包进一个 multiplexed MSG_DATA 帧
 // （对应 io.c:write_sum_head 一次性写入 4 个 write_int + 自动 multiplex）。
-func (r *Receiver) writeMultiplexedSumHead(count, blength, s2length, remainder int32) error {
-	var hdr [16]byte
+func (r *Receiver) writeMultiplexedSumHead(count, blength, s2length, remainder int32) error {	var hdr [16]byte
 	binary.LittleEndian.PutUint32(hdr[0:4], uint32(count))
 	binary.LittleEndian.PutUint32(hdr[4:8], uint32(blength))
 	binary.LittleEndian.PutUint32(hdr[8:12], uint32(s2length))
@@ -1492,7 +1529,34 @@ func (r *Receiver) savePartialFile(entry *FileEntry, localPath string, data []by
 	fmt.Fprintf(os.Stderr, "rsync warning: partial transfer for %s (kept %d bytes)\n", entry.Name, len(data))
 }
 
+// errAppendVerifyFailed 标记 --append-verify 的 file sum 校验失败，
+// 由 pullOneFile 捕获并回退为全量重传（对应 C 的 phase 2 重传语义）。
+var errAppendVerifyFailed = errors.New("append verify failed")
+
 func (r *Receiver) pullOneFile(ndx int, entry *FileEntry) error {
+	// --append：目标已不小于源时无事可做，跳过且不发 NDX（generator.c:1845
+	// append_mode > 0 && st.st_size >= F_LENGTH(file) → goto cleanup）。
+	if r.appendMode > 0 && !entry.IsDir && !entry.IsSymlink {
+		if st, err := os.Lstat(filepath.Join(r.outputDir, entry.Name)); err == nil && st.Size() >= entry.Size {
+			return nil
+		}
+	}
+	if err := r.transferOneFile(ndx, entry, r.appendMode); err != nil {
+		if r.appendMode == 2 && errors.Is(err, errAppendVerifyFailed) {
+			// 对应 receiver.c phase 2：append 校验失败后以非 append 模式
+			// 重传同一文件（generator 对 FLAG_FILE_SENT 条目重复发 NDX 合法）。
+			r.warnMeta("append verify failed for %s, retrying with full transfer", entry.Name)
+			return r.transferOneFile(ndx, entry, 0)
+		}
+		return err
+	}
+	return nil
+}
+
+// transferOneFile 完成"generator 请求 → 接收 token → 落盘"单个普通文件的
+// 完整流程。appendMode>0 且本地已有更短前缀时按 append 语义请求：
+// sum_head 之后不发块和 body（generator.c:786），sender 只发尾部字面数据。
+func (r *Receiver) transferOneFile(ndx int, entry *FileEntry, appendMode int) error {
 	startTime := time.Now()
 	// 官方 1915782 语义：只有确认传输的文件才计入 progress2 总量。
 	// --progress 模式下传输开始即打印文件名行（对齐原版 progress.c）。
@@ -1529,9 +1593,17 @@ func (r *Receiver) pullOneFile(ndx int, entry *FileEntry) error {
 		debugf("[PULL] xattr request %s nums=%v\n", entry.Name, xattrNums)
 	}
 	debugf("[PULL] before send ndx for %s: mplex remaining=%d\n", entry.Name, r.mplex.BufRemaining())
-	// 块校验和：基于本地已有文件（basis）计算；文件不存在时 count=0（whole-file）
+	// 块校验和：基于本地已有文件（basis）计算；文件不存在时 count=0（whole-file）。
+	// --append 且本地已有更短前缀：只发 sum_head 不发块和 body
+	// （generator.c:generate_and_send_sums append 分支），sender 由此推出
+	// basis 长度并把剩余字节作为字面数据发送。
 	basisData, _ := os.ReadFile(localPath)
-	if err := r.SendBlockMetadata(localPath, entry.Size); err != nil {
+	appendReq := appendMode > 0 && len(basisData) > 0 && int64(len(basisData)) < entry.Size
+	if appendReq {
+		if err := r.sendBlockMetadataAppendOnly(int64(len(basisData))); err != nil {
+			return fmt.Errorf("send append sum_head for %s: %w", entry.Name, err)
+		}
+	} else if err := r.SendBlockMetadata(localPath, entry.Size); err != nil {
 		return fmt.Errorf("send block metadata for %s: %w", entry.Name, err)
 	}
 
@@ -1583,17 +1655,41 @@ func (r *Receiver) pullOneFile(ndx int, entry *FileEntry) error {
 		return fmt.Errorf("read response sum_head for %s: %w", entry.Name, err)
 	}
 
-	// 接收 token 流（literal + match 块），重建文件内容
-	data, err := r.receiveTokensForPull(basisData, int(respBlength), int(respRemainder), entry.Size)
+	// 接收 token 流（literal + match 块），重建文件内容。
+	// append 请求时 sender 只发尾部字面数据（count=0 → 无 match token），
+	// 前缀来自本地文件。
+	result, err := r.receiveTokensForPull(basisData, int(respBlength), int(respRemainder), entry.Size)
 	if err != nil {
-		r.savePartialFile(entry, localPath, data)
+		var partial []byte
+		if appendReq {
+			partial = append(append([]byte{}, basisData...), result...)
+		} else {
+			partial = result
+		}
+		r.savePartialFile(entry, localPath, partial)
 		return fmt.Errorf("receive tokens for %s: %w", entry.Name, err)
+	}
+	var data []byte
+	if appendReq {
+		data = make([]byte, 0, len(basisData)+len(result))
+		data = append(data, basisData...)
+		data = append(data, result...)
+	} else {
+		data = result
 	}
 
 	// 校验总大小
 	if int64(len(data)) != entry.Size {
 		r.savePartialFile(entry, localPath, data)
 		return fmt.Errorf("size mismatch for %s: got %d, want %d", entry.Name, len(data), entry.Size)
+	}
+
+	// --append-verify：用 token 流尾部的 file sum 校验「已有字节 + 新字节」，
+	// 失败不落盘，由 pullOneFile 回退为全量重传（receiver.c phase 2）。
+	if appendReq && appendMode == 2 && len(r.lastFileSum) > 0 {
+		if got := fileChecksumFor(r.checksumKind, data); !bytes.Equal(got, r.lastFileSum) {
+			return fmt.Errorf("%w: file sum mismatch for %s", errAppendVerifyFailed, entry.Name)
+		}
 	}
 
 	// 压缩 pull 路径的解压后字节无法逐 token 区分 literal/match，
@@ -1607,14 +1703,22 @@ func (r *Receiver) pullOneFile(ndx int, entry *FileEntry) error {
 		return err
 	}
 
-	// 写入文件（临时文件 + rename，避免半成品）
-	tmpPath := localPath + ".gosync-tmp"
-	if err := os.WriteFile(tmpPath, data, os.FileMode(entry.Mode&0777)); err != nil {
-		return fmt.Errorf("write %s: %w", entry.Name, err)
-	}
-	if err := os.Rename(tmpPath, localPath); err != nil {
-		os.Remove(tmpPath)
-		return fmt.Errorf("rename %s: %w", entry.Name, err)
+	// 写入文件：--inplace / --append 直接写目标文件（原地更新语义——保持
+	// inode、无 tmp+rename 的原子性，这正是 inplace 的定义）；默认仍走
+	// 临时文件 + rename，避免半成品。
+	if r.inplace || appendReq {
+		if err := os.WriteFile(localPath, data, os.FileMode(entry.Mode&0777)); err != nil {
+			return fmt.Errorf("write in-place %s: %w", entry.Name, err)
+		}
+	} else {
+		tmpPath := localPath + ".gosync-tmp"
+		if err := os.WriteFile(tmpPath, data, os.FileMode(entry.Mode&0777)); err != nil {
+			return fmt.Errorf("write %s: %w", entry.Name, err)
+		}
+		if err := os.Rename(tmpPath, localPath); err != nil {
+			os.Remove(tmpPath)
+			return fmt.Errorf("rename %s: %w", entry.Name, err)
+		}
 	}
 	// 复刻官方 rsync 30f649d：文件已到达最终名字，记录到 placement log
 	// （只记录普通文件；目录/符号链接不记）。
@@ -1663,11 +1767,13 @@ func (r *Receiver) receiveTokensForPull(basisData []byte, blength, remainder int
 			return nil, err
 		}
 		// 压缩流以 END_FLAG 结束（ReadFileContents 内部消费），
-		// 流外紧跟 16 字节文件校验和（match.c:458），必须消费
+		// 流外紧跟 16 字节文件校验和（match.c:458），必须消费。
+		// --append-verify 用它校验「已有字节+新字节」，先留存。
 		fileSum := make([]byte, r.sumLen())
 		if _, err := io.ReadFull(r.mplex, fileSum); err != nil {
 			return nil, fmt.Errorf("read file checksum: %w", err)
 		}
+		r.lastFileSum = fileSum
 		return data, nil
 	}
 
@@ -1680,11 +1786,13 @@ func (r *Receiver) receiveTokensForPull(basisData []byte, blength, remainder int
 		token := int32(binary.LittleEndian.Uint32(buf))
 
 		if token == 0 {
-			// 消费文件校验和（protocol >= 30 默认 MD5，16 字节）
+			// 消费文件校验和（protocol >= 30 默认 MD5，16 字节）。
+			// --append-verify 用它校验「已有字节+新字节」，先留存。
 			fileSum := make([]byte, r.sumLen())
 			if _, err := io.ReadFull(rdr, fileSum); err != nil {
 				return result, fmt.Errorf("read file checksum: %w", err)
 			}
+			r.lastFileSum = fileSum
 			break
 		}
 

@@ -687,6 +687,132 @@ else
   ok "A-2 skipped（本地非 macOS，构造 POSIX ACL 需 setfacl）"
 fi
 
+# -----------------------------------------------------------------------------
+# --bwlimit 带宽限速（v0.9）
+# -----------------------------------------------------------------------------
+log "BW-1: push --bwlimit（选项被接受 + 内容正确）"
+remote "rm -rf $REMOTE_BASE/bw1 && mkdir -p $REMOTE_BASE/bw1"
+rm -rf /tmp/gosync_e2e_local_$$/bw1src && mkdir -p /tmp/gosync_e2e_local_$$/bw1src
+printf 'bwlimit push payload' > /tmp/gosync_e2e_local_$$/bw1src/f.txt
+"$BIN" -a --bwlimit=512 /tmp/gosync_e2e_local_$$/bw1src/ "$RUSER@$HOST:$REMOTE_BASE/bw1/" >/dev/null 2>&1 \
+  && ok "BW-1 push --bwlimit=512 退出成功" || bad "BW-1 push --bwlimit 退出失败"
+[ "$(remote "cat $REMOTE_BASE/bw1/f.txt")" = "bwlimit push payload" ] \
+  && ok "BW-1 内容正确" || bad "BW-1 内容不符"
+
+log "BW-2: pull --bwlimit（选项被接受 + 内容正确）"
+rm -rf /tmp/gosync_e2e_local_$$/bw2 && mkdir -p /tmp/gosync_e2e_local_$$/bw2
+"$BIN" -a --bwlimit=512 "$RUSER@$HOST:$REMOTE_BASE/bw1/" /tmp/gosync_e2e_local_$$/bw2/ >/dev/null 2>&1 \
+  && ok "BW-2 pull --bwlimit=512 退出成功" || bad "BW-2 pull --bwlimit 退出失败"
+[ "$(cat /tmp/gosync_e2e_local_$$/bw2/f.txt)" = "bwlimit push payload" ] \
+  && ok "BW-2 内容正确" || bad "BW-2 内容不符"
+
+log "BW-3: push --bwlimit=128（限速生效：1MB 文件理论 8s，断言耗时 >= 5s）"
+remote "rm -rf $REMOTE_BASE/bw3 && mkdir -p $REMOTE_BASE/bw3"
+rm -rf /tmp/gosync_e2e_local_$$/bw3src && mkdir -p /tmp/gosync_e2e_local_$$/bw3src
+head -c 1048576 /dev/urandom > /tmp/gosync_e2e_local_$$/bw3src/big.bin
+t0=$(date +%s)
+"$BIN" -a --bwlimit=128 /tmp/gosync_e2e_local_$$/bw3src/ "$RUSER@$HOST:$REMOTE_BASE/bw3/" >/dev/null 2>&1
+t1=$(date +%s)
+el=$((t1 - t0))
+if [ "$el" -ge 5 ]; then
+  ok "BW-3 限速生效（1MB@128KB/s 耗时 ${el}s >= 5s）"
+else
+  bad "BW-3 限速未生效（1MB 耗时 ${el}s < 5s，疑似不限速直传）"
+fi
+[ "$(remote "md5sum $REMOTE_BASE/bw3/big.bin | awk '{print \$1}'")" = "$(md5_of /tmp/gosync_e2e_local_$$/bw3src/big.bin)" ] \
+  && ok "BW-3 内容正确" || bad "BW-3 内容不符"
+
+# -----------------------------------------------------------------------------
+# --inplace / --append / --append-verify（v0.9）
+# -----------------------------------------------------------------------------
+inode_of() { stat -f %i "$1" 2>/dev/null || stat -c %i "$1"; }
+literal_of() { # 从 --stats 输出提取 Literal data 字节数
+  printf '%s\n' "$1" | sed -n 's/^Literal data: \([0-9,]*\) bytes.*/\1/p' | tr -d ','
+}
+
+log "IP-1: pull --inplace（增量更新后 inode 保持 + 内容正确）"
+remote "rm -rf $REMOTE_BASE/ip1 && mkdir -p $REMOTE_BASE/ip1 && head -c 524288 /dev/urandom > $REMOTE_BASE/ip1/big.bin"
+rm -rf /tmp/gosync_e2e_local_$$/ip1 && mkdir -p /tmp/gosync_e2e_local_$$/ip1
+"$BIN" -a "$RUSER@$HOST:$REMOTE_BASE/ip1/" /tmp/gosync_e2e_local_$$/ip1/ >/dev/null 2>&1 \
+  && ok "IP-1 首次 pull 完成" || bad "IP-1 首次 pull 失败"
+ino0=$(inode_of /tmp/gosync_e2e_local_$$/ip1/big.bin)
+remote "head -c 64 /dev/urandom | dd of=$REMOTE_BASE/ip1/big.bin bs=1 seek=100000 conv=notrunc 2>/dev/null"
+"$BIN" -a --inplace "$RUSER@$HOST:$REMOTE_BASE/ip1/" /tmp/gosync_e2e_local_$$/ip1/ >/dev/null 2>&1 \
+  && ok "IP-1 pull --inplace 退出成功" || bad "IP-1 pull --inplace 退出失败"
+ino1=$(inode_of /tmp/gosync_e2e_local_$$/ip1/big.bin)
+[ -n "$ino0" ] && [ "$ino0" = "$ino1" ] \
+  && ok "IP-1 inode 保持（${ino0}）" || bad "IP-1 inode 变化（${ino0} -> ${ino1}，inplace 未生效）"
+rmd5=$(remote "md5sum $REMOTE_BASE/ip1/big.bin | awk '{print \$1}'")
+[ "$rmd5" = "$(md5_of /tmp/gosync_e2e_local_$$/ip1/big.bin)" ] \
+  && ok "IP-1 内容正确" || bad "IP-1 内容不符"
+
+log "AP-1: pull --append（只传尾部字面数据）"
+remote "rm -rf $REMOTE_BASE/ap1 && mkdir -p $REMOTE_BASE/ap1 && head -c 524288 /dev/urandom > $REMOTE_BASE/ap1/f.bin"
+rm -rf /tmp/gosync_e2e_local_$$/ap1 && mkdir -p /tmp/gosync_e2e_local_$$/ap1
+"$BIN" -a "$RUSER@$HOST:$REMOTE_BASE/ap1/" /tmp/gosync_e2e_local_$$/ap1/ >/dev/null 2>&1 \
+  && ok "AP-1 首次 pull 完成" || bad "AP-1 首次 pull 失败"
+head -c 262144 /tmp/gosync_e2e_local_$$/ap1/f.bin > /tmp/gosync_e2e_local_$$/ap1/f.tmp && mv /tmp/gosync_e2e_local_$$/ap1/f.tmp /tmp/gosync_e2e_local_$$/ap1/f.bin
+remote "head -c 262144 /dev/urandom >> $REMOTE_BASE/ap1/f.bin"
+stats_out=$("$BIN" -a --append --stats "$RUSER@$HOST:$REMOTE_BASE/ap1/" /tmp/gosync_e2e_local_$$/ap1/ 2>&1) \
+  && ok "AP-1 pull --append 退出成功" || bad "AP-1 pull --append 退出失败"
+lit=$(literal_of "$stats_out")
+# 尾部字面数据 = 786432(远端总长) - 262144(本地前缀) = 524288
+if [ -n "$lit" ] && [ "$lit" -eq 524288 ]; then
+  ok "AP-1 只传尾部（Literal=${lit} = 总长-前缀）"
+else
+  bad "AP-1 疑似全量传输（Literal=${lit}，应为 524288）"
+fi
+rmd5=$(remote "md5sum $REMOTE_BASE/ap1/f.bin | awk '{print \$1}'")
+[ "$rmd5" = "$(md5_of /tmp/gosync_e2e_local_$$/ap1/f.bin)" ] \
+  && ok "AP-1 内容正确（前缀保留 + 尾部追加）" || bad "AP-1 内容不符"
+
+log "AP-2: push --append（sender 只发尾部字面数据）"
+remote "rm -rf $REMOTE_BASE/ap2 && mkdir -p $REMOTE_BASE/ap2"
+rm -rf /tmp/gosync_e2e_local_$$/ap2src && mkdir -p /tmp/gosync_e2e_local_$$/ap2src
+head -c 524288 /dev/urandom > /tmp/gosync_e2e_local_$$/ap2src/f.bin
+"$BIN" -a /tmp/gosync_e2e_local_$$/ap2src/ "$RUSER@$HOST:$REMOTE_BASE/ap2/" >/dev/null 2>&1 \
+  && ok "AP-2 首次 push 完成" || bad "AP-2 首次 push 失败"
+remote "truncate -s 262144 $REMOTE_BASE/ap2/f.bin"
+head -c 262144 /dev/urandom >> /tmp/gosync_e2e_local_$$/ap2src/f.bin
+"$BIN" -a --append /tmp/gosync_e2e_local_$$/ap2src/ "$RUSER@$HOST:$REMOTE_BASE/ap2/" >/dev/null 2>&1 \
+  && ok "AP-2 push --append 退出成功" || bad "AP-2 push --append 退出失败"
+rmd5=$(remote "md5sum $REMOTE_BASE/ap2/f.bin | awk '{print \$1}'")
+[ "$rmd5" = "$(md5_of /tmp/gosync_e2e_local_$$/ap2src/f.bin)" ] \
+  && ok "AP-2 远端内容正确（尾部追加落地）" || bad "AP-2 远端内容不符"
+
+log "AP-3: pull --append-verify（前缀完好时正常追加）"
+remote "rm -rf $REMOTE_BASE/ap3 && mkdir -p $REMOTE_BASE/ap3 && head -c 524288 /dev/urandom > $REMOTE_BASE/ap3/f.bin"
+rm -rf /tmp/gosync_e2e_local_$$/ap3 && mkdir -p /tmp/gosync_e2e_local_$$/ap3
+"$BIN" -a "$RUSER@$HOST:$REMOTE_BASE/ap3/" /tmp/gosync_e2e_local_$$/ap3/ >/dev/null 2>&1
+head -c 262144 /tmp/gosync_e2e_local_$$/ap3/f.bin > /tmp/gosync_e2e_local_$$/ap3/f.tmp && mv /tmp/gosync_e2e_local_$$/ap3/f.tmp /tmp/gosync_e2e_local_$$/ap3/f.bin
+remote "head -c 262144 /dev/urandom >> $REMOTE_BASE/ap3/f.bin"
+"$BIN" -a --append-verify "$RUSER@$HOST:$REMOTE_BASE/ap3/" /tmp/gosync_e2e_local_$$/ap3/ >/dev/null 2>&1 \
+  && ok "AP-3 pull --append-verify 退出成功" || bad "AP-3 pull --append-verify 退出失败"
+rmd5=$(remote "md5sum $REMOTE_BASE/ap3/f.bin | awk '{print \$1}'")
+[ "$rmd5" = "$(md5_of /tmp/gosync_e2e_local_$$/ap3/f.bin)" ] \
+  && ok "AP-3 内容正确" || bad "AP-3 内容不符"
+
+log "AP-4: pull --append-verify（前缀损坏 → 校验失败回退全量重传）"
+# 构造损坏的"更短前缀"：截断回 262144 再改坏 1 字节。
+# （若文件与源等长，append 语义会直接 skip——generator.c:1845，不进入 verify）
+head -c 262144 /tmp/gosync_e2e_local_$$/ap3/f.bin > /tmp/gosync_e2e_local_$$/ap3/f.tmp && mv /tmp/gosync_e2e_local_$$/ap3/f.tmp /tmp/gosync_e2e_local_$$/ap3/f.bin
+printf 'X' | dd of=/tmp/gosync_e2e_local_$$/ap3/f.bin bs=1 seek=100 conv=notrunc 2>/dev/null
+ap4_out=$("$BIN" -a --append-verify "$RUSER@$HOST:$REMOTE_BASE/ap3/" /tmp/gosync_e2e_local_$$/ap3/ 2>&1) \
+  && ok "AP-4 回退全量后退出成功" || bad "AP-4 回退全量退出失败"
+printf '%s\n' "$ap4_out" | grep -qi "append verify failed" \
+  && ok "AP-4 打印 verify 失败告警" || bad "AP-4 未打印 verify 失败告警"
+rmd5=$(remote "md5sum $REMOTE_BASE/ap3/f.bin | awk '{print \$1}'")
+[ "$rmd5" = "$(md5_of /tmp/gosync_e2e_local_$$/ap3/f.bin)" ] \
+  && ok "AP-4 回退全量后内容正确（损坏前缀被修复）" || bad "AP-4 内容不符（回退失败）"
+
+log "AP-5: pull --append（目标不小于源 → 跳过不传输）"
+mt0=$(mtime_of /tmp/gosync_e2e_local_$$/ap3/f.bin)
+"$BIN" -a --append "$RUSER@$HOST:$REMOTE_BASE/ap3/" /tmp/gosync_e2e_local_$$/ap3/ >/dev/null 2>&1 \
+  && ok "AP-5 pull --append 退出成功" || bad "AP-5 pull --append 退出失败"
+mt1=$(mtime_of /tmp/gosync_e2e_local_$$/ap3/f.bin)
+[ "$mt0" = "$mt1" ] \
+  && ok "AP-5 目标不小于源时跳过（mtime 未变）" || bad "AP-5 未跳过（mtime 已变）"
+
 # =============================================================================
 echo ""
 log "===== 结果: PASS=$PASS FAIL=$FAIL ====="

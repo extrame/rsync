@@ -36,6 +36,8 @@ type Options struct {
 	WholeFile      bool
 	Checksum       bool
 	Inplace        bool
+	Append         bool
+	AppendVerify   bool
 	Backup         bool
 	BackupDir      string
 	Suffix         string
@@ -118,6 +120,13 @@ Core features:
 	}
 
 	p.setupFlags()
+	// cobra.Execute() 默认解析 os.Args[1:]，CLI 下恰好等价，但测试与库
+	// 调用方传入的是完整 argv——显式 SetArgs 让解析源与入参一致。
+	if len(args) > 1 {
+		p.cmd.SetArgs(args[1:])
+	} else {
+		p.cmd.SetArgs([]string{})
+	}
 	return p, nil
 }
 
@@ -153,6 +162,10 @@ func (p *Parser) setupFlags() {
 	fs.BoolVar(&p.options.Partial, "partial", false, "keep partial files")
 	fs.StringVar(&p.options.PartialDir, "partial-dir", "", "partial file directory")
 	fs.BoolVar(&p.options.Inplace, "inplace", false, "update files in-place")
+	// --append / --append-verify：目标文件当作源文件前缀，只传尾部字面数据；
+	// verify 用 file sum 校验已有字节，失败回退全量。append 隐含 inplace。
+	fs.BoolVar(&p.options.Append, "append", false, "append data onto shorter files (implies --inplace)")
+	fs.BoolVar(&p.options.AppendVerify, "append-verify", false, "like --append, but verify existing data (old w/ --append)")
 	fs.BoolVar(&p.options.Backup, "backup", false, "make backups (default suffix ~)")
 	fs.StringVar(&p.options.BackupDir, "backup-dir", "", "backup directory")
 	fs.StringVar(&p.options.Suffix, "suffix", "", "backup suffix (default ~, or empty with --backup-dir)")
@@ -209,6 +222,25 @@ func (p *Parser) Parse() (*Options, error) {
 		p.options.Owner = true
 		p.options.Devices = true
 		p.options.Specials = true
+	}
+
+	// 传输模式冲突校验（对齐 options.c:2399-2440）：
+	//   --append/-verify 与 --whole-file 互斥（append 依赖逐文件增量请求）
+	//   --append/-verify 隐含 --inplace
+	//   inplace/append 与 --partial-dir 互斥（inplace 直接写目标文件，
+	//   partial-dir 的副本恢复语义无法共存）
+	if p.options.AppendVerify {
+		p.options.Append = true
+	}
+	if p.options.Append {
+		if p.options.WholeFile {
+			return nil, fmt.Errorf("--append cannot be used with --whole-file")
+		}
+		p.options.Inplace = true
+	}
+	if p.options.Inplace && p.options.PartialDir != "" {
+		return nil, fmt.Errorf("--%s cannot be used with --partial-dir",
+			map[bool]string{true: "append", false: "inplace"}[p.options.Append])
 	}
 
 	// 解析 --info=progress2（逗号/空格分隔，兼容原版语法）。

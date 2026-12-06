@@ -121,7 +121,24 @@ the metadata wire formats (reference: rsync 3.2.7 `/tmp/rsync-3.2.7`).
    narrow corner — long xattrs overwhelmingly live on regular files — and it never
    corrupts the stream.
 
-## 6. Next incremental alignment procedure
+## 6. Protocol alignment for v0.9 (performance: bwlimit / inplace / append)
+
+Like v0.6/v0.8, v0.9 is a source-level port of the C reference tree (`../c-rsync/`, 3.5.0dev).
+
+| C source reference | gosync-side implementation | status |
+|---|---|---|
+| `io.c:sleep_for_bwlimit` + `options.c:1713-1717` (`bwlimit = (size+512)/1024`) + `bwlimit_writemax = bwlimit*128` | `lib/rsync/bwlimit.go`: `BandwidthLimiter` (cumulative-average debt pacing, min 100 ms sleep threshold), `parseBwLimit` (KB/s default, K/M/G/T suffixes), `rateLimitedWriter` chunking inside the wire `countingWriter` | ✅ verified (e2e BW-3: 1 MB @128 KB/s takes the expected 8 s) |
+| `options.c:2798-2800` (server_options forwards `--bwlimit=%d`) | `protocol.go` forwards the raw value to both `rsync --server` commands (push receiver / pull sender); client paces its own writes | ✅ verified both directions |
+| `generator.c:786` (append: `write_sum_head` then return — no block-sum body) + `sender.c:89` (flength from head) + `match.c:404-424` (`last_match = s->flength; s->count = 0`) | pull: `Receiver.sendBlockMetadataAppendOnly` + tail-only token stream; push: `Sender.ReadBlockMetadata` append branch (skips body, derives `BasisLen`) + `SendTokens` append branch | ✅ verified (e2e AP-1/AP-2: literal bytes == total - prefix exactly) |
+| `receiver.c:352-365` (append-verify sums existing bytes) + phase-2 retry | pull: token-stream file sum compared against `existing+tail` recomputation, mismatch → same-file re-request in non-append mode (wire-equivalent to C phase 2) | ✅ verified (e2e AP-4: corrupted prefix detected and repaired via full re-transfer) |
+| `sender.c:318-330` (phase 2 flips `append_mode` for FLAG_FILE_SENT entries) | `Sender.SendFiles` NDX loop switches to regular delta from `phase >= 1` (append head parsing disabled) | ✅ verified (was a real desync: phase-2 sum_head with body read as append head → `ndx 9 out of range`) |
+| `generator.c:1845` (skip when `st_size >= F_LENGTH`) | pull skips without NDX when destination ≥ source | ✅ verified (e2e AP-5 via unchanged mtime) |
+| `options.c:2399-2440` (append implies inplace, conflicts) | `lib/cli/parser.go` conflict checks + implications | ✅ verified (unit tests) |
+| `sender.c:229-238` / `io.c:754-775` / `flist.c` `NDX_FLIST_OFFSET`/`NDX_FLIST_EOF` (inc_recurse interleaved flist chunks) | **not ported — protocol boundary**. Requires select-driven multi-IO interleaving between NDX reads; gosync's sequential write model has no such point, and every e2e assertion depends on the batch flist semantics. gosync never advertises `CF_INC_RECURSE`, so real servers fall back to batch mode | 📋 documented divergence |
+
+Baseline commit is unchanged: v0.9 ports options from the reference tree rather than commits newer than `df0bb4e`.
+
+## 7. Next incremental alignment procedure
 
 1. **Refresh the upstream repo**: `git -C /tmp/rsync-official fetch`; re-clone the mirror if the temp dir is gone.
 2. **List new commits**: `git log --date=short --pretty=format:"%h %ad %s" df0bb4e..HEAD`.
