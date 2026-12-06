@@ -138,7 +138,15 @@ Like v0.6/v0.8, v0.9 is a source-level port of the C reference tree (`../c-rsync
 
 Baseline commit is unchanged: v0.9 ports options from the reference tree rather than commits newer than `df0bb4e`.
 
-## 7. Next incremental alignment procedure
+## 7. Protocol alignment for v0.9.1 (single-file push)
+
+| Upstream reference | gosync implementation | Status |
+|---|---|---|
+| `main.c:755-769` (destination file requires `file_total == 1`; `> 1` → "destination must be a directory") | single-file sources omit the synthetic `.` top-dir flist entry (`Sender.omitTopDir`), so `file_total == 1` and the remote accepts an explicit destination filename | ✅ verified against real rsync 3.2.7 (single file → explicit name, rc=0, content overwritten) |
+| `flist.c` traversal (single-argument source yields one entry named after the argument) | `CollectFilesToSend` no longer skips the `relPath == "."` callback when the source itself is not a directory (`os.Lstat` distinguishes; `Lstat` keeps symlink sources unfollowed); entry name is `filepath.Base(src)` | ✅ verified (unit tests + e2e SF-1..SF-4) |
+| NDX indexing without a top-dir entry | the sender's NDX loop normalizes `fileIdx = ndx - topDirCount`; `ndx == 0` with a directory source still maps to the `.` entry and keeps its ITEM_TRANSFER desync guard | ✅ verified (directory push regression via full e2e) |
+
+## 8. Next incremental alignment procedure
 
 1. **Refresh the upstream repo**: `git -C /tmp/rsync-official fetch`; re-clone the mirror if the temp dir is gone.
 2. **List new commits**: `git log --date=short --pretty=format:"%h %ad %s" df0bb4e..HEAD`.

@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented here. Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.9.1] - 2026-12-06
+
+Follow-up to v0.9.0: single-file push, a pre-existing gap surfaced by the new `--bwlimit` e2e scenarios, where a single-file source produced an empty file list (`Files scanned: 0`, nothing transferred).
+
+### Fixed
+
+- **Single-file push**: `CollectFilesToSend` (and the coordinator-side collector) treated the `filepath.Walk` callback for the source itself — `relPath == "."` — as the top-level directory and skipped it. A single-file source now yields one entry named `filepath.Base(src)`; directory sources are unchanged. Both regular files and symlink sources (kept via `Lstat`, not followed) are supported; unit tests cover all three shapes plus the coordinator collector.
+- **Single-file push to an explicit destination filename** (e.g. `rsync src.txt host:/dir/newname.txt`): `SendFileList` no longer emits the synthetic `.` top-dir entry for a single-file source — upstream `main.c:768` requires `file_total == 1` when the destination is not a directory, so the extra entry made the remote fail with "destination must be a directory when copying more than 1 file". The NDX loop normalizes indexes by the top-dir entry count (`omitTopDir`), preserving the `.`-entry guard for directory sources. Behavior verified against real rsync 3.2.7 (single file → explicit name, rc=0).
+
+### Tests
+
+- e2e grows from 95 to 105 assertions: SF-1 (single file → dir, `Files scanned=1` + content), SF-2 (single file → explicit filename, file overwritten), SF-3 (single file with `--bwlimit`, the scenario that originally surfaced the gap), SF-4 (single file `--inplace` → explicit name, inode preserved).
+
 ## [0.9.0] - 2026-12-06
 
 Large-scale performance: bandwidth limiting, in-place updates and resumable append. Incremental recursion (inc_recurse) was evaluated and is deliberately kept out (protocol boundary, see below). Also fixes the CLI version string, which had been stale since v0.8.

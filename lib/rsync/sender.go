@@ -111,6 +111,11 @@ type Sender struct {
 	// generator 只发 sum_head 不发块和，sender 发送目标长度之后的尾部
 	// 字面数据（match.c:match_sums append 分支）。
 	appendMode int
+
+	// 单文件源时不发送伪造的 "." 顶层目录条目：上游 main.c:768 在目标是
+	// 具体文件时要求 file_total==1，多发 "." 会被算成 2 个文件而报错。
+	// 零值 false 保持目录源/内部桥接路径的既有行为。
+	omitTopDir bool
 }
 
 // SetAppendMode 设置 --append 模式（须在 NDX 循环前调用）。
@@ -1229,18 +1234,21 @@ func (s *Sender) SendFileList(files []FileToSend) error {
 	// 参考 flist.c:2477-2493: send_file_name(..., FLAG_TOP_DIR | FLAG_CONTENT_DIR | flags, ...)
 	// 当 --delete 启用时，receiver 端的 generator 需要这个目录条目来执行 delete
 	// 目录条目带 XMIT_TOP_DIR（不设 XMIT_NO_CONTENT_DIR），receiver 会设置 FLAG_CONTENT_DIR
-	dotDir := FileToSend{
-		Name: ".",
-		Mode: 0x41ED, // S_IFDIR | 0755
-		UID:  s.prevUID,
-		GID:  s.prevGID,
-		// 显式置 -1：零值 0 会被 sendOneFileEntry 的 follower 条件
-		// （HlinkLeaderNdx >= 0）误判为硬链接缩写条目，导致远端
-		// "hard-link reference out of range: 0 (0)"。
-		HlinkLeaderNdx: -1,
-	}
-	if err := s.sendOneFileEntry(dotDir); err != nil {
-		return err
+	// 单文件源必须省略：上游 main.c:768 在目标为具体文件时要求 file_total==1。
+	if !s.omitTopDir {
+		dotDir := FileToSend{
+			Name: ".",
+			Mode: 0x41ED, // S_IFDIR | 0755
+			UID:  s.prevUID,
+			GID:  s.prevGID,
+			// 显式置 -1：零值 0 会被 sendOneFileEntry 的 follower 条件
+			// （HlinkLeaderNdx >= 0）误判为硬链接缩写条目，导致远端
+			// "hard-link reference out of range: 0 (0)"。
+			HlinkLeaderNdx: -1,
+		}
+		if err := s.sendOneFileEntry(dotDir); err != nil {
+			return err
+		}
 	}
 
 	for _, file := range files {
@@ -1725,7 +1733,19 @@ func CollectFilesToSend(srcDir string, rules *filter.RuleSet, preserveXattrs, pr
 	var files []FileToSend
 	hasRules := rules != nil && len(rules.Rules()) > 0
 
-	err := filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
+	// 单文件源：filepath.Walk 只对源本身回调一次且 relPath=="."。
+	// 目录源必须跳过这个顶层 "."（SendFileList 会单独发送 "." 条目），
+	// 但单文件源要把它作为 file entry 发出，名字取 basename —— 这正是
+	// rsync 的语义：目标为目录时写入 目标/basename。此前无条件跳过导致
+	// 单文件 push 的 file list 为空（Files scanned: 0，文件不传输）。
+	// 用 Lstat 而非 Stat，符号链接源才能保持 symlink 语义而不是跟随。
+	srcInfo, err := os.Lstat(srcDir)
+	if err != nil {
+		return nil, err
+	}
+	singleSource := !srcInfo.IsDir()
+
+	err = filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
@@ -1736,7 +1756,10 @@ func CollectFilesToSend(srcDir string, rules *filter.RuleSet, preserveXattrs, pr
 		}
 
 		if relPath == "." {
-			return nil
+			if !singleSource {
+				return nil
+			}
+			relPath = filepath.Base(srcDir)
 		}
 
 		relPath = filepath.ToSlash(relPath)
@@ -1862,15 +1885,25 @@ func CollectFilesToSend(srcDir string, rules *filter.RuleSet, preserveXattrs, pr
 // 关键：本方法是测试与生产共用的 sender 高层入口，避免在调用方重新编排协议步骤。
 func (s *Sender) SendFiles(srcDir string) error {
 	flGenStart := time.Now()
+	srcInfo, err := os.Lstat(srcDir)
+	if err != nil {
+		return fmt.Errorf("stat source: %w", err)
+	}
+	// 单文件源省略 "." 顶层目录（上游 main.c:768：目标是文件时 file_total 必须为 1）。
+	s.omitTopDir = !srcInfo.IsDir()
 	files, err := CollectFilesToSend(srcDir, s.filterRules, s.preserveXattrs, s.preserveAcls)
 	if err != nil {
 		return fmt.Errorf("collect files: %w", err)
 	}
 	s.fileListGenTime = time.Since(flGenStart)
-	debugf("[SEND] collected %d files\n", len(files))
-	// --stats 文件清单规模：files 为普通文件+符号链接，"." 顶层目录单独发送
-	s.statTotalFiles = len(files) + 1
-	s.statDirFiles = 1
+	debugf("[SEND] collected %d files (omitTopDir=%v)\n", len(files), s.omitTopDir)
+	// --stats 文件清单规模：files 为普通文件+符号链接，目录源另有 "." 顶层目录
+	topDirCount := 1
+	if s.omitTopDir {
+		topDirCount = 0
+	}
+	s.statTotalFiles = len(files) + topDirCount
+	s.statDirFiles = topDirCount
 	for _, f := range files {
 		s.bytesTotal += f.Size
 		// FileToSend 无 IsDir 字段，类型从 Mode 的 S_IFxxx 位判断
@@ -1913,8 +1946,8 @@ func (s *Sender) SendFiles(srcDir string) error {
 	}
 
 	// 4. NDX 循环（NDX 由 server 端 generator 写入，sender 读取并转发给 receiver）
-	// SendFileList 先发 "." 目录（ndx=0），然后发 files[0]（ndx=1）...
-	// 所以 server 返回的 NDX 从 0 开始，files 数组索引 = ndx - 1。
+	// 目录源：SendFileList 先发 "." 目录（ndx=0），然后 files[0]（ndx=1）；
+	// 单文件源：省略 "."，files[0] 即 ndx=0。下面用 s.omitTopDir 归一化。
 	//
 	// phase 语义（对应 sender.c:send_files，protocol >= 29 时 max_phase=2）：
 	//   generator 会依次发送多个 NDX_DONE（proto>=31 时最多 4 个）：
@@ -1972,10 +2005,18 @@ func (s *Sender) SendFiles(srcDir string) error {
 			continue
 		}
 
-		// file list 布局："." 目录条目占 ndx=0，文件条目从 1 开始
-		fileIdx := int(ndx)
-		if fileIdx < 0 || fileIdx > len(files) {
-			return fmt.Errorf("ndx %d out of range (expected 0..%d)", ndx, len(files))
+		// file list 布局：目录源 "." 占 ndx=0、文件从 1 开始；单文件源省略
+		// "."，文件从 ndx=0 开始。fileIdx 归一化为 files 数组下标。
+		topDirCount := 1
+		if s.omitTopDir {
+			topDirCount = 0
+		}
+		fileIdx := int(ndx) - topDirCount
+		// 目录源时 fileIdx==-1 对应 "." 条目（合法，只转发不取文件）；
+		// 单文件源没有 "."，下界为 0。
+		if fileIdx < -topDirCount || fileIdx >= len(files) {
+			return fmt.Errorf("ndx %d out of range (expected %d..%d)",
+				ndx, 0, topDirCount+len(files)-1)
 		}
 		// 当前条目 generator 请求的 abbrev xattr 编号（1-based，相对增量已累加）。
 		xattrReqNums := []int32(nil)
@@ -2036,10 +2077,10 @@ func (s *Sender) SendFiles(srcDir string) error {
 		// 4d. 仅当 iflags 含 ITEM_TRANSFER 时才读 sum_head 并发送 token；
 		// 目录等条目只转发 NDX+iflags（对应 sender.c：无 ITEM_TRANSFER 时不写 sum_head）
 		if iflags&ITEM_TRANSFER != 0 {
-			if fileIdx == 0 {
-				return fmt.Errorf("ndx 0 (top dir) reported ITEM_TRANSFER — protocol desync")
+			if fileIdx < 0 {
+				return fmt.Errorf("ndx %d (top dir) reported ITEM_TRANSFER — protocol desync", ndx)
 			}
-			file := files[fileIdx-1]
+			file := files[fileIdx]
 
 			// 4b. 读 sum_head（count==0 也必须读 4 个 int32）
 			fileStartTime := time.Now()
@@ -2086,10 +2127,10 @@ func (s *Sender) SendFiles(srcDir string) error {
 			// --progress 模式下传输开始时已打印文件名行，这里只落最终统计行。
 			if s.progress.Enabled() {
 				s.progress.FileDone(int64(len(file.Data)),
-					time.Since(fileStartTime), s.filesSent, len(files)-fileIdx, len(files))
+					time.Since(fileStartTime), s.filesSent, len(files)-1-fileIdx, len(files))
 			} else {
 				PrintFileTransfer(file.Name, int64(len(file.Data)),
-					time.Since(fileStartTime), s.filesSent, len(files)-fileIdx, len(files))
+					time.Since(fileStartTime), s.filesSent, len(files)-1-fileIdx, len(files))
 			}
 			debugf("[SEND] sent tokens for %s (%d bytes)\n",
 				file.Name, len(file.Data))
@@ -2097,8 +2138,8 @@ func (s *Sender) SendFiles(srcDir string) error {
 			// 无 ITEM_TRANSFER：只转发 NDX+iflags+[xattr 响应]，不读 sum_head、不发 token
 			// 目录/符号链接也可能带 abbrev xattr（generator 会请求完整值）。
 			var xattrs []syscompat.XAttr
-			if fileIdx > 0 {
-				xattrs = files[fileIdx-1].Xattrs
+			if fileIdx >= 0 {
+				xattrs = files[fileIdx].Xattrs
 			}
 			if err := s.ForwardToReceiver(ndx, iflags, nil, xattrs, xattrReqNums); err != nil {
 				return fmt.Errorf("forward ndx=%d to receiver: %w", ndx, err)

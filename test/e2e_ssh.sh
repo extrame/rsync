@@ -7,7 +7,8 @@
 #         增量同步 / delta 更新 / --delete / -z 压缩 / mtime 保留 /
 #         -p/-o/-g 元数据落盘（chmod/chown）/ --backup 默认 ~ 后缀 /
 #         --filter/--exclude 保序过滤 / --delete --exclude 保护 / --delete-excluded /
-#         -H 硬链接首同步 + 增量重链 / -D 设备/特殊文件 / -X 扩展属性
+#         -H 硬链接首同步 + 增量重链 / -D 设备/特殊文件 / -X 扩展属性 /
+#         单文件 push（-> 目录 / -> 具体文件名 / --bwlimit / --inplace）
 #   pull: 基础 / 嵌套目录 / 大文件 / 排序敏感目录名 / 增量同步 / -z 压缩 /
 #         空目录 / mtime 保留 / --delete (删除多余文件/目录/符号链接) /
 #         -p/-o/-g 元数据落盘（chmod；chown 非 root best-effort） /
@@ -812,6 +813,51 @@ mt0=$(mtime_of /tmp/gosync_e2e_local_$$/ap3/f.bin)
 mt1=$(mtime_of /tmp/gosync_e2e_local_$$/ap3/f.bin)
 [ "$mt0" = "$mt1" ] \
   && ok "AP-5 目标不小于源时跳过（mtime 未变）" || bad "AP-5 未跳过（mtime 已变）"
+
+# -----------------------------------------------------------------------------
+# 单文件 push（v0.9.1）：filepath.Walk 的 relPath=="." 曾被当作顶层目录跳过，
+# 导致 file list 为空（Files scanned: 0，文件不传输）。
+# -----------------------------------------------------------------------------
+log "SF-1: 单文件 push -> 目录（Files scanned=1 + 内容正确）"
+remote "rm -rf $REMOTE_BASE/sf1 && mkdir -p $REMOTE_BASE/sf1"
+printf 'single file push payload' > /tmp/gosync_e2e_local_$$/sf1src.txt
+sf1_out=$("$BIN" -a /tmp/gosync_e2e_local_$$/sf1src.txt "$RUSER@$HOST:$REMOTE_BASE/sf1/" 2>&1)
+sf1_rc=$?
+[ "$sf1_rc" -eq 0 ] \
+  && ok "SF-1 单文件 push 退出成功" || bad "SF-1 单文件 push 退出失败（rc=$sf1_rc）"
+scanned=$(printf '%s\n' "$sf1_out" | sed -n 's/^  Files scanned: \([0-9]*\).*/\1/p')
+[ "$scanned" = "1" ] \
+  && ok "SF-1 Files scanned=1" || bad "SF-1 Files scanned=${scanned:-空}（应为 1）"
+[ "$(remote "cat $REMOTE_BASE/sf1/sf1src.txt")" = "single file push payload" ] \
+  && ok "SF-1 远端内容正确" || bad "SF-1 远端内容不符"
+
+log "SF-2: 单文件 push -> 具体文件名（file_total==1，不误发 '.' 条目）"
+remote "rm -rf $REMOTE_BASE/sf2 && mkdir -p $REMOTE_BASE/sf2 && printf old > $REMOTE_BASE/sf2/renamed.txt"
+printf 'renamed payload' > /tmp/gosync_e2e_local_$$/sf2src.txt
+"$BIN" -a /tmp/gosync_e2e_local_$$/sf2src.txt "$RUSER@$HOST:$REMOTE_BASE/sf2/renamed.txt" >/dev/null 2>&1 \
+  && ok "SF-2 push 到具体文件名退出成功" || bad "SF-2 push 到具体文件名退出失败"
+[ "$(remote "cat $REMOTE_BASE/sf2/renamed.txt")" = "renamed payload" ] \
+  && ok "SF-2 目标文件被正确覆盖" || bad "SF-2 目标文件未被覆盖"
+
+log "SF-3: 单文件 push --bwlimit（v0.9 最初失败场景回归）"
+remote "rm -rf $REMOTE_BASE/sf3 && mkdir -p $REMOTE_BASE/sf3"
+head -c 131072 /dev/urandom > /tmp/gosync_e2e_local_$$/sf3src.bin
+"$BIN" -a --bwlimit=512 /tmp/gosync_e2e_local_$$/sf3src.bin "$RUSER@$HOST:$REMOTE_BASE/sf3/" >/dev/null 2>&1 \
+  && ok "SF-3 单文件 --bwlimit push 退出成功" || bad "SF-3 单文件 --bwlimit push 退出失败"
+[ "$(remote "md5sum $REMOTE_BASE/sf3/sf3src.bin | awk '{print \$1}'")" = "$(md5_of /tmp/gosync_e2e_local_$$/sf3src.bin)" ] \
+  && ok "SF-3 内容正确" || bad "SF-3 内容不符"
+
+log "SF-4: 单文件 push --inplace -> 具体文件名（inode 保持）"
+remote "rm -rf $REMOTE_BASE/sf4 && mkdir -p $REMOTE_BASE/sf4 && printf old > $REMOTE_BASE/sf4/f.txt"
+ino0=$(remote "stat -c %i $REMOTE_BASE/sf4/f.txt")
+printf 'inplace payload' > /tmp/gosync_e2e_local_$$/sf4src.txt
+"$BIN" -a --inplace /tmp/gosync_e2e_local_$$/sf4src.txt "$RUSER@$HOST:$REMOTE_BASE/sf4/f.txt" >/dev/null 2>&1 \
+  && ok "SF-4 单文件 --inplace 退出成功" || bad "SF-4 单文件 --inplace 退出失败"
+ino1=$(remote "stat -c %i $REMOTE_BASE/sf4/f.txt")
+[ "$ino0" = "$ino1" ] \
+  && ok "SF-4 inode 保持（${ino0}）" || bad "SF-4 inode 变化（${ino0} -> ${ino1}）"
+[ "$(remote "cat $REMOTE_BASE/sf4/f.txt")" = "inplace payload" ] \
+  && ok "SF-4 内容正确" || bad "SF-4 内容不符"
 
 # =============================================================================
 echo ""

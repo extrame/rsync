@@ -205,7 +205,15 @@ func (sc *SyncCoordinator) ReadRemoteFileList() ([]FileInfo, error) {
 func (sc *SyncCoordinator) collectFilesToSend(path string) ([]FileToSend, error) {
 	var files []FileToSend
 
-	err := filepath.Walk(path, func(filePath string, info os.FileInfo, err error) error {
+	// 与 CollectFilesToSend 一致：单文件源的 relPath=="." 不能跳过，
+	// 否则 file list 为空（Files scanned: 0）。Lstat 保留 symlink 语义。
+	srcInfo, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	singleSource := !srcInfo.IsDir()
+
+	err = filepath.Walk(path, func(filePath string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
@@ -213,7 +221,10 @@ func (sc *SyncCoordinator) collectFilesToSend(path string) ([]FileToSend, error)
 		relPath, _ := filepath.Rel(path, filePath)
 
 		if relPath == "." {
-			return nil
+			if !singleSource {
+				return nil
+			}
+			relPath = filepath.Base(path)
 		}
 
 		relPath = filepath.ToSlash(relPath)
