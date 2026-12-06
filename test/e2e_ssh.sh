@@ -859,6 +859,28 @@ ino1=$(remote "stat -c %i $REMOTE_BASE/sf4/f.txt")
 [ "$(remote "cat $REMOTE_BASE/sf4/f.txt")" = "inplace payload" ] \
   && ok "SF-4 内容正确" || bad "SF-4 内容不符"
 
+log "SF-5: 单文件 symlink push -> 目录（不跟随链接，远端落地 symlink）"
+printf 'symlink target payload' > /tmp/gosync_e2e_local_$$/sf5target.txt
+ln -sfn /tmp/gosync_e2e_local_$$/sf5target.txt /tmp/gosync_e2e_local_$$/sf5link
+remote "rm -rf $REMOTE_BASE/sf5 && mkdir -p $REMOTE_BASE/sf5"
+"$BIN" -a /tmp/gosync_e2e_local_$$/sf5link "$RUSER@$HOST:$REMOTE_BASE/sf5/" >/dev/null 2>&1 \
+  && ok "SF-5 symlink push 退出成功" || bad "SF-5 symlink push 退出失败"
+[ "$(remote "test -L $REMOTE_BASE/sf5/sf5link && echo yes")" = "yes" ] \
+  && ok "SF-5 远端是符号链接（非普通文件）" || bad "SF-5 远端不是符号链接"
+[ "$(remote "readlink $REMOTE_BASE/sf5/sf5link")" = "/tmp/gosync_e2e_local_$$/sf5target.txt" ] \
+  && ok "SF-5 链接目标正确（未跟随）" || bad "SF-5 链接目标不符"
+[ "$(remote "cat $REMOTE_BASE/sf5target.txt 2>/dev/null || echo absent")" = "absent" ] \
+  && ok "SF-5 未误传目标内容" || bad "SF-5 误传了目标文件内容"
+
+log "SF-6: 单文件 symlink push -> 具体文件名（file_total==1 语义）"
+remote "rm -rf $REMOTE_BASE/sf6 && mkdir -p $REMOTE_BASE/sf6"
+"$BIN" -a /tmp/gosync_e2e_local_$$/sf5link "$RUSER@$HOST:$REMOTE_BASE/sf6/renamed_link" >/dev/null 2>&1 \
+  && ok "SF-6 symlink push 到具体文件名退出成功" || bad "SF-6 symlink push 到具体文件名退出失败"
+[ "$(remote "test -L $REMOTE_BASE/sf6/renamed_link && echo yes")" = "yes" ] \
+  && ok "SF-6 远端 renamed_link 是符号链接" || bad "SF-6 远端 renamed_link 不是符号链接"
+[ "$(remote "readlink $REMOTE_BASE/sf6/renamed_link")" = "/tmp/gosync_e2e_local_$$/sf5target.txt" ] \
+  && ok "SF-6 链接目标正确" || bad "SF-6 链接目标不符"
+
 # =============================================================================
 echo ""
 log "===== 结果: PASS=$PASS FAIL=$FAIL ====="

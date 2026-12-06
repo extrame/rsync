@@ -13,7 +13,7 @@ Follow-up to v0.9.0: single-file push, a pre-existing gap surfaced by the new `-
 
 ### Tests
 
-- e2e grows from 95 to 105 assertions: SF-1 (single file → dir, `Files scanned=1` + content), SF-2 (single file → explicit filename, file overwritten), SF-3 (single file with `--bwlimit`, the scenario that originally surfaced the gap), SF-4 (single file `--inplace` → explicit name, inode preserved).
+- e2e grows from 95 to 112 assertions: SF-1 (single file → dir, `Files scanned=1` + content), SF-2 (single file → explicit filename, file overwritten), SF-3 (single file with `--bwlimit`, the scenario that originally surfaced the gap), SF-4 (single file `--inplace` → explicit name, inode preserved), SF-5 (single-file symlink → dir: remote lands a symlink with the exact target, destination target file untouched — verified against real rsync), SF-6 (single-file symlink → explicit filename).
 
 ## [0.9.0] - 2026-12-06
 
