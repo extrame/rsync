@@ -2,6 +2,28 @@
 
 All notable changes to this project are documented here. Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.8.1] - 2026-12-06
+
+Closes the two metadata gaps that v0.8.0 left open: abbreviated xattr values now round-trip in both directions, and macOS deny ACEs are documented as an upstream protocol boundary.
+
+### Added
+
+- **Full abbreviated-xattr round trip (`-X`, both directions)**: values longer than `MAX_FULL_DATUM` (32) are no longer skipped. The sender emits a bare-MD5 digest (16 bytes) in the file list; the generator requests the complete value with `send_xattr_request`, and the sender replies with `varint(num delta) + varint(len) + data ... + varint(0)`. The receiver applies the complete value at landing time. Push and pull both work against a real rsync 3.2.7, including delta transfers.
+- `lib/rsync/xattr_test.go` covering the request-response wire format and the bare-MD5 digest invariant.
+
+### Fixed
+
+- **xattr response was written after `sum_head`**: upstream's `write_ndx_and_attrs` writes the abbreviated-value response *before* `read_sum_head`, but gosync appended the terminating byte after the 16-byte sum header. This only worked in whole-file mode, where `sum_head` is all zeros (the receiver consumed the first zero as the "empty request" terminator and the trailing zero restored the header). With a delta transfer (`count != 0`) the first sum byte was misread as an xattr number and the stream desynchronized. The response is now written in the correct position, verified with a 580 KB delta push and pull carrying a 40-byte xattr.
+- Abbreviated values that never get a complete value (directory/symlink/device entries, which gosync's simplified generator does not request) are no longer written to disk as their 16-byte digest — they are skipped at landing instead.
+
+### Documentation
+
+- macOS ACL deny ACEs are recorded as a **protocol boundary, not a defect**: upstream rsync 3.2.7 encodes macOS named ACEs as a 25-bit access value (bit0 = allow/deny), but a POSIX receiver's `recv_acl_access` rejects `access & ~7`. Verified against real rsync 3.2.7: `rsync -a -A` from macOS to Linux with a deny ACE aborts with `recv_acl_access: value out of range: 2000` (code 12). gosync keeps dropping deny ACEs so the transfer still completes.
+
+### Compatibility
+
+- `test/e2e_ssh.sh` still passes 71/71 assertions; X-3 (pull) and X-4 (push) now assert the complete 40-byte value lands instead of asserting the skip warning.
+
 ## [0.8.0] - 2026-12-05
 
 Metadata completeness: devices and special files (`-D`), extended attributes (`-X`) and ACLs (`-A`).

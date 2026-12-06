@@ -460,6 +460,73 @@ func (r *Receiver) SendIflags(iflags uint16) error {
 	return err
 }
 
+// sendXattrRequest 发送 generator 的 xattr 完整值请求（xattrs.c:623
+// send_xattr_request(NULL, file, fd) 分支）：varint(num 相对差) 列表 + varint(0)。
+// nums 是 1-based 的 abbrev xattr 编号（对应 entry.Xattrs 索引+1）。
+// 须在 SendIflags 之后、SendBlockMetadata 之前调用（generator.c:591 顺序）。
+func (r *Receiver) sendXattrRequest(nums []int32) error {
+	var buf bytes.Buffer
+	prior := int32(0)
+	for _, num := range nums {
+		buf.Write(EncodeVarint(num - prior))
+		prior = num
+	}
+	buf.Write(EncodeVarint(0)) // 终止
+	if _, err := WriteMultiplexed(r.writer, buf.Bytes()); err != nil {
+		return err
+	}
+	r.flushWriter()
+	return nil
+}
+
+// recvXattrResponse 读取 sender 的 xattr 完整值响应（xattrs.c:681
+// recv_xattr_request 的 receiver 分支）：varint(num 相对差)+varint(len)+data
+// ... + varint(0) 终止。把 entry.Xattrs 中对应 num 的摘要替换为完整值。
+// 须在读 echo iflags 之后、ReadSumHead 之前调用（receiver.c:608 顺序）。
+func (r *Receiver) recvXattrResponse(entry *FileEntry) error {
+	num := int32(0)
+	for {
+		diff, err := r.mplex.ReadVarint()
+		if err != nil {
+			return err
+		}
+		if diff == 0 {
+			break
+		}
+		num += diff
+		dataLen, err := r.mplex.ReadVarint()
+		if err != nil {
+			return err
+		}
+		buf := make([]byte, dataLen)
+		if _, err := io.ReadFull(r.mplex, buf); err != nil {
+			return err
+		}
+		idx := int(num) - 1
+		if idx < 0 || idx >= len(entry.Xattrs) {
+			return fmt.Errorf("xattr response num %d out of range for %s (%d xattrs)",
+				num, entry.Name, len(entry.Xattrs))
+		}
+		xa := &entry.Xattrs[idx]
+		debugf("[PULL] xattr response num=%d name=%s len=%d digest=%x\n",
+			num, xa.Name, len(buf), xa.Digest)
+		xa.Value = buf
+		xa.Digest = nil // 已是完整值
+	}
+	return nil
+}
+
+// abbrevXattrNums 返回 entry.Xattrs 中所有缩写值的 num（1-based 序号）。
+func abbrevXattrNums(entry *FileEntry) []int32 {
+	var nums []int32
+	for i := range entry.Xattrs {
+		if entry.Xattrs[i].Digest != nil {
+			nums = append(nums, int32(i+1))
+		}
+	}
+	return nums
+}
+
 func (r *Receiver) SendBlockMetadata(localPath string, fileSize int64) error {
 	var count, blength, s2length, remainder int32
 
@@ -1173,6 +1240,12 @@ func (r *Receiver) PullFromRemote() error {
 			continue // 条目未落地（如权限不足设备），跳过
 		}
 		for _, attr := range xa.xattrs {
+			if attr.Digest != nil {
+				// 缩写值未取得完整值（非传输条目如目录/符号链接不会发
+				// 二次请求）：绝不能把 16 字节摘要当真实值写入。
+				debugf("[XATTR] skip unresolved abbrev %s on %s\n", attr.Name, xa.path)
+				continue
+			}
 			localName := syscompat.XattrNameFromWire(attr.Name)
 			if err := syscompat.SetXattr(xa.path, localName, attr.Value); err != nil {
 				r.warnMeta("set_xattr %s on %s: %v", localName, xa.path, err)
@@ -1434,12 +1507,26 @@ func (r *Receiver) pullOneFile(ndx int, entry *FileEntry) error {
 		return fmt.Errorf("create dir for %s: %w", entry.Name, err)
 	}
 
-	// 发送 generator 请求：NDX + iflags + sum_head
+	// 发送 generator 请求：NDX + iflags + [xattr request] + sum_head
 	if err := r.SendNdx(int32(ndx)); err != nil {
 		return fmt.Errorf("send ndx for %s: %w", entry.Name, err)
 	}
-	if err := r.SendIflags(ITEM_TRANSFER); err != nil {
+	// -X：若该文件含缩写 xattr（Digest 非 nil），置 ITEM_REPORT_XATTR 并
+	// 在 sum_head 之前发 xattr 请求（generator.c:591 顺序）。sender 收到后
+	// 会回送完整值，我们在 echo iflags 之后读取。
+	xattrNums := abbrevXattrNums(entry)
+	iflags := uint16(ITEM_TRANSFER)
+	if r.preserveXattrs && len(xattrNums) > 0 {
+		iflags |= ITEM_REPORT_XATTR
+	}
+	if err := r.SendIflags(iflags); err != nil {
 		return fmt.Errorf("send iflags for %s: %w", entry.Name, err)
+	}
+	if len(xattrNums) > 0 {
+		if err := r.sendXattrRequest(xattrNums); err != nil {
+			return fmt.Errorf("send xattr request for %s: %w", entry.Name, err)
+		}
+		debugf("[PULL] xattr request %s nums=%v\n", entry.Name, xattrNums)
 	}
 	debugf("[PULL] before send ndx for %s: mplex remaining=%d\n", entry.Name, r.mplex.BufRemaining())
 	// 块校验和：基于本地已有文件（basis）计算；文件不存在时 count=0（whole-file）
@@ -1480,6 +1567,14 @@ func (r *Receiver) pullOneFile(ndx int, entry *FileEntry) error {
 		if respIflags&ITEM_XNAME_FOLLOWS != 0 {
 			if _, err := readVString(r.mplex); err != nil {
 				return fmt.Errorf("read response xname for %s: %w", entry.Name, err)
+			}
+		}
+		// -X：sender 在 echo iflags 里回 ITEM_REPORT_XATTR 时，紧接着发了
+		// abbrev 完整值响应（sender.c:191 write_ndx_and_attrs），须在 sum_head
+		// 之前读掉，否则 token 流错位（receiver.c:608 顺序）。
+		if respIflags&ITEM_REPORT_XATTR != 0 && len(xattrNums) > 0 {
+			if err := r.recvXattrResponse(entry); err != nil {
+				return fmt.Errorf("read xattr response for %s: %w", entry.Name, err)
 			}
 		}
 	}

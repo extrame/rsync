@@ -91,8 +91,8 @@ The project is under active development. The core protocol stack has passed end-
 
 ### Protocol layer
 - ❌ Batch mode
-- ⚠️ xattr values longer than 32 bytes: upstream transmits only an abbreviated digest (`MAX_FULL_DATUM`) plus a secondary `send_xattr_request` round-trip; that round-trip is not implemented yet, so such values are skipped with a warning (values ≤32 bytes transfer fully)
 - ⚠️ Incremental recursion (inc_recurse): protocol field is parsed, but the incremental file-list mode is not enabled
+- ⚠️ Abbreviated xattrs on non-transfer entries (directories/symlinks/devices) are not requested; regular files transfer >32-byte values fully via the secondary request. macOS deny ACEs are dropped — upstream rsync 3.2.7 itself rejects them on a POSIX receiver (`recv_acl_access: value out of range`), so this is a protocol boundary, not a gosync defect
 
 ### Compression algorithms
 - ❌ zlibx compression variant

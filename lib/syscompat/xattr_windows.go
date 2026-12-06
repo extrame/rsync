@@ -3,9 +3,11 @@
 package syscompat
 
 // XAttr 是一条 extended attribute（Windows 上不支持，占位类型）。
+// Digest 非 nil 表示缩写值（Value 存摘要），语义见 xattr_unix.go。
 type XAttr struct {
-	Name  string
-	Value []byte
+	Name   string
+	Value  []byte
+	Digest []byte
 }
 
 func ListXattrs(path string) ([]string, error)       { return nil, nil }

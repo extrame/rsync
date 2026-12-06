@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"os"
 
 	"github.com/extrame/rsync/lib/syscompat"
 )
@@ -81,9 +80,6 @@ type FileListReader struct {
 	xattrSumLen int
 	// xattrCache 保存 ndx=0 的字面列表，供 ndx>0 的引用条目还原。
 	xattrCache [][]syscompat.XAttr
-	// skippedLongXattrs 统计因「二次请求未实现」而被跳过的超长值条数，
-	// 由 ReadFileList 结束时统一告警（避免静默丢属性）。
-	skippedLongXattrs int
 	// -H 硬链接保留：必须与远端 sender 的 'H' 选项一致，否则
 	// XMIT_HLINKED 条目解析错位（缺失会死锁，多余会误读）
 	preserveHardLinks bool
@@ -218,13 +214,6 @@ func (r *FileListReader) ReadFileList() (*FileList, error) {
 	// sender 在 wire 上按遍历顺序发送，收端必须排序后才能让 NDX 索引与
 	// sender 端排序后的数组对齐（wire 顺序 ≠ 索引顺序）。
 	flist.SortAndClean()
-
-	if r.skippedLongXattrs > 0 {
-		fmt.Fprintf(os.Stderr,
-			"rsync warning: %d extended attribute value(s) larger than 32 bytes were skipped "+
-				"(abbreviated-value request round-trip is not implemented)\n", r.skippedLongXattrs)
-		r.skippedLongXattrs = 0
-	}
 
 	flist.RawBytes = r.mplex.GetRawLog()
 	return flist, nil
@@ -511,8 +500,8 @@ func (r *FileListReader) readOneFileEntry(xflags uint16, wireIdx int, wireEntrie
 	// 读取 xattr（flist.c:1210 receive_xattr，位于 entry 尾部）
 	// wire 格式：varint(ndx+1)；ndx==0 → 字面列表 varint(count) +
 	// 每条 varint(name_len) + varint(datum_len) + name(含 '\0') + datum。
-	// 只保留 ≤32 字节的完整值；长值为缩写（datum_len>32 时只发 1+sumlen
-	// 字节的 digest + 二次请求），gosync 消费字节但不落地，避免流错位。
+	// ≤32 字节值直接落地；长值为缩写（datum_len>32 时只发 16 字节摘要），
+	// 保留为 Digest 条目，receiver 通过 send_xattr_request 索取完整值后替换。
 	// ==========================================
 	if r.preserveXattrs {
 		xa, err := r.readXattrs()
@@ -545,7 +534,6 @@ func (r *FileListReader) readXattrs() ([]syscompat.XAttr, error) {
 		return nil, err
 	}
 	list := make([]syscompat.XAttr, 0, int(count))
-	skippedLong := 0
 	for i := int32(0); i < count; i++ {
 		nameLen, err := r.mplex.ReadVarint()
 		if err != nil {
@@ -563,29 +551,27 @@ func (r *FileListReader) readXattrs() ([]syscompat.XAttr, error) {
 		if nameLen < 1 || nameBuf[nameLen-1] != 0 {
 			return nil, fmt.Errorf("invalid xattr name (missing trailing NUL)")
 		}
-		// datum_len > 32 为缩写值：线上只发 xattr_sum_len 字节的摘要
-		// （xattrs.c:533 `write_buf(f, rxa->datum + 1, xattr_sum_len)`，
-		// 注意 XSTATE_ABBREV 状态字节不上线，只有摘要本身）。
-		// gosync 不实现二次请求，消费摘要后跳过落地。
+		// datum_len > xattrMaxFullDatum 为缩写值：线上只发 xattr_sum_len
+		// 字节摘要（xattrs.c:808 read_buf(f, ptr+1, xattr_sum_len)，
+		// XSTATE_ABBREV 状态字节由接收端本地设置，不上线）。
+		// 保留该条目（Digest 非 nil，Value 存摘要），索引即请求的 num-1，
+		// receiver 发 xattr request 索取完整值后替换 Value。
 		readLen := int(datumLen)
-		shortValue := true
 		if datumLen > xattrMaxFullDatum {
 			readLen = r.xattrSumLenValue()
-			shortValue = false
-			skippedLong++
 		}
 		buf := make([]byte, readLen)
 		if _, err := io.ReadFull(r.mplex, buf); err != nil {
 			return nil, err
 		}
-		if shortValue {
-			list = append(list, syscompat.XAttr{
-				Name:  string(nameBuf[:len(nameBuf)-1]),
-				Value: buf,
-			})
+		xa := syscompat.XAttr{Name: string(nameBuf[:len(nameBuf)-1])}
+		if datumLen > xattrMaxFullDatum {
+			xa.Digest = buf // 摘要；完整值待二次请求取得
+		} else {
+			xa.Value = buf
 		}
+		list = append(list, xa)
 	}
-	r.skippedLongXattrs += skippedLong
 	r.xattrCache = append(r.xattrCache, list)
 	return list, nil
 }

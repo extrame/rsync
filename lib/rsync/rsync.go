@@ -35,7 +35,7 @@ type RsyncOptions struct {
 	// 上游 'D' 绑定 devices+specials，Specials 独立字段仅为 CLI 完整性保留。
 	Devices  bool
 	Specials bool
-	// Xattrs -X：扩展属性（≤32 字节值完整传输；长值的二次请求未实现）
+	// Xattrs -X：扩展属性（长值走摘要 + 二次请求完整传输）
 	Xattrs bool
 	// Acls -A：ACL（access + 目录 default）。
 	Acls         bool

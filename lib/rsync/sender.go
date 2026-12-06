@@ -2,11 +2,13 @@ package rsync
 
 import (
 	"bytes"
+	"crypto/md5"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"github.com/extrame/rsync/lib/checksum"
@@ -32,7 +34,7 @@ type Sender struct {
 	preserveLinks  bool
 	preserveDevs   bool
 	preserveSpecs  bool
-	preserveXattrs bool     // -X：扩展属性（≤32 字节值完整传输；长值跳过）
+	preserveXattrs bool     // -X：扩展属性（长值走摘要 + 二次请求完整传输）
 	preserveAcls   bool     // -A：ACL（access + 目录 default）
 	aclCacheState  aclCache // ACL 去重缓存（每条 file list 独立）
 	// -H 硬链接保留：非目录且 nlink>1 的条目参与分组（flist.c:1471）
@@ -899,7 +901,7 @@ func BuildGeneratorRequest(ndx int32, iflags uint16, meta *BlockMetadata, prevPo
 // 数据通过 multiplexed MSG_DATA 帧发送（receiver 的 f_in 是 multiplexed）。
 // 注意：NDX 编码使用独立的 prev 状态（fwdPrevPositive/fwdPrevNegative），
 // 因为 receiver 的 read_ndx 有自己独立的 prev 状态，与 sender 读 generator 的 prev 无关。
-func (s *Sender) ForwardToReceiver(ndx int32, iflags uint16, meta *BlockMetadata) error {
+func (s *Sender) ForwardToReceiver(ndx int32, iflags uint16, meta *BlockMetadata, xattrs []syscompat.XAttr, reqNums []int32) error {
 	var buf bytes.Buffer
 
 	// 写 NDX（使用给 receiver 的独立 prev 状态）
@@ -913,28 +915,74 @@ func (s *Sender) ForwardToReceiver(ndx int32, iflags uint16, meta *BlockMetadata
 		buf.Write(iflagsBuf)
 	}
 
+	// ITEM_REPORT_XATTR：sender.c:191 的 write_ndx_and_attrs 在写 sum_head
+	// **之前** 调用 send_xattr_request(fname, file, f_out)，把 generator 请求的
+	// abbrev 完整值发给 receiver（receiver.c:608 recv_xattr_request 期待此序）。
+	// 顺序至关重要：旧代码把终止字节写在 sum_head 之后，只在 whole-file
+	// （sum_head 全 0）时碰巧不错位；delta 传输 count≠0 时会把 sum_head 首字节
+	// 误当成 num 差。这里按上游正确顺序：xattr 响应 → sum_head。
+	if s.preserveXattrs && iflags&ITEM_REPORT_XATTR != 0 {
+		wantXattrOptim := s.proto >= 31
+		hasXnameLocal := iflags&ITEM_XNAME_FOLLOWS != 0 && iflags&ITEM_LOCAL_CHANGE != 0
+		if !(wantXattrOptim && hasXnameLocal) {
+			writeXattrResponse(&buf, xattrs, reqNums)
+		}
+	}
+
 	// 写 sum_head（仅当 meta 非 nil 时）
 	// 参考 sender.c:292-311: iflags 不含 ITEM_TRANSFER 时，不写 sum_head
 	if meta != nil {
 		WriteSumHead(&buf, meta.Count, meta.BlockLength, meta.S2Length, meta.Remainder)
 	}
 
-	// ITEM_REPORT_XATTR：C sender 在 read_ndx_and_attrs 消费 generator 的
-	// xattr 请求后，会调用 send_xattr_request(fname, file, f_out) 把完整
-	// 长值发给 receiver（receiver.c:607 recv_xattr_request 期待）。
-	// gosync 只传 ≤32 字节值（无 abbrev），因此请求恒为空，写 1 字节 0
-	// 终止即可；否则 receiver 侧从 sum_head/token 流误读导致错位。
-	if s.preserveXattrs && iflags&ITEM_REPORT_XATTR != 0 {
-		wantXattrOptim := s.proto >= 31
-		hasXnameLocal := iflags&ITEM_XNAME_FOLLOWS != 0 && iflags&ITEM_LOCAL_CHANGE != 0
-		if !(wantXattrOptim && hasXnameLocal) {
-			buf.WriteByte(0)
-		}
-	}
-
 	// 通过 multiplexed MSG_DATA 帧发送
 	_, err := WriteMultiplexed(s.writer, buf.Bytes())
 	return err
+}
+
+// writeXattrResponse 按 xattrs.c:623 send_xattr_request 的 sender 侧格式写
+// abbrev 完整值响应：对每个请求的 num 写 varint(num 差) + varint(真实长度) +
+// 完整值，最后 varint(0) 终止。reqNums 已是 1-based xattr 编号（相对增量累加后）。
+// 无请求时只写终止 0（对应 upstream 空列表）。
+func writeXattrResponse(buf *bytes.Buffer, xattrs []syscompat.XAttr, reqNums []int32) {
+	prior := int32(0)
+	for _, num := range reqNums {
+		idx := int(num) - 1
+		if idx < 0 || idx >= len(xattrs) || xattrs[idx].Digest == nil {
+			// 请求的 num 不是 abbrev（理论上不会发生）：上游此时会
+			// "could not find xattr" 退出；gosync 保守跳过该条。
+			debugf("[XATTR] request num %d has no abbrev value (have %d xattrs)\n", num, len(xattrs))
+			continue
+		}
+		xa := xattrs[idx]
+		buf.Write(EncodeVarint(num - prior))
+		prior = num
+		buf.Write(EncodeVarint(int32(len(xa.Value))))
+		buf.Write(xa.Value)
+		debugf("[XATTR] respond num=%d name=%s len=%d\n", num, xa.Name, len(xa.Value))
+	}
+	// 终止标记
+	buf.Write(EncodeVarint(0))
+}
+
+// readXattrRequest 读取 generator 发来的 xattr 请求（xattrs.c:623 的
+// send_xattr_request(NULL,...) 分支）：varint(num 相对差) 列表 + varint(0) 终止。
+// 相对差累加得到 1-based 的 xattr 编号，对应 file.Xattrs 列表索引+1。
+func (s *Sender) readXattrRequest() ([]int32, error) {
+	var nums []int32
+	num := int32(0)
+	for {
+		diff, err := s.mplex.ReadVarint()
+		if err != nil {
+			return nil, err
+		}
+		if diff == 0 {
+			break
+		}
+		num += diff
+		nums = append(nums, num)
+	}
+	return nums, nil
 }
 
 // ForwardNdx 只转发 NDX 给 receiver（不含 iflags、sum_head）。
@@ -1088,7 +1136,7 @@ type FileToSend struct {
 	// proto>=31 不携带 rdev 字段，见 send_file_entry flist.c:621-635）。
 	RdevMajor uint32
 	RdevMinor uint32
-	// -X 扩展属性（仅 ≤32 字节值完整传输；长值跳过，见 collectXattrs）。
+	// -X 扩展属性（≤32 字节值直接发；长值带摘要，完整值供二次请求响应）。
 	Xattrs []syscompat.XAttr
 	// -A ACL（access + 目录 default）。
 	AccessACL  *syscompat.ACL
@@ -1548,7 +1596,10 @@ func (s *Sender) sendOneFileEntry(file FileToSend) error {
 	// 写入 xattr（flist.c:1660 send_xattr，位于 entry 尾部）：
 	// 始终写 varint(0) 表示 literal follows（不做去重，C 端 ndx=0 分支合法），
 	// 后跟 varint(count) + 每条 varint(name_len) + varint(datum_len) +
-	// name(含 '\0') + value。只传 ≤32 字节值（collectXattrs 已过滤）。
+	// name(含 '\0') + value。
+	// 长值（Digest 非 nil）：datum_len 写真实长度，value 位置写 16 字节摘要
+	// （xattrs.c:525 write_buf(f, rxa->datum+1, xattr_sum_len)），完整值留给
+	// 后续的 send_xattr_request 二次请求响应。
 	if s.preserveXattrs {
 		buf.Write(EncodeVarint(0))
 		buf.Write(EncodeVarint(int32(len(file.Xattrs))))
@@ -1557,7 +1608,11 @@ func (s *Sender) sendOneFileEntry(file FileToSend) error {
 			buf.Write(EncodeVarint(int32(len(name))))
 			buf.Write(EncodeVarint(int32(len(xa.Value))))
 			buf.WriteString(name)
-			buf.Write(xa.Value)
+			if xa.Digest != nil {
+				buf.Write(xa.Digest)
+			} else {
+				buf.Write(xa.Value)
+			}
 		}
 	}
 
@@ -1581,40 +1636,40 @@ func (s *Sender) sendOneFileEntry(file FileToSend) error {
 	return err
 }
 
-// collectXattrs 读取 path 上的 xattr，返回值列表与被跳过的「超长值」条数。
+// collectXattrs 读取 path 上的 xattr，返回按 wire 名字排序的列表。
 //
-// 只收集 ≤32 字节的值：上游对超过 MAX_FULL_DATUM(32) 的值只发送
-// XSTATE_ABBREV + 摘要，接收端再通过 send_xattr_request 二次索取完整值。
-// 该二次请求的协商路径尚未实现（见 README "Not implemented"），因此这里
-// 直接跳过并在收集结束后统一告警，避免「静默丢属性」。
-func collectXattrs(path string) ([]syscompat.XAttr, int) {
+// ≤32 字节的值直接发送（Digest=nil，Value=真实值）。超过 MAX_FULL_DATUM(32)
+// 的值按上游 XSTATE_ABBREV 处理：wire 上只发 16 字节 MD5 摘要（Digest 非 nil，
+// Value 仍保留完整值供 sender 响应二次请求时使用）。摘要即裸 md5(value)——
+// 上游 sum_init(xattr_sum_nni=MD5, seed) 对 MD5 不写入 seed（checksum.c:599）。
+func collectXattrs(path string) []syscompat.XAttr {
 	names, err := syscompat.ListXattrs(path)
 	if err != nil || len(names) == 0 {
-		return nil, 0
+		return nil
 	}
 	var out []syscompat.XAttr
-	skipped := 0
 	for _, name := range names {
 		value, err := syscompat.GetXattr(path, name)
 		if err != nil {
 			continue
 		}
+		xa := syscompat.XAttr{Name: syscompat.XattrNameForWire(name), Value: value}
 		if len(value) > xattrMaxFullDatum {
-			debugf("[XATTR] skip long value %s on %s (%d bytes)\n", name, path, len(value))
-			skipped++
-			continue
+			sum := md5.Sum(value)
+			xa.Digest = sum[:]
+			debugf("[XATTR] abbrev long value %s on %s (%d bytes, digest %x)\n",
+				name, path, len(value), xa.Digest)
 		}
-		out = append(out, syscompat.XAttr{
-			Name:  syscompat.XattrNameForWire(name),
-			Value: value,
-		})
+		out = append(out, xa)
 	}
-	return out, skipped
+	// 与上游 rsync_xal_get 的 qsort(rsync_xal_compare_names) 对齐：wire 上
+	// xattr 按名字排序，receiver 分配的 num（1-based 序号）依赖此顺序。
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
 }
 
 func CollectFilesToSend(srcDir string, rules *filter.RuleSet, preserveXattrs, preserveAcls bool) ([]FileToSend, error) {
 	var files []FileToSend
-	skippedLongXattrs := 0
 	hasRules := rules != nil && len(rules.Rules()) > 0
 
 	err := filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
@@ -1676,13 +1731,11 @@ func CollectFilesToSend(srcDir string, rules *filter.RuleSet, preserveXattrs, pr
 			}
 		}
 
-		// 扩展属性（-X）：读取所有 user.* xattr；只传 ≤32 字节值，
-		// 长值需 C 端二次请求机制（未实现），跳过并 debug 告警。
+		// 扩展属性（-X）：≤32 字节值直接发；长值发摘要，完整值留给
+		// send_xattr_request 二次请求响应（collectXattrs 已处理）。
 		var xattrs []syscompat.XAttr
 		if preserveXattrs {
-			var skipped int
-			xattrs, skipped = collectXattrs(path)
-			skippedLongXattrs += skipped
+			xattrs = collectXattrs(path)
 		}
 
 		// ACL（-A）：读取 access ACL；目录额外读 default ACL。
@@ -1736,12 +1789,6 @@ func CollectFilesToSend(srcDir string, rules *filter.RuleSet, preserveXattrs, pr
 
 		return nil
 	})
-
-	if skippedLongXattrs > 0 {
-		fmt.Fprintf(os.Stderr,
-			"rsync warning: %d extended attribute value(s) larger than 32 bytes were skipped "+
-				"(abbreviated-value request round-trip is not implemented)\n", skippedLongXattrs)
-	}
 
 	return files, err
 }
@@ -1877,6 +1924,8 @@ func (s *Sender) SendFiles(srcDir string) error {
 		if fileIdx < 0 || fileIdx > len(files) {
 			return fmt.Errorf("ndx %d out of range (expected 0..%d)", ndx, len(files))
 		}
+		// 当前条目 generator 请求的 abbrev xattr 编号（1-based，相对增量已累加）。
+		xattrReqNums := []int32(nil)
 
 		// 4a. 读 iflags（protocol >= 29 时 generator 在 NDX 之后写 iflags）
 		// 注意：generator 对每个要处理的条目（目录/链接/普通文件）都会发 NDX，
@@ -1911,17 +1960,22 @@ func (s *Sender) SendFiles(srcDir string) error {
 			//   !(want_xattr_optim && XNAME_FOLLOWS && LOCAL_CHANGE)
 			// 时 generator 才写 payload（fd=sock_f_out）。gosync 的 eFlag
 			// 无 'x'，proto>=31 → want_xattr_optim=1。
-			// gosync 只传 ≤32 字节完整值（无 abbrev），列表恒为空，
-			// 只需消费终止 byte(0)；不消费会让 sum_head 从此处错位。
+			//
+			// 列表是「相对上一个请求的 num 差」，累加得到 1-based 的 xattr
+			// 编号（对应 file 的 Xattrs 列表索引+1）。gosync 作为 sender 要
+			// 响应这些请求：重读完整值发回 receiver（send_xattr_request）。
 			wantXattrOptim := s.proto >= 31
 			hasXnameLocal := iflags&ITEM_XNAME_FOLLOWS != 0 && iflags&ITEM_LOCAL_CHANGE != 0
 			generatorSendsXattrReq := s.preserveXattrs &&
 				iflags&(ITEM_REPORT_XATTR|ITEM_TRANSFER) != 0 &&
 				!(wantXattrOptim && hasXnameLocal)
 			if generatorSendsXattrReq {
-				if _, err := s.mplex.ReadVarint(); err != nil {
-					return fmt.Errorf("read xattr request terminator for ndx=%d: %w", ndx, err)
+				reqNums, err := s.readXattrRequest()
+				if err != nil {
+					return fmt.Errorf("read xattr request for ndx=%d: %w", ndx, err)
 				}
+				xattrReqNums = reqNums
+				debugf("[SEND] xattr request ndx=%d nums=%v\n", ndx, reqNums)
 			}
 			debugf("[SEND] got iflags=0x%04X for ndx=%d\n", iflags, ndx)
 		}
@@ -1948,8 +2002,8 @@ func (s *Sender) SendFiles(srcDir string) error {
 			debugf("[SEND] got meta: count=%d blength=%d s2length=%d remainder=%d\n",
 				meta.Count, meta.BlockLength, meta.S2Length, meta.Remainder)
 
-			// 4c. 转发 NDX+iflags+sum_head 给 receiver（multiplexed MSG_DATA 帧）
-			if err := s.ForwardToReceiver(ndx, iflags, meta); err != nil {
+			// 4c. 转发 NDX+iflags+[xattr 响应]+sum_head 给 receiver（multiplexed MSG_DATA 帧）
+			if err := s.ForwardToReceiver(ndx, iflags, meta, file.Xattrs, xattrReqNums); err != nil {
 				return fmt.Errorf("forward to receiver for %s: %w", file.Name, err)
 			}
 			if err := s.Flush(); err != nil {
@@ -1976,8 +2030,13 @@ func (s *Sender) SendFiles(srcDir string) error {
 			debugf("[SEND] sent tokens for %s (%d bytes)\n",
 				file.Name, len(file.Data))
 		} else {
-			// 无 ITEM_TRANSFER：只转发 NDX+iflags，不读 sum_head、不发 token
-			if err := s.ForwardToReceiver(ndx, iflags, nil); err != nil {
+			// 无 ITEM_TRANSFER：只转发 NDX+iflags+[xattr 响应]，不读 sum_head、不发 token
+			// 目录/符号链接也可能带 abbrev xattr（generator 会请求完整值）。
+			var xattrs []syscompat.XAttr
+			if fileIdx > 0 {
+				xattrs = files[fileIdx-1].Xattrs
+			}
+			if err := s.ForwardToReceiver(ndx, iflags, nil, xattrs, xattrReqNums); err != nil {
 				return fmt.Errorf("forward ndx=%d to receiver: %w", ndx, err)
 			}
 			if err := s.Flush(); err != nil {

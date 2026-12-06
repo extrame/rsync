@@ -10,9 +10,14 @@ import (
 )
 
 // XAttr 是一条 extended attribute（名字 + 二进制值）。
+//
+// Digest 非 nil 表示这是「缩写值」：Value 是 16 字节 MD5 摘要（不是真实值），
+// 真实长度由 wire 的 datum_len 字段承载；完整值需要通过 send_xattr_request
+// 二次请求取得（xattrs.c:XSTATE_ABBREV）。短值 Digest 为 nil，Value 即真实值。
 type XAttr struct {
-	Name  string
-	Value []byte
+	Name   string
+	Value  []byte
+	Digest []byte // 非 nil = 缩写值，Value 存摘要；nil = 短值，Value 存真实值
 }
 
 // ListXattrs 返回 path 上的 xattr 名字列表。

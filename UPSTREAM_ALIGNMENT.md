@@ -84,7 +84,7 @@ the metadata wire formats (reference: rsync 3.2.7 `/tmp/rsync-3.2.7`).
 |---|---|---|
 | `flist.c:621-635` (send) / `904-922` (recv) device entry encoding (`XMIT_SAME_RDEV_MAJOR`, `write_varint30` major, always-written minor, no rdev for `IS_SPECIAL` on proto>=31) | `lib/rsync/sender.go` (`sendOneFileEntry`), `lib/rsync/flist_reader.go` (`readOneFileEntry`), `lib/syscompat/node_unix.go` (`StatRdev`) | ✅ verified (FIFO both directions vs. real 3.2.7) |
 | `generator.c:1615-1673` node materialization (`do_mknod` / `do_mkfifo`, `quick_check_ok`) | `lib/rsync/receiver.go` device/special branch, `lib/syscompat/node_unix.go` (`Mknod` / `Mkfifo`) | ✅ verified (non-root degrades to a warning like upstream) |
-| `xattrs.c:receive_xattr` / `send_xattr_request` / `recv_xattr_request` | `lib/rsync/sender.go` (`collectXattrs`, xattr block after the ACL field), `lib/rsync/flist_reader.go` (`readXattrs`), `lib/rsync/receiver.go` (4d landing) | ⚠️ values ≤32 bytes only — the abbreviated-digest secondary request is not implemented (skipped with a warning) |
+| `xattrs.c:receive_xattr` / `send_xattr_request` / `recv_xattr_request` | `lib/rsync/sender.go` (`collectXattrs`, `readXattrRequest`, `writeXattrResponse`, `ForwardToReceiver`), `lib/rsync/flist_reader.go` (`readXattrs`), `lib/rsync/receiver.go` (`sendXattrRequest`, `recvXattrResponse`, 4d landing) | ✅ verified — full abbrev round trip both directions vs. real 3.2.7: >32-byte values send a bare-MD5 digest, the receiver requests and lands the complete value; xattr response sits **before** sum_head per `sender.c:191` (the old after-sum_head position only worked by accident in whole-file mode) |
 | `xattrs.c` index dedup (`varint(ndx+1)`, literal `varint(count)` list) | same files, per-ACL-style cache | ✅ verified |
 | `acls.c:send_rsync_acl` / `recv_rsync_acl` / `recv_acl_access` (`XFLAG_NAME_IS_USER=0x0002`, `XFLAG_NAME_FOLLOWS=0x0001`, `XMIT_*_OBJ` flags, `NO_ENTRY=0x80`) | `lib/rsync/acl.go` (`writeRSyncACL` / `readRSyncACL`), unit tests in `lib/rsync/acl_test.go` | ✅ verified |
 | `acls.c:rsync_acl_strip_perms` / `rsync_acl_fake_perms` / mask back-fill in `recv_rsync_acl` | `lib/rsync/acl.go` (`stripACL`), `lib/rsync/receiver.go` (mode-derived object bits before landing) | ✅ verified |
@@ -105,10 +105,21 @@ the metadata wire formats (reference: rsync 3.2.7 `/tmp/rsync-3.2.7`).
    bits (`user_obj`/`group_obj`/`mask_obj`/`other_obj`) are carried by the file mode
    instead (`GetFileACL` reports `NO_ENTRY` for all four). macOS↔macOS and
    macOS↔Linux round trips preserve named user/group entries; deny semantics do not
-   survive a cross-platform hop.
-3. **xattr values longer than 32 bytes are skipped** (with a warning) because upstream
-   sends only `XSTATE_ABBREV` + digest for them and expects a `send_xattr_request`
-   round-trip, which is not implemented yet.
+   survive a cross-platform hop. This is a **protocol boundary, not a gosync defect**:
+   upstream rsync 3.2.7 encodes macOS named ACEs as a 25-bit access value (bit0 =
+   allow/deny, bits 1–11 = flags, bits 12–24 = perms), but a POSIX receiver's
+   `recv_acl_access` rejects any `access & ~SMB_ACL_VALID_NAME_BITS` (where the POSIX
+   mask is `7`). Verified against a real rsync 3.2.7: `rsync -a -A` from macOS to Linux
+   with a deny ACE aborts with `recv_acl_access: value out of range: 2000` (code 12).
+   gosync deliberately drops deny ACEs so the rest of the transfer still succeeds.
+3. **Abbreviated xattr values on non-transfer entries are not requested.** Regular
+   files that are actually transferred request and land the complete >32-byte value
+   via `send_xattr_request`. Directory/symlink/device entries that generate only a
+   non-transfer NDX echo keep the 16-byte digest in the file list and are skipped at
+   landing time (writing a digest as a value would be wrong). Upstream's generator
+   issues a request for these too; gosync's simplified generator does not. This is a
+   narrow corner — long xattrs overwhelmingly live on regular files — and it never
+   corrupts the stream.
 
 ## 6. Next incremental alignment procedure
 
