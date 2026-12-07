@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -53,6 +54,7 @@ type Protocol struct {
 	writer       *bufio.Writer
 	client       *ssh.Client
 	chan_        ssh.Channel // exec 通道（支持 CloseWrite 半关闭与 exit-status）
+	daemonConn   net.Conn    // daemon 模式的裸 TCP 连接（非 nil 表示走 rsync://）
 	exitCode     int         // 远端 rsync 进程退出码；-1 表示未知
 	proto        int
 	compatFlags  int32
@@ -551,7 +553,14 @@ func (p *Protocol) handshake() error {
 	}
 	p.proto = int(remoteProto)
 
-	// 本地是 SSH client，远程 rsync --server 是 server。
+	return p.handshakeAfterProto()
+}
+
+// handshakeAfterProto 完成 compat_flags / negotiated strings / checksum_seed 交换。
+// daemon 模式直接调它：版本已在 @RSYNCD greeting 阶段定案
+//（compat.c:setup_protocol 中 remote_protocol != 0 时跳过版本 int 交换），
+// 服务端紧接着就发 compat_flags varint。
+func (p *Protocol) handshakeAfterProto() error {
 	// rsync 协议中：server 发送 compat_flags + checksum_seed，client 读取。
 	var err error
 	p.compatFlags, err = ReadVarintRaw(p.reader)
@@ -733,6 +742,9 @@ func (p *Protocol) Close() error {
 	if p.chan_ != nil {
 		p.chan_.Close()
 	}
+	if p.daemonConn != nil {
+		p.daemonConn.Close()
+	}
 	if p.client != nil {
 		p.client.Close()
 	}
@@ -753,6 +765,12 @@ func (p *Protocol) CloseWrite() error {
 	}
 	if p.chan_ != nil {
 		return p.chan_.CloseWrite()
+	}
+	if p.daemonConn != nil {
+		if tc, ok := p.daemonConn.(*net.TCPConn); ok {
+			return tc.CloseWrite()
+		}
+		return p.daemonConn.Close()
 	}
 	return nil
 }

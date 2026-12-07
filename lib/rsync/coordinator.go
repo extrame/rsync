@@ -50,7 +50,14 @@ type SyncCoordinator struct {
 	// --inplace / --append（appendMode: 0/1/2），push 时传给远端命令与 sender。
 	inplace    bool
 	appendMode int
+	// daemon 模式目标（rsync://host:port/module/path）。非 nil 时走裸 TCP
+	// + @RSYNCD 握手，而非 SSH exec。
+	daemonTarget *DaemonTarget
 }
+
+// SetDaemonTarget 切换到 rsync daemon 客户端模式。
+func (sc *SyncCoordinator) SetDaemonTarget(t *DaemonTarget) { sc.daemonTarget = t }
+
 
 // SetBwLimit 设置 --bwlimit（须在 Connect 前调用）。
 func (sc *SyncCoordinator) SetBwLimit(v string) { sc.bwlimit = v }
@@ -89,7 +96,11 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 	sc.protocol.SetCompressChoice(sc.compressChoice)
 	sc.protocol.SetBwLimit(sc.bwlimit)
 	sc.protocol.SetTransferMode(sc.inplace, sc.appendMode)
-	if err := sc.protocol.Connect(sc.sshConfig, remotePath, isSender); err != nil {
+	if sc.daemonTarget != nil {
+		if err := sc.protocol.ConnectDaemon(sc.daemonTarget, isSender); err != nil {
+			return err
+		}
+	} else if err := sc.protocol.Connect(sc.sshConfig, remotePath, isSender); err != nil {
 		return err
 	}
 

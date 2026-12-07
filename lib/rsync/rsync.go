@@ -14,6 +14,8 @@ import (
 )
 
 type RsyncOptions struct {
+	// Password 是 rsync daemon 认证口令（--password-file / RSYNC_PASSWORD）。
+	Password      string
 	Archive       bool
 	Recursive     bool
 	Verbose       bool

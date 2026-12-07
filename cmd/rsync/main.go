@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/extrame/rsync/lib/cli"
@@ -59,7 +60,18 @@ func run(args []string) error {
 		return parser.PrintHelp()
 	}
 
+	// daemon 认证口令：--password-file 优先，其次 RSYNC_PASSWORD 环境变量。
+	password := os.Getenv("RSYNC_PASSWORD")
+	if options.PasswordFile != "" {
+		data, err := os.ReadFile(options.PasswordFile)
+		if err != nil {
+			return fmt.Errorf("read password file: %w", err)
+		}
+		password = strings.TrimRight(string(data), "\r\n")
+	}
+
 	opts := &rsync.RsyncOptions{
+		Password:       password,
 		Verbose:        options.Verbose > 0,
 		Quiet:          options.Quiet,
 		Archive:        options.Archive,

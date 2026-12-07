@@ -41,6 +41,19 @@ func (r *Rsync) syncRemote(source, dest string) error {
 		localPath = source
 	}
 
+	// daemon 模式：rsync://host:port/module/path 或 host::module/path。
+	// 优先识别，避免被 ParseRemotePath 的首个冒号误切（"rsync" 当主机）。
+	// daemon 走裸 TCP，不需要 SSH config，但两个 sync 函数签名共享，
+	// 传一个最小 config 占位（不会触发任何 SSH 连接）。
+	if dt, ok := ParseDaemonTarget(source); ok {
+		dt.Password = r.options.Password
+		return r.syncRemoteToLocal(localPath, dt.daemonRemotePath(), &remote.SSHConfig{}, dt)
+	}
+	if dt, ok := ParseDaemonTarget(dest); ok {
+		dt.Password = r.options.Password
+		return r.syncLocalToRemote(localPath, dt.daemonRemotePath(), &remote.SSHConfig{}, dt)
+	}
+
 	config := remote.NewSSHConfig(remoteHost)
 	// 显式 --port 优先级最高：覆盖 host 里的 :port 和 ~/.ssh/config 里的 Port。
 	// 这是 --port 断裂 bug 的核心修复——此前 CLI 解析了 --port 却从未传到
@@ -54,20 +67,23 @@ func (r *Rsync) syncRemote(source, dest string) error {
 	r.stats.StartTime = time.Now()
 
 	if srcHost != "" {
-		return r.syncRemoteToLocal(localPath, remotePath, config)
+		return r.syncRemoteToLocal(localPath, remotePath, config, nil)
 	}
 
-	return r.syncLocalToRemote(localPath, remotePath, config)
+	return r.syncLocalToRemote(localPath, remotePath, config, nil)
 }
 
-func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.SSHConfig) error {
-	baseDir := filepath.Dir(remotePath)
-	if baseDir != "/" && baseDir != "" && baseDir != "." {
-		conn, err := config.Connect()
-		if err == nil {
-			defer conn.Close()
-			if _, err := conn.Execute(fmt.Sprintf("mkdir -p %s", baseDir)); err != nil {
-				r.Printf("warning: failed to create remote directory %s: %v", baseDir, err)
+func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.SSHConfig, dt *DaemonTarget) error {
+	// daemon 模式无需 SSH mkdir：模块路径由服务端配置决定。
+	if dt == nil {
+		baseDir := filepath.Dir(remotePath)
+		if baseDir != "/" && baseDir != "" && baseDir != "." {
+			conn, err := config.Connect()
+			if err == nil {
+				defer conn.Close()
+				if _, err := conn.Execute(fmt.Sprintf("mkdir -p %s", baseDir)); err != nil {
+					r.Printf("warning: failed to create remote directory %s: %v", baseDir, err)
+				}
 			}
 		}
 	}
@@ -129,6 +145,9 @@ func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.S
 	coordinator.SetPreserveDevices(r.options.Devices || r.options.Specials)
 	coordinator.SetPreserveXattrs(r.options.Xattrs)
 	coordinator.SetPreserveAcls(r.options.Acls)
+	if dt != nil {
+		coordinator.SetDaemonTarget(dt)
+	}
 	if r.options.Compress {
 		level := r.options.CompressLevel
 		if level <= 0 {
@@ -188,7 +207,7 @@ func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.S
 	return nil
 }
 
-func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.SSHConfig) error {
+func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.SSHConfig, dt *DaemonTarget) error {
 	r.Printf("downloading from remote server...")
 
 	if r.options.DryRun {
@@ -246,7 +265,11 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	// append 模式与带宽上限都经 server option 转发。
 	proto.SetTransferMode(r.options.Inplace, appendModeOf(r.options))
 	proto.SetBwLimit(r.options.BwLimit)
-	if err := proto.Connect(sshConfig, remotePath, false); err != nil {
+	if dt != nil {
+		if err := proto.ConnectDaemon(dt, false); err != nil {
+			return fmt.Errorf("rsync daemon connection failed: %w", err)
+		}
+	} else if err := proto.Connect(sshConfig, remotePath, false); err != nil {
 		return fmt.Errorf("rsync protocol connection failed: %w", err)
 	}
 	defer proto.Close()
