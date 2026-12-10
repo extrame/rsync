@@ -29,20 +29,20 @@ type Options struct {
 	CompressChoice string
 	Progress       bool
 	// --info=... 细粒度信息开关；目前支持 progress2（全局全量进度行）
-	Info           string
-	InfoProgress2  bool
-	Partial        bool
-	PartialDir     string
-	WholeFile      bool
-	Checksum       bool
-	Inplace        bool
-	Append         bool
-	AppendVerify   bool
-	Backup         bool
-	BackupDir      string
-	Suffix         string
-	Links          bool
-	CopyLinks      bool
+	Info          string
+	InfoProgress2 bool
+	Partial       bool
+	PartialDir    string
+	WholeFile     bool
+	Checksum      bool
+	Inplace       bool
+	Append        bool
+	AppendVerify  bool
+	Backup        bool
+	BackupDir     string
+	Suffix        string
+	Links         bool
+	CopyLinks     bool
 	// -k/--copy-dirlinks：仅把“指向目录”的符号链接 dereference 成目录。
 	CopyDirLinks bool
 	// -K/--keep-dirlinks：接收端把已存在的“指向目录的符号链接”当作目录，
@@ -52,35 +52,35 @@ type Options struct {
 	SafeLinks bool
 	// --copy-unsafe-links：把指向传输树外部的符号链接 dereference 成目标。
 	CopyUnsafeLinks bool
-	Perms          bool
-	Times          bool
-	Owner          bool
-	Group          bool
-	Devices        bool
-	Specials       bool
-	Xattrs         bool
-	Acls           bool
-	Existing       bool
-	IgnoreExisting bool
-	MaxSize        string
-	MinSize        string
-	BwLimit        string
-	Timeout        int
-	Stats          bool
-	ItemizeChanges bool
-	Rsh            string
-	Port           int
-	PasswordFile   string
-	Exclude        []string
-	Include        []string
-	ExcludeFrom    []string
-	IncludeFrom    []string
-	Filter         []string
-	CvsExclude     bool
-	DeleteExcluded bool
-	HardLinks      bool
-	FilesFrom      string
-	From0          bool
+	Perms           bool
+	Times           bool
+	Owner           bool
+	Group           bool
+	Devices         bool
+	Specials        bool
+	Xattrs          bool
+	Acls            bool
+	Existing        bool
+	IgnoreExisting  bool
+	MaxSize         string
+	MinSize         string
+	BwLimit         string
+	Timeout         int
+	Stats           bool
+	ItemizeChanges  bool
+	Rsh             string
+	Port            int
+	PasswordFile    string
+	Exclude         []string
+	Include         []string
+	ExcludeFrom     []string
+	IncludeFrom     []string
+	Filter          []string
+	CvsExclude      bool
+	DeleteExcluded  bool
+	HardLinks       bool
+	FilesFrom       string
+	From0           bool
 	// FilterRules 是按命令行出现顺序构建的完整过滤规则集
 	//（--filter/--include/--exclude/... 交叉顺序保留），push 本地过滤、
 	// pull 线上发送与 delete 保护共用。运行时字段，不对应单个 flag。

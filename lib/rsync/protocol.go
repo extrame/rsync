@@ -91,9 +91,9 @@ type Protocol struct {
 	safeLinksOpt       bool // --safe-links
 	copyUnsafeLinksOpt bool // --copy-unsafe-links
 	preserveHardLinks  bool
-	preserveDevs      bool // -D：设备 + 特殊文件（上游 'D' 不区分两者）
-	preserveXattrs    bool // -X：扩展属性（远端须在 flist entry 尾部收发 xattr 字段）
-	preserveAcls      bool // -A：ACL（远端须在 flist entry 尾部收发 ACL 字段）
+	preserveDevs       bool // -D：设备 + 特殊文件（上游 'D' 不区分两者）
+	preserveXattrs     bool // -X：扩展属性（远端须在 flist entry 尾部收发 xattr 字段）
+	preserveAcls       bool // -A：ACL（远端须在 flist entry 尾部收发 ACL 字段）
 	// --bwlimit：原样转发给远端 rsync（options.c:server_options 把 client
 	// 的 bwlimit 作为 server option 转发，两端各限自己的写方向）。
 	bwlimitOpt string

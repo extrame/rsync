@@ -71,7 +71,7 @@ type RsyncOptions struct {
 	// CopyLinks -L/--copy-links：把符号链接 dereference 成它指向的目标
 	// （普通文件/目录），而不是传输链接本身。sender 端展开 file list，
 	// 并以 -L 转发给远端 receiver 保证两端语义一致。
-	CopyLinks   bool
+	CopyLinks bool
 	// CopyDirLinks -k/--copy-dirlinks：仅把指向目录的符号链接 dereference。
 	CopyDirLinks bool
 	// KeepDirLinks -K/--keep-dirlinks：接收端保留目标端目录链接。
@@ -81,12 +81,12 @@ type RsyncOptions struct {
 	// CopyUnsafeLinks --copy-unsafe-links：sender 端 deref 越界链接。
 	CopyUnsafeLinks bool
 	Perms           bool
-	Owner       bool
-	Group       bool
-	Times       bool
-	Port        int
-	Source      []string
-	Destination string
+	Owner           bool
+	Group           bool
+	Times           bool
+	Port            int
+	Source          []string
+	Destination     string
 }
 
 type Rsync struct {
