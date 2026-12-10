@@ -117,6 +117,7 @@ func run(args []string) error {
 		Group:          options.Group,
 		Times:          options.Times,
 		Links:          options.Links,
+		CopyLinks:      options.CopyLinks,
 		Port:           options.Port,
 		Source:         options.Source,
 		Destination:    options.Destination,

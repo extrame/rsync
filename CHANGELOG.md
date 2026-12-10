@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented here. Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] — v0.11 (in progress)
+
+### Added
+
+- **`-L` / `--copy-links` (first link-policy option)**: symlinks whose referent is a regular file are dereferenced into the target's content and metadata instead of being transferred as links. Sender-side file-list expansion (`collectFilesToSendPolicy`, C `link_stat` uses `x_stat` under `copy_links`), `L` forwarded as a server option in both SSH and daemon sessions (push receiver / pull sender), `-L` short flag bound in the CLI. Broken links stay as symlinks, matching upstream. Verified against rsync 3.2.7 daemon in both push and pull (local content byte-identical to native rsync). Symlink-to-directory dereference and the rest of the link/dest family (`-k`, `-K`, `--safe-links`, `--copy-unsafe-links`, `--link-dest`, `--copy-dest`, `--compare-dest`) remain pending.
+
+### Fixed
+
+- **Remote errors were silently dropped** (`multiplex.go`): `MSG_ERROR` / `MSG_ERROR_XFER` / `MSG_WARNING` frames from the peer were only `debugf`'d and discarded, so a push where the server could not write (permission denied, `mkstemp` failure) reported `rc=0` with "Files copied: N" while nothing landed. Errors are now accumulated, echoed to stderr (C `rwrite(FERROR,...)` semantics), and turned into a non-zero exit at transfer completion. Also corrected the `MSG_*` constants to the real `enum msgcode` values from `rsync.h` (they were previously unused in logic). Verified: a forced permission-failure push now prints the real errors and exits 1; normal transfers unaffected.
+
+### Tests
+
+- `TestMultiplexedReaderCollectsServerErrors` / `TestMultiplexedReaderNoServerErrorsOnInfoOnly` (mplex error accumulation), `TestCollectFilesCopyLinksDereference` (dereference + broken-link retention).
+- `go test ./...` green; SSH e2e 112/112.
+
 ## [0.10.0] - 2026-12-10
 
 Beyond-SSH: rsync daemon client and server, with full local cross-verification against native rsync 3.4.3.

@@ -170,7 +170,7 @@ func (p *Parser) setupFlags() {
 	fs.StringVar(&p.options.BackupDir, "backup-dir", "", "backup directory")
 	fs.StringVar(&p.options.Suffix, "suffix", "", "backup suffix (default ~, or empty with --backup-dir)")
 	fs.BoolVarP(&p.options.Links, "links", "l", false, "copy symlinks as symlinks")
-	fs.BoolVar(&p.options.CopyLinks, "copy-links", false, "transform symlinks")
+	fs.BoolVarP(&p.options.CopyLinks, "copy-links", "L", false, "transform symlinks into referent files/dirs")
 	fs.BoolVarP(&p.options.Perms, "perms", "p", false, "preserve permissions")
 	fs.BoolVarP(&p.options.Times, "times", "t", false, "preserve times")
 	fs.BoolVarP(&p.options.Owner, "owner", "o", false, "preserve owner")

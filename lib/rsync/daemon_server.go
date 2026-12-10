@@ -178,6 +178,7 @@ type daemonArgs struct {
 	preserveHardLinks bool
 	preserveDevs      bool
 	preservePerms     bool
+	copyLinks         bool // -L：server sender 端 dereference symlink
 }
 
 // parseDaemonServerArgs 解析 daemon 参数流。C client 会把短选项合并成
@@ -193,6 +194,10 @@ func parseDaemonServerArgs(args []string) (*daemonArgs, error) {
 			continue
 		case arg == "--sender":
 			a.clientPull = true
+		case arg == "-L":
+			a.copyLinks = true
+		case arg == "--copy-links":
+			a.copyLinks = true
 		case arg == "--delete":
 			a.deleteMode = true
 		case arg == "--compress-choice=zstd":
@@ -213,6 +218,8 @@ func parseDaemonServerArgs(args []string) (*daemonArgs, error) {
 					a.preserveGID = true
 				case 'l':
 					a.preserveLinks = true
+				case 'L': // copy-links（簇中 'e' 之前的 'L'）
+					a.copyLinks = true
 				case 'H':
 					a.preserveHardLinks = true
 				case 'D':
@@ -503,7 +510,10 @@ func (s *DaemonServer) runPull(br *bufio.Reader, bw *bufio.Writer, a *daemonArgs
 	sender.SetChecksumParams(kind, 16, compatFlags&CF_CHKSUM_SEED_FIX != 0)
 	sender.SetPreserveUID(a.preserveUID)
 	sender.SetPreserveGID(a.preserveGID)
-	sender.SetPreserveLinks(a.preserveLinks)
+	sender.SetCopyLinks(a.copyLinks)
+	if !a.copyLinks {
+		sender.SetPreserveLinks(a.preserveLinks)
+	}
 	sender.SetPreserveHardLinks(a.preserveHardLinks)
 	sender.SetPreserveDevices(a.preserveDevs)
 	sender.SetArchive(true)

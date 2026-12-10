@@ -68,13 +68,17 @@ type RsyncOptions struct {
 	Append       bool
 	AppendVerify bool
 	Links        bool
-	Perms        bool
-	Owner        bool
-	Group        bool
-	Times        bool
-	Port         int
-	Source       []string
-	Destination  string
+	// CopyLinks -L/--copy-links：把符号链接 dereference 成它指向的目标
+	// （普通文件/目录），而不是传输链接本身。sender 端展开 file list，
+	// 并以 -L 转发给远端 receiver 保证两端语义一致。
+	CopyLinks   bool
+	Perms       bool
+	Owner       bool
+	Group       bool
+	Times       bool
+	Port        int
+	Source      []string
+	Destination string
 }
 
 type Rsync struct {

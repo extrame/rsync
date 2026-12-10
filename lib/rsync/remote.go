@@ -135,6 +135,7 @@ func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.S
 	coordinator.SetFilterRules(r.options.FilterRules)
 	coordinator.SetDeleteExcluded(r.options.DeleteExcluded)
 	coordinator.SetPreserveHardLinks(r.options.HardLinks)
+	coordinator.SetCopyLinks(r.options.CopyLinks)
 	coordinator.SetBwLimit(r.options.BwLimit)
 	// --inplace/--append：appendMode 语义（0=off 1=append 2=append-verify），
 	// append 隐含 inplace（对齐 options.c）。
@@ -253,6 +254,7 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	proto.deleteMode = false
 	proto.SetPreserveMetadata(r.options.Perms, r.options.Owner, r.options.Group)
 	proto.SetPreserveLinks(r.options.Links || r.options.Archive)
+	proto.SetCopyLinks(r.options.CopyLinks)
 	proto.SetChecksumChoice(r.options.ChecksumChoice)
 	proto.SetCompressChoice(r.options.CompressChoice)
 	// -H：远端 sender 据此在 flist 中发送 XMIT_HLINKED 条目（含缩写 follower）

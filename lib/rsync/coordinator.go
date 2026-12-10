@@ -28,6 +28,8 @@ type SyncCoordinator struct {
 	preserveGID   bool
 	// -H 硬链接保留（远端命令 + sender 分组编码）
 	preserveHardLinks bool
+	// -L/--copy-links：symlink dereference 成目标（远端命令 + sender file list）
+	copyLinks bool
 	// -D 设备/特殊文件保留（远端命令 + sender rdev 编码）
 	preserveDevs bool
 	// -X 扩展属性保留（远端命令 + sender xattr 字段）
@@ -88,6 +90,7 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 	sc.protocol.SetBackup(sc.backup, sc.backupDir, sc.suffix)
 	sc.protocol.SetPreserveMetadata(sc.preservePerms, sc.preserveUID, sc.preserveGID)
 	sc.protocol.SetPreserveHardLinks(sc.preserveHardLinks)
+	sc.protocol.SetCopyLinks(sc.copyLinks)
 	sc.protocol.SetPreserveDevices(sc.preserveDevs)
 	sc.protocol.SetPreserveXattrs(sc.preserveXattrs)
 	sc.protocol.SetPreserveAcls(sc.preserveAcls)
@@ -129,6 +132,7 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 		sc.sender.SetFilterRules(sc.filterRules)
 		sc.sender.SetDeleteExcluded(sc.deleteExcluded)
 		sc.sender.SetPreserveHardLinks(sc.preserveHardLinks)
+		sc.sender.SetCopyLinks(sc.copyLinks)
 		sc.sender.SetAppendMode(sc.appendMode)
 		sc.sender.SetPreserveDevices(sc.preserveDevs)
 		sc.sender.SetPreserveXattrs(sc.preserveXattrs)
@@ -175,6 +179,9 @@ func (sc *SyncCoordinator) SetPreserveMetadata(perms, uid, gid bool) {
 
 // SetPreserveHardLinks 设置 -H（须在 Connect 前调用）。
 func (sc *SyncCoordinator) SetPreserveHardLinks(v bool) { sc.preserveHardLinks = v }
+
+// SetCopyLinks 设置 -L/--copy-links（须在 Connect 前调用）。
+func (sc *SyncCoordinator) SetCopyLinks(v bool) { sc.copyLinks = v }
 
 // SetPreserveDevices 设置 -D（须在 Connect 前调用）。
 func (sc *SyncCoordinator) SetPreserveDevices(v bool) { sc.preserveDevs = v }

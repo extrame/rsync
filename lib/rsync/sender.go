@@ -120,7 +120,14 @@ type Sender struct {
 	// 具体文件时要求 file_total==1，多发 "." 会被算成 2 个文件而报错。
 	// 零值 false 保持目录源/内部桥接路径的既有行为。
 	omitTopDir bool
+
+	// -L/--copy-links：把符号链接 dereference 成目标（普通文件/目录），
+	// 而非传输链接本身。对应 C 端 copy_links 让 link_stat 用 x_stat。
+	copyLinks bool
 }
+
+// SetCopyLinks 设置 -L/--copy-links（须在 SendFiles 前调用）。
+func (s *Sender) SetCopyLinks(v bool) { s.copyLinks = v }
 
 // SetAppendMode 设置 --append 模式（须在 NDX 循环前调用）。
 func (s *Sender) SetAppendMode(v int) { s.appendMode = v }
@@ -1738,6 +1745,14 @@ func collectXattrs(path string) []syscompat.XAttr {
 }
 
 func CollectFilesToSend(srcDir string, rules *filter.RuleSet, preserveXattrs, preserveAcls bool) ([]FileToSend, error) {
+	return collectFilesToSendPolicy(srcDir, rules, preserveXattrs, preserveAcls, false)
+}
+
+// collectFilesToSendPolicy 是文件收集的实现。copyLinks 对应 -L/--copy-links：
+// 符号链接被 dereference 成目标（对齐 C 端 link_stat 在 copy_links 时用
+// x_stat 而非 x_lstat）。目标是普通文件时，发送目标的内容与元数据，
+// entry 不再是 symlink；目标是目录时保持链接语义（copy-dirlinks -k 单独处理）。
+func collectFilesToSendPolicy(srcDir string, rules *filter.RuleSet, preserveXattrs, preserveAcls, copyLinks bool) ([]FileToSend, error) {
 	var files []FileToSend
 	hasRules := rules != nil && len(rules.Rules()) > 0
 
@@ -1756,6 +1771,16 @@ func CollectFilesToSend(srcDir string, rules *filter.RuleSet, preserveXattrs, pr
 	err = filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
+		}
+
+		// -L/--copy-links：符号链接 dereference 成目标（C link_stat 用 x_stat）。
+		// 目标是普通文件时以目标 info 参与后续所有判断，entry 变成普通文件；
+		// 目标是目录时保持链接语义（filepath.Walk 默认不跟随，避免递归歧义）。
+		// 断链（目标不存在）时保留链接条目，与原版 copy_links 遇错跳过一致。
+		if copyLinks && info.Mode()&os.ModeSymlink != 0 {
+			if targetInfo, statErr := os.Stat(path); statErr == nil && targetInfo.Mode().IsRegular() {
+				info = targetInfo
+			}
 		}
 
 		relPath, err := filepath.Rel(srcDir, path)
@@ -1908,7 +1933,7 @@ func (s *Sender) SendFiles(srcDir string) error {
 	}
 	// 单文件源省略 "." 顶层目录（上游 main.c:768：目标是文件时 file_total 必须为 1）。
 	s.omitTopDir = !srcInfo.IsDir()
-	files, err := CollectFilesToSend(srcDir, s.filterRules, s.preserveXattrs, s.preserveAcls)
+	files, err := collectFilesToSendPolicy(srcDir, s.filterRules, s.preserveXattrs, s.preserveAcls, s.copyLinks)
 	if err != nil {
 		return fmt.Errorf("collect files: %w", err)
 	}

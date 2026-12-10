@@ -322,7 +322,12 @@ func (p *Protocol) daemonServerArgs(t *DaemonTarget, sender bool, proto int) []s
 	if p.preservePerms {
 		args = append(args, "-p")
 	}
-	if sender && p.preserveLinks {
+	// -L/--copy-links：symlink dereference 成目标。
+	// push（本地 sender）：远端 receiver 需 -L；pull（远端 sender）：
+	// --sender 进程需 -L。两种情形都要转发，且 -L 与 -l 互斥。
+	if p.copyLinksOpt {
+		args = append(args, "-L")
+	} else if sender && p.preserveLinks {
 		args = append(args, "-l")
 	}
 	if p.preserveHardLinks {

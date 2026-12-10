@@ -82,6 +82,7 @@ type Protocol struct {
 	preserveUID       bool
 	preserveGID       bool
 	preserveLinks     bool
+	copyLinksOpt      bool // -L/--copy-links：push 时作为 server option 'L' 转发
 	preserveHardLinks bool
 	preserveDevs      bool // -D：设备 + 特殊文件（上游 'D' 不区分两者）
 	preserveXattrs    bool // -X：扩展属性（远端须在 flist entry 尾部收发 xattr 字段）
@@ -99,6 +100,9 @@ type Protocol struct {
 // SetBwLimit 设置转发给远端 rsync --server 的 --bwlimit 值（原样字符串，
 // 远端自行解析；须在 Connect 前调用）。
 func (p *Protocol) SetBwLimit(v string) { p.bwlimitOpt = v }
+
+// SetCopyLinks 设置 -L/--copy-links（须在 Connect 前调用）。
+func (p *Protocol) SetCopyLinks(v bool) { p.copyLinksOpt = v }
 
 // SetTransferMode 设置转发给远端 rsync 的 --inplace / --append 模式
 // （须在 Connect 前调用）。
@@ -290,6 +294,11 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		if p.archive {
 			opts += "a"
 		}
+		// -L/--copy-links：本地 sender 已 dereference symlink，远端 receiver
+		// 需同样以 -L 运行（server_options 在 receiver 侧转发 'L'）。
+		if p.copyLinksOpt {
+			opts += "L"
+		}
 		// -p/-o/-g：远端 receiver 据此决定是否 chmod/chown 落盘。
 		// 必须与本地选项一致，否则远端只收数据不落盘元数据。
 		if p.preservePerms {
@@ -373,6 +382,12 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 			// -a 已隐含 -l；单独 -l 时必须显式加，否则 sender 不写链接目标，
 			// 而本地 FileListReader 会在 preserveLinks 时读取，导致流错位死锁。
 			opts += "l"
+		}
+		// -L/--copy-links：远端 sender 据此 dereference symlink（flist 直接
+		// 发出目标条目）。真实 rsync pull -L 的 server 命令参数簇含 'L'。
+		// -L 隐含不保留链接，故此时不加 'l'（即使 preserveLinks 为真）。
+		if p.copyLinksOpt {
+			opts += "L"
 		}
 		// -o/-g：远端 sender 据此发送 uid/gid 字段与 id lists，
 		// 本地 receiver 才能拿到数字 id 落盘 chown。-p 对 sender 无副作用，
@@ -558,7 +573,7 @@ func (p *Protocol) handshake() error {
 
 // handshakeAfterProto 完成 compat_flags / negotiated strings / checksum_seed 交换。
 // daemon 模式直接调它：版本已在 @RSYNCD greeting 阶段定案
-//（compat.c:setup_protocol 中 remote_protocol != 0 时跳过版本 int 交换），
+// （compat.c:setup_protocol 中 remote_protocol != 0 时跳过版本 int 交换），
 // 服务端紧接着就发 compat_flags varint。
 func (p *Protocol) handshakeAfterProto() error {
 	// rsync 协议中：server 发送 compat_flags + checksum_seed，client 读取。
