@@ -5,15 +5,23 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 )
 
-// Multiplexed 协议常量
+// Multiplexed 协议常量。数值必须对齐 C 端 enum msgcode（rsync.h:286-302），
+// tagType = (tag >> 24) - MPLEX_BASE，所以这里就是 msgcode 值。
 const (
 	MPLEX_BASE = 7
 	MSG_DATA   = 0
-	MSG_INFO   = 1
-	MSG_ERROR  = 2
-	MSG_LOG    = 3
+	// 远端日志消息（经 mplex 传输，rwrite 到 stderr/stdout）。
+	// 注意枚举值来自 C rsync.h:286-302，早期版本这里曾把 INFO/ERROR/LOG
+	// 误写成 1/2/3（实际是 ERROR_XFER/INFO/ERROR），但这些常量此前未参与
+	// 任何判断，故修正不影响既有行为。
+	MSG_ERROR_XFER = 1 // FERROR_XFER：文件传输错误（权限、mkstemp 等）
+	MSG_INFO       = 2 // FINFO：进度/信息输出
+	MSG_ERROR      = 3 // FERROR：常规远程错误
+	MSG_WARNING    = 4 // FWARNING：远程警告
+	MSG_LOG        = 6 // FLOG：日志
 	// MSG_ERROR_EXIT 是 protocol>=31 的会话终止信号（rsync.h 中值 86）。
 	// 收到方需回一个空 MSG_ERROR_EXIT 后再退出（io.c:1666-1700），
 	// 否则对端会一直阻塞等待确认。
@@ -93,6 +101,12 @@ type MultiplexedReader struct {
 	bufPos  int       // buf 中的读取位置
 	rawLog  []byte    // 原始字节记录（如果启用）
 	logging bool      // 是否记录原始字节
+	// serverErrors 累积对端经 mplex 发来的错误/警告文本（MSG_ERROR、
+	// MSG_ERROR_XFER、MSG_WARNING）。C rsync 会把这些 rwrite 到 stderr 并
+	// 累加错误计数，最终以 code 23（partial transfer）退出；gosync 此前
+	// 只 debugf 打印后丢弃，导致服务端拒写时误报成功（RC=0）。传输完成后
+	// 由调用方通过 ServerErrors() 检查并转成非零退出码。
+	serverErrors []string
 	// onErrorExit 在收到 MSG_ERROR_EXIT 时调用（daemon server 用于回空帧，
 	// 完成 io.c 的双向退出确认）。调用后 Read 统一返回 io.EOF。
 	onErrorExit func()
@@ -118,6 +132,18 @@ func (m *MultiplexedReader) EnableRawLog() {
 // Read 返回 io.EOF 之前调用；daemon server 在这里回一个空 MSG_ERROR_EXIT，
 // 完成 C 端 io.c:1666 要求的双向退出确认。
 func (m *MultiplexedReader) SetErrorExitHandler(f func()) { m.onErrorExit = f }
+
+// ServerErrors 返回对端报告的错误/警告文本（已去除末尾换行）。
+// 对应 C rsync 经 mplex 发来的 MSG_ERROR / MSG_ERROR_XFER / MSG_WARNING。
+func (m *MultiplexedReader) ServerErrors() []string {
+	return m.serverErrors
+}
+
+// HasServerError 报告对端是否报告过错误。调用方应在传输收尾时检查此值，
+// 有错则以非零码退出，避免静默失败（原版 rsync 此时 exit code 23）。
+func (m *MultiplexedReader) HasServerError() bool {
+	return len(m.serverErrors) > 0
+}
 
 // GetRawLog 获取记录的原始字节
 func (m *MultiplexedReader) GetRawLog() []byte {
@@ -212,7 +238,8 @@ func (m *MultiplexedReader) Read(p []byte) (int, error) {
 			}
 			continue
 		} else {
-			// 非 MSG_DATA 消息（如 MSG_INFO, MSG_ERROR, MSG_LOG）
+			// 非 MSG_DATA 消息（远端日志）。C rsync 把这些按 logcode
+			// rwrite 到 stderr（错误）或 stdout（信息），见 io.c:1640-1665。
 			if msgBytes > 0 {
 				msgData := make([]byte, msgBytes)
 				_, err = io.ReadFull(m.src, msgData)
@@ -223,6 +250,17 @@ func (m *MultiplexedReader) Read(p []byte) (int, error) {
 					m.rawLog = append(m.rawLog, msgData...)
 				}
 				debugf("[DBG_MPLEX] non-DATA type=%d payload=%s\n", tagType, string(msgData))
+
+				// MSG_ERROR / MSG_ERROR_XFER / MSG_WARNING：累积错误文本。
+				// 不在此处直接返回错误——消息可能在数据流中途到达，需先让
+				// 收尾握手（stats/goodbye）正常完成，再由调用方统一检查。
+				if tagType == MSG_ERROR || tagType == MSG_ERROR_XFER || tagType == MSG_WARNING {
+					text := strings.TrimRight(string(msgData), "\r\n")
+					m.serverErrors = append(m.serverErrors, text)
+					// 对齐 C rsync rwrite(FERROR/FERROR_XFER/FWARNING, ...)：
+					// 远端错误即时回显到 stderr，用户能看到具体失败原因。
+					fmt.Fprintln(os.Stderr, text)
+				}
 			}
 			if tagType == MSG_ERROR_EXIT {
 				// 对端发起退出（正常完成或出错）。按 io.c:1666-1700 语义，

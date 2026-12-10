@@ -321,6 +321,12 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 		return fmt.Errorf("pull failed: %w", err)
 	}
 
+	// 对端（server sender）经 mplex 报告的错误必须转成非零退出码，
+	// 避免静默失败（对齐原版 exit code 23）。
+	if errs := recv.ServerErrors(); len(errs) > 0 {
+		return fmt.Errorf("remote reported %d error(s); transfer incomplete", len(errs))
+	}
+
 	// 半关闭写方向，drain server 收尾消息到 EOF
 	if err := proto.CloseWrite(); err != nil {
 		r.Printf("warning: close write failed: %v", err)

@@ -175,6 +175,10 @@ func (r *Receiver) SetWireCounters(out *countingWriter, in *countingReader) {
 	r.wireOut, r.wireIn = out, in
 }
 
+// ServerErrors 返回对端经 mplex 报告的错误/警告文本。
+// 调用方在传输收尾时检查，有错则非零退出，避免静默失败。
+func (r *Receiver) ServerErrors() []string { return r.mplex.ServerErrors() }
+
 func NewReceiver(r io.Reader, w io.Writer, outputDir string) *Receiver {
 	return &Receiver{
 		reader:           r,
@@ -651,7 +655,8 @@ func (r *Receiver) sendBlockMetadataAppendOnly(basisLen int64) error {
 
 // writeMultiplexedSumHead 把 4 个 sum_head 字段打包进一个 multiplexed MSG_DATA 帧
 // （对应 io.c:write_sum_head 一次性写入 4 个 write_int + 自动 multiplex）。
-func (r *Receiver) writeMultiplexedSumHead(count, blength, s2length, remainder int32) error {	var hdr [16]byte
+func (r *Receiver) writeMultiplexedSumHead(count, blength, s2length, remainder int32) error {
+	var hdr [16]byte
 	binary.LittleEndian.PutUint32(hdr[0:4], uint32(count))
 	binary.LittleEndian.PutUint32(hdr[4:8], uint32(blength))
 	binary.LittleEndian.PutUint32(hdr[8:12], uint32(s2length))

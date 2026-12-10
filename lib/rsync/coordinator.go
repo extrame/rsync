@@ -58,7 +58,6 @@ type SyncCoordinator struct {
 // SetDaemonTarget 切换到 rsync daemon 客户端模式。
 func (sc *SyncCoordinator) SetDaemonTarget(t *DaemonTarget) { sc.daemonTarget = t }
 
-
 // SetBwLimit 设置 --bwlimit（须在 Connect 前调用）。
 func (sc *SyncCoordinator) SetBwLimit(v string) { sc.bwlimit = v }
 
@@ -314,6 +313,12 @@ func (sc *SyncCoordinator) SyncAllFiles(localPath string) error {
 	// 统一入口：直接调用 Sender.SendFiles()，与 cgo 测试路径完全一致
 	if err := sc.sender.SendFiles(localPath); err != nil {
 		return fmt.Errorf("send files: %w", err)
+	}
+
+	// 对端（server receiver）经 mplex 报告的错误（权限拒绝、mkstemp 失败等）
+	// 必须转成非零退出码，否则会静默报成功（对齐原版 exit code 23）。
+	if errs := sc.sender.ServerErrors(); len(errs) > 0 {
+		return fmt.Errorf("remote reported %d error(s); transfer incomplete", len(errs))
 	}
 
 	// 同步统计信息回 coordinator（供 CLI 层展示）

@@ -139,6 +139,10 @@ func (s *Sender) FilesSent() int { return s.filesSent }
 // BytesSent 返回本轮实际传输的字节数
 func (s *Sender) BytesSent() int64 { return s.bytesSent }
 
+// ServerErrors 返回对端经 mplex 报告的错误/警告文本（如权限拒绝）。
+// 调用方在传输收尾时检查，有错则非零退出，避免静默失败。
+func (s *Sender) ServerErrors() []string { return s.mplex.ServerErrors() }
+
 func NewSender(r io.Reader, w io.Writer) *Sender {
 	return &Sender{
 		reader:      r,
