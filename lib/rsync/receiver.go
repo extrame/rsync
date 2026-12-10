@@ -81,6 +81,10 @@ type Receiver struct {
 	// 同名符号链接时独立跳过替换（不依赖 --update）。
 	updateLinks bool
 
+	// daemon 服务端 push 模式（daemon_server.go 设置）：本进程是 server
+	// receiver，PullFromRemote 的 filter list 时序走 server 侧分支。
+	serverMode bool
+
 	// 复刻官方 rsync 30f649d：--placement-log —— 已落到最终文件名的
 	// 普通文件清单（每行一个相对路径），供监控进程后处理。
 	placementLog *os.File
@@ -943,11 +947,25 @@ func (r *Receiver) PullFromRemote() error {
 		defer r.placementLog.Close()
 	}
 
-	// 0. 发送 filter list 终止标记：server sender 在 do_server_sender 之前
-	// 会无条件调用 recv_filter_list(f_in)（exclude.c 中 am_sender 条件恒成立），
-	// 必须发送 write_int(0)（multiplexed 帧）终止标记，否则 server 永远阻塞。
-	if err := r.SendFilterRules(); err != nil {
-		return fmt.Errorf("send filter rules: %w", err)
+	// 0. filter list 时序分流：
+	//   - client pull（默认）：发送 filter list 终止标记——server sender 在
+	//     do_server_sender 之前会无条件调用 recv_filter_list(f_in)
+	//     （exclude.c 中 am_sender 条件恒成立），必须发送 write_int(0)
+	//     （multiplexed 帧）终止标记，否则 server 永远阻塞。
+	//   - daemon server push（serverMode）：本进程是 server receiver，
+	//     不向 client sender 发任何东西；仅当参数含 --delete 时按
+	//     do_server_recv 的顺序先读 client 的规则流（exclude.c:1672，
+	//     receiver_wants_list 条件）。
+	if r.serverMode {
+		if r.deleteMode {
+			if err := readDaemonFilterRules(r.mplex); err != nil {
+				return fmt.Errorf("read filter rules: %w", err)
+			}
+		}
+	} else {
+		if err := r.SendFilterRules(); err != nil {
+			return fmt.Errorf("send filter rules: %w", err)
+		}
 	}
 
 	// 1. 读取 file list

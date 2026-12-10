@@ -2,6 +2,27 @@
 
 All notable changes to this project are documented here. Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.10.0] - 2026-12-10
+
+Beyond-SSH: rsync daemon client and server, with full local cross-verification against native rsync 3.4.3.
+
+### Added
+
+- **Daemon client mode**: `rsync://[user@]host[:port]/module[/path]` and `host::module[/path]` targets now connect via TCP and perform the `@RSYNCD` greeting. The greeting carries the subprotocol version and digest list (`@RSYNCD: 32.0 md5 md4`) — native 3.x servers reject a bare version with "omitted the subprotocol value" (`clientserver.c:exchange_protocols`). MD5 challenge-response auth (`--password-file`) uses `RawStdEncoding`, matching upstream `base64_encode(..., pad=0)`; `StdEncoding` padding caused "password mismatch". Push and pull, incremental delta and auth are all verified against rsync 3.4.3.
+- **Daemon server mode** (`gosync --daemon --config=<file>`): gosync now serves as an `rsyncd` endpoint. `ParseDaemonConfig` reads global `port` plus `[module]` sections with `path`, `read only` and `auth users`/`secrets file`. The session performs the daemon greeting, args parse (including merged short-option clusters such as `-vlogDtpre.iLsfxCIvu`), bare-stream `setup_protocol` (compat_flags varint → negotiated strings → checksum seed) then switches to multiplexed transfer. Server-side sender and receiver follow native `do_server_sender`/`do_server_recv`: phase-aware NDX_DONE echo, a real stats frame (5× varlong30), and goodbye via EOF-based half-close. `MultiplexedReader` now handles `MSG_ERROR_EXIT` (type 86) with an empty reply, matching `io.c:1666`.
+- **IPv6 endpoints**: daemon URLs accept `[::1]:port/module` and `[::1]::module`; a dedicated `daemonDoubleColon` skips the IPv6 literal when locating the `::` separator. SSH host parsing (`NewSSHConfig`, `ParseHostString`, `ParseRemotePath`) handles `[IPv6]:port`. The daemon endpoint listens dual-stack.
+
+### Fixed
+
+- `remote.go` daemon push/pull direction branches were reversed (push took the download path).
+- Server-side `MultiplexedReader` was double-wrapped in the receiver path, demuxing an already-demuxed payload and desynchronizing the file list after the first entry.
+
+### Tests
+
+- New `TestParseDaemonTargetIPv6` (rsync URL + `::` forms with/without user/port) and IPv6 cases in `lib/remote` (`NewSSHConfig`, `ParseHostString`, `ParseRemotePath`).
+- Local cross-verification matrix against rsync 3.4.3: C client ↔ Go daemon and Go client ↔ C daemon, each covering push, pull, auth and incremental delta — all `rc=0` with byte-identical content.
+- `go test ./...` green; SSH e2e unchanged at 112/112.
+
 ## [0.9.1] - 2026-12-06
 
 Follow-up to v0.9.0: single-file push, a pre-existing gap surfaced by the new `--bwlimit` e2e scenarios, where a single-file source produced an empty file list (`Files scanned: 0`, nothing transferred).

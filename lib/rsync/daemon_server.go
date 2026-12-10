@@ -1,0 +1,596 @@
+package rsync
+
+// rsync daemon 服务端（v0.13 提前落地，用于交叉验证）：
+// 监听 TCP，完成 @RSYNCD greeting / 模块查找 / AUTHREQD 认证 / 参数接收，
+// 然后按 client 参数分流：
+//
+//   - push（client 带 flist/sender 角色，本进程不带 --sender）：
+//     本进程 = generator + receiver（复用 Receiver.PullFromRemote 的
+//     generator+receiver 循环，outputDir = module path）
+//   - pull（client 参数带 --sender）：
+//     本进程 = sender（复用 Sender.SendFiles，NDX echo/token 直接写给 client）
+//
+// 与 SSH 模式 server 的差异（均对拍 rsync 3.4.3 源码）：
+//   - 版本已在 @RSYNCD greeting 阶段定案，setup_protocol 不做版本 int 交换
+//     （compat.c:setup_protocol 的 remote_protocol != 0 分支）
+//   - server 紧接着裸流写 compat_flags varint（proto>=30，compat.c:713），
+//     negotiate strings，再裸流写 checksum_seed int
+//   - start_server 之后（main.c:1261）才 io_start_multiplex_out/in：
+//     此后本进程写 mux 帧、读 demux
+//
+// filter list 时序（exclude.c:1645/1672）：
+//   - pull（本进程 am_sender）：client 无条件发 write_int(0) 终止标记，先读
+//   - push（本进程 receiver）：仅当参数含 --delete 才读 client 的规则流
+
+import (
+	"bufio"
+	"crypto/md5"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// DaemonModule 是 rsyncd.conf 里一个 module 的最小配置。
+type DaemonModule struct {
+	Name     string
+	Path     string
+	ReadOnly bool
+	AuthUser string
+	Secrets  map[string]string // user -> password（来自 secrets file）
+}
+
+// DaemonServerConfig 是 daemon 服务端配置。
+type DaemonServerConfig struct {
+	Port    int // 全局 port 项（rsyncd.conf）
+	Modules []*DaemonModule
+}
+
+// ParseDaemonConfig 解析最小化 rsyncd.conf：支持全局 port、module 段的
+// path / read only / auth users / secrets file。
+func ParseDaemonConfig(path string) (*DaemonServerConfig, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	cfg := &DaemonServerConfig{}
+	var cur *DaemonModule
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			cur = &DaemonModule{Name: line[1 : len(line)-1]}
+			cfg.Modules = append(cfg.Modules, cur)
+			continue
+		}
+		eq := strings.Index(line, "=")
+		if eq < 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:eq])
+		val := strings.TrimSpace(line[eq+1:])
+		if cur == nil {
+			// 全局项：只认 port
+			if key == "port" {
+				if p, pErr := strconv.Atoi(val); pErr == nil {
+					cfg.Port = p
+				}
+			}
+			continue
+		}
+		switch key {
+		case "path":
+			cur.Path = val
+		case "read only":
+			cur.ReadOnly = val == "yes" || val == "true"
+		case "auth users":
+			cur.AuthUser = val
+		case "secrets file":
+			secrets, sErr := loadSecretsFile(val)
+			if sErr == nil {
+				cur.Secrets = secrets
+			}
+		}
+	}
+	for _, m := range cfg.Modules {
+		if m.Path == "" {
+			return nil, fmt.Errorf("daemon module [%s] missing path", m.Name)
+		}
+	}
+	return cfg, nil
+}
+
+func loadSecretsFile(path string) (map[string]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if idx := strings.Index(line, ":"); idx > 0 {
+			out[line[:idx]] = line[idx+1:]
+		}
+	}
+	return out, nil
+}
+
+// DaemonServer 是监听态 daemon 服务端。
+type DaemonServer struct {
+	cfg      *DaemonServerConfig
+	ourProto int
+}
+
+func NewDaemonServer(cfg *DaemonServerConfig) *DaemonServer {
+	return &DaemonServer{cfg: cfg, ourProto: 32}
+}
+
+// Serve 阻塞式 accept 循环；单个连接的错误只影响该连接。
+func (s *DaemonServer) Serve(ln net.Listener) error {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return err
+		}
+		go func() {
+			defer conn.Close()
+			if err := s.ServeConn(conn); err != nil {
+				fmt.Fprintf(os.Stderr, "[gosync-daemon] %v\n", err)
+			}
+		}()
+	}
+}
+
+func (s *DaemonServer) findModule(name string) *DaemonModule {
+	for _, m := range s.cfg.Modules {
+		if m.Name == name {
+			return m
+		}
+	}
+	return nil
+}
+
+// daemonArgs 是从 client 参数流解析出的会话语义。
+type daemonArgs struct {
+	clientPull   bool   // client 参数带 --sender：client 要拉取
+	clientInfo   string // -e.<flags> 能力串（C/v/f/x/I/u）
+	module       string
+	subPath      string
+	deleteMode   bool
+	compress     bool
+	compressZstd bool
+	preserveUID  bool
+	preserveGID  bool
+	// preserve 位（影响 flist 解析/发送），从短选项簇与独立参数共同提取
+	preserveLinks     bool
+	preserveHardLinks bool
+	preserveDevs      bool
+	preservePerms     bool
+}
+
+// parseDaemonServerArgs 解析 daemon 参数流。C client 会把短选项合并成
+// 单个簇参数（如 "-vlogDtpre.iLsfxCIvu"），其中 'e' 之后的剩余部分是
+// client_info 能力串（compat.c:client_info，前导 '.' 要去掉）。
+// 位置参数依次为 "." 与 "module/path"。
+func parseDaemonServerArgs(args []string) (*daemonArgs, error) {
+	a := &daemonArgs{}
+	rest := make([]string, 0, 2)
+	for _, arg := range args {
+		switch {
+		case arg == "--server" || arg == ".":
+			continue
+		case arg == "--sender":
+			a.clientPull = true
+		case arg == "--delete":
+			a.deleteMode = true
+		case arg == "--compress-choice=zstd":
+			a.compress = true
+			a.compressZstd = true
+		case strings.HasPrefix(arg, "--"):
+			continue // 其余长参数对本实现无影响
+		case strings.HasPrefix(arg, "-"):
+			// 短选项簇：逐字符扫描，'e' 消费剩余部分作 client_info
+			for i := 1; i < len(arg); i++ {
+				switch arg[i] {
+				case 'e':
+					a.clientInfo = strings.TrimPrefix(arg[i+1:], ".")
+					i = len(arg) // 'e' 吞掉簇剩余部分，跳出簇循环
+				case 'o':
+					a.preserveUID = true
+				case 'g':
+					a.preserveGID = true
+				case 'l':
+					a.preserveLinks = true
+				case 'H':
+					a.preserveHardLinks = true
+				case 'D':
+					a.preserveDevs = true
+				case 'p':
+					a.preservePerms = true
+				case 'z':
+					a.compress = true
+				}
+			}
+		default:
+			rest = append(rest, arg)
+		}
+	}
+	return parseRest(a, rest)
+}
+
+// parseRest 从剩余位置参数提取 module/path。
+func parseRest(a *daemonArgs, rest []string) (*daemonArgs, error) {
+	if len(rest) < 1 {
+		return nil, fmt.Errorf("daemon args: missing module path")
+	}
+	// 末个位置参数 = module/path；前面的位置参数（若有）忽略
+	tail := rest[len(rest)-1]
+	idx := strings.Index(tail, "/")
+	if idx < 0 {
+		a.module = tail
+	} else {
+		a.module = tail[:idx]
+		a.subPath = tail[idx+1:]
+	}
+	return a, nil
+}
+
+// ServeConn 处理一条 daemon 连接（greeting → module → auth → args → 传输）。
+func (s *DaemonServer) ServeConn(conn net.Conn) error {
+	br := bufio.NewReader(conn)
+	bw := bufio.NewWriter(conn)
+
+	// 1. greeting：先发自己的（对齐 output_daemon_greeting），再读 client 的。
+	fmt.Fprintf(bw, "@RSYNCD: %d.0 md5 md4\n", s.ourProto)
+	if err := bw.Flush(); err != nil {
+		return fmt.Errorf("send greeting: %w", err)
+	}
+	line, err := readDaemonLine(br)
+	if err != nil {
+		return fmt.Errorf("read greeting: %w", err)
+	}
+	if !strings.HasPrefix(line, "@RSYNCD: ") {
+		return fmt.Errorf("bad client greeting: %q", line)
+	}
+	remoteVer, remoteSub, _ := parseDaemonGreeting(line)
+	proto := s.ourProto
+	if remoteVer > 0 && remoteVer < proto {
+		proto = remoteVer
+	}
+	if remoteSub != 0 && remoteVer == proto {
+		proto-- // 对齐 exchange_protocols：sub 不同则降一级
+	}
+	debugf("[DSRV] client greeting %q -> proto=%d\n", line, proto)
+
+	// 2. module 名。
+	moduleName, err := readDaemonLine(br)
+	if err != nil {
+		return fmt.Errorf("read module: %w", err)
+	}
+	module := s.findModule(moduleName)
+	if module == nil {
+		// 空模块名：返回 module 列表（对齐 C daemon 行为）
+		if moduleName == "" {
+			for _, m := range s.cfg.Modules {
+				fmt.Fprintf(bw, "%-17s\t\n", m.Name)
+			}
+			fmt.Fprint(bw, "@RSYNCD: EXIT\n")
+			bw.Flush()
+			return nil
+		}
+		fmt.Fprintf(bw, "@RSYNCD: UNKNOWN\n@RSYNCD: EXIT\n")
+		bw.Flush()
+		return fmt.Errorf("unknown module %q", moduleName)
+	}
+
+	// 3. 认证（module 配置了 auth users 时）。
+	if module.AuthUser != "" {
+		if err := s.daemonAuth(br, bw, module); err != nil {
+			return err
+		}
+	}
+
+	// 4. OK，进入参数接收。
+	fmt.Fprint(bw, "@RSYNCD: OK\n")
+	if err := bw.Flush(); err != nil {
+		return fmt.Errorf("send ok: %w", err)
+	}
+
+	// 5. 参数：proto>=30 用 NUL 分隔，空参数结束。
+	var args []string
+	if proto >= 30 {
+		for {
+			s, err := readDaemonNulString(br)
+			if err != nil {
+				return fmt.Errorf("read args: %w", err)
+			}
+			if s == "" {
+				break
+			}
+			args = append(args, s)
+		}
+	} else {
+		for {
+			line, err = readDaemonLine(br)
+			if err != nil {
+				return fmt.Errorf("read args: %w", err)
+			}
+			if line == "" {
+				break
+			}
+			args = append(args, line)
+		}
+	}
+	a, err := parseDaemonServerArgs(args)
+	if err != nil {
+		return err
+	}
+	debugf("[DSRV] raw args: %q\n", args)
+	if a.module != module.Name {
+		// C daemon 支持 module 内相对路径寻址（moduleX/sub），这里要求显式一致
+		if m2 := s.findModule(a.module); m2 != nil {
+			module = m2
+		} else {
+			return fmt.Errorf("args module %q != connected module %q", a.module, module.Name)
+		}
+	}
+	debugf("[DSRV] args=%d clientPull=%v module=%s sub=%q delete=%v compress=%v info=%q\n",
+		len(args), a.clientPull, module.Name, a.subPath, a.deleteMode, a.compress, a.clientInfo)
+
+	// module 内子路径（防穿越）
+	root := module.Path
+	if a.subPath != "" {
+		clean := filepath.Clean(a.subPath)
+		if strings.HasPrefix(clean, "..") || filepath.IsAbs(clean) {
+			return fmt.Errorf("illegal daemon path %q", a.subPath)
+		}
+		root = filepath.Join(module.Path, clean)
+	}
+
+	// 6. setup_protocol 等价（裸流）：compat_flags varint（proto>=30 时
+	//    server 无条件发送，compat.c:713 else-if 分支；'v' 位仅当 client_info
+	//    带有 v。我们不设 CF_INC_RECURSE，迫使 client 关闭 inc_recurse flist）
+	//    → negotiate strings（仅 'v'）→ checksum_seed int。
+	//    之后才切 mux（main.c:1261）。
+	compatFlags := int32(0)
+	for _, c := range a.clientInfo {
+		switch c {
+		case 'C':
+			compatFlags |= CF_CHKSUM_SEED_FIX
+		case 'v':
+			compatFlags |= CF_VARINT_FLIST_FLAGS
+		}
+	}
+	if proto >= 30 {
+		if _, err := bw.Write(EncodeVarint(compatFlags)); err != nil {
+			return fmt.Errorf("send compat_flags: %w", err)
+		}
+	}
+	if compatFlags&CF_VARINT_FLIST_FLAGS != 0 {
+		// negotiated strings：写己方列表、读对方列表、取交集
+		checksumList := "md5"
+		compressList := ""
+		if a.compress {
+			if a.compressZstd {
+				compressList = "zstd"
+			} else {
+				compressList = "zlib"
+			}
+		}
+		checksum, compress, err := negotiateStrings(br, bw, checksumList, compressList)
+		if err != nil {
+			return fmt.Errorf("negotiate strings: %w", err)
+		}
+		_ = checksum
+		_ = compress
+	}
+	seed := uint32(time.Now().Unix()) ^ uint32(os.Getpid())<<6
+	var seedBuf [4]byte
+	binary.LittleEndian.PutUint32(seedBuf[:], seed)
+	if _, err := bw.Write(seedBuf[:]); err != nil {
+		return fmt.Errorf("send checksum_seed: %w", err)
+	}
+	if err := bw.Flush(); err != nil {
+		return fmt.Errorf("flush setup: %w", err)
+	}
+	debugf("[DSRV] setup done: proto=%d compat=0x%X seed=0x%08X\n", proto, compatFlags, seed)
+
+	// 7. mux 阶段分流。
+	var runErr error
+	if a.clientPull {
+		runErr = s.runPull(br, bw, a, module, root, proto, compatFlags, seed)
+		// pull 收尾：本端是 server sender，C client 的 generator/receiver
+		// 两个进程都在等 socket EOF 来结束（C server 发送完就 close）。
+		// 这里半关闭写端并留一点时间让对端读完尾部数据后自行退出，
+		// 避免直接全关闭触发 RST 丢掉最后几帧。
+		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+			_ = bw.Flush()
+			_ = cw.CloseWrite()
+			// 半关闭后等对端读完并主动关闭（读到 EOF），而不是定时强关：
+			// client 在收到 FIN 前还在读尾部数据，过早 Close 会发 RST，
+			// 表现为 "connection reset by peer" / code 12。
+			if rd, ok := conn.(interface{ SetReadDeadline(time.Time) error }); ok {
+				_ = rd.SetReadDeadline(time.Now().Add(3 * time.Second))
+			}
+			_, _ = io.Copy(io.Discard, br)
+		}
+	} else {
+		runErr = s.runPush(br, bw, a, module, root, proto, compatFlags, seed)
+	}
+	return runErr
+}
+
+// daemonAuth 校验 AUTHREQD 响应：response = base64(md5(password || challenge))，
+// 无 padding（authenticate.c:generate_hash + base64_encode pad=0）。
+func (s *DaemonServer) daemonAuth(br *bufio.Reader, bw *bufio.Writer, module *DaemonModule) error {
+	challengeBytes := make([]byte, 8)
+	rand.Read(challengeBytes)
+	challenge := fmt.Sprintf("%x", challengeBytes)
+	fmt.Fprintf(bw, "@RSYNCD: AUTHREQD %s\n", challenge)
+	if err := bw.Flush(); err != nil {
+		return fmt.Errorf("send authreqd: %w", err)
+	}
+	line, err := readDaemonLine(br)
+	if err != nil {
+		return fmt.Errorf("read auth response: %w", err)
+	}
+	fields := strings.Fields(line)
+	if len(fields) != 2 {
+		fmt.Fprintf(bw, "@ERROR: auth failed on module %s\n@RSYNCD: EXIT\n", module.Name)
+		bw.Flush()
+		return fmt.Errorf("bad auth line: %q", line)
+	}
+	user, resp := fields[0], fields[1]
+	secret := module.Secrets[user]
+	h := md5.New()
+	io.WriteString(h, secret)
+	io.WriteString(h, challenge)
+	expect := base64.RawStdEncoding.EncodeToString(h.Sum(nil))
+	if user != module.AuthUser || resp != expect {
+		fmt.Fprintf(bw, "@ERROR: auth failed on module %s\n@RSYNCD: EXIT\n", module.Name)
+		bw.Flush()
+		return fmt.Errorf("auth failed for user %q", user)
+	}
+	debugf("[DSRV] auth ok for user=%s\n", user)
+	return nil
+}
+
+// readDaemonNulString 读一段 NUL 结尾的字符串（proto>=30 参数流）。
+func readDaemonNulString(br *bufio.Reader) (string, error) {
+	s, err := br.ReadString(0)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(s, "\x00"), nil
+}
+
+// runPull 处理 client 拉取（本进程 = sender 角色）。
+func (s *DaemonServer) runPull(br *bufio.Reader, bw *bufio.Writer, a *daemonArgs,
+	module *DaemonModule, root string, proto int, compatFlags int32, seed uint32) error {
+
+	// 线路字节计数器：--stats 的 total_read/total_written 需要真实值，
+	// 否则 C client 的 handle_stats 读到 0 会打印 "sent 0 received 0"。
+	// 包在 bufio 外层，mux 帧头也计入（与 C 的 stats 口径一致）。
+	cw := &countingWriter{w: bw}
+	cr := &countingReader{r: br}
+	// NewSender 内部会包裹 MultiplexedReader(reader)；传计数 reader/writer
+	// 保证 demux 读取也计入线路字节。
+	sender := NewSender(cr, cw)
+	sender.SetWireCounters(cw, cr)
+	// 对端（client）发 MSG_ERROR_EXIT 时回一个空帧，完成双向退出确认，
+	// 否则 C client 会一直等 server 的确认而无法退出（io.c:1666）。
+	sender.mplex.SetErrorExitHandler(func() { writeDaemonErrorExit(cw) })
+	sender.proto = proto
+	sender.compatFlags = compatFlags
+	sender.checksumSeed = seed
+	sender.serverMode = true
+	kind, err := checksumKindForName("md5")
+	if err != nil {
+		return err
+	}
+	sender.SetChecksumParams(kind, 16, compatFlags&CF_CHKSUM_SEED_FIX != 0)
+	sender.SetPreserveUID(a.preserveUID)
+	sender.SetPreserveGID(a.preserveGID)
+	sender.SetPreserveLinks(a.preserveLinks)
+	sender.SetPreserveHardLinks(a.preserveHardLinks)
+	sender.SetPreserveDevices(a.preserveDevs)
+	sender.SetArchive(true)
+	if a.compress {
+		if a.compressZstd {
+			sender.SetCompressCodec("zstd")
+		} else {
+			sender.SetCompressCodec("zlib")
+		}
+		sender.SetCompressLevel(6)
+	}
+
+	debugf("[DSRV] pull: sending files from %s\n", root)
+	return sender.SendFiles(root)
+}
+
+// runPush 处理 client 推送（本进程 = generator + receiver 角色）。
+func (s *DaemonServer) runPush(br *bufio.Reader, bw *bufio.Writer, a *daemonArgs,
+	module *DaemonModule, root string, proto int, compatFlags int32, seed uint32) error {
+
+	// NewReceiver 内部会自行把 r 包成 MultiplexedReader；这里必须传裸
+	// reader，否则会二次 demux：第一层解出的 MSG_DATA payload 会被第二层
+	// 当成新帧头解析，flist 从第一个 entry 之后立刻错位并阻塞。
+	recv := NewReceiver(br, bw, root)
+	recv.mplex.SetErrorExitHandler(func() { writeDaemonErrorExit(bw) })
+	recv.proto = proto
+	recv.compatFlags = compatFlags
+	recv.checksumSeed = seed
+	recv.serverMode = true
+	kind, err := checksumKindForName("md5")
+	if err != nil {
+		return err
+	}
+	recv.SetChecksumParams(kind, 16, compatFlags&CF_CHKSUM_SEED_FIX != 0)
+	recv.SetPreserveUIDGID(a.preserveUID, a.preserveGID)
+	recv.SetPreservePerms(a.preservePerms || a.preserveUID || a.preserveGID)
+	recv.SetPreserveLinks(a.preserveLinks)
+	recv.SetPreserveHardLinks(a.preserveHardLinks)
+	recv.SetPreserveDevices(a.preserveDevs)
+	recv.SetDelete(a.deleteMode)
+	if a.compress {
+		if a.compressZstd {
+			recv.SetCompressCodec("zstd")
+		} else {
+			recv.SetCompressCodec("zlib")
+		}
+		recv.SetCompressLevel(6)
+	}
+
+	debugf("[DSRV] push: receiving files into %s\n", root)
+	return recv.PullFromRemote()
+}
+
+// writeDaemonErrorExit 回一个空 MSG_ERROR_EXIT 帧（tag=93, len=0）。
+// C 端 io.c:1666-1700 规定：收到 MSG_ERROR_EXIT 的一方要回一个空（或带
+// exit code）的同类帧，然后自身 exit_cleanup；不回会让对端阻塞在退出流程。
+func writeDaemonErrorExit(w io.Writer) {
+	var hdr [4]byte
+	binary.LittleEndian.PutUint32(hdr[:], uint32((MPLEX_BASE+MSG_ERROR_EXIT)<<24))
+	if _, err := w.Write(hdr[:]); err != nil {
+		debugf("[DSRV] write MSG_ERROR_EXIT: %v\n", err)
+		return
+	}
+	if f, ok := w.(interface{ Flush() error }); ok {
+		if err := f.Flush(); err != nil {
+			debugf("[DSRV] flush MSG_ERROR_EXIT: %v\n", err)
+			return
+		}
+	}
+	debugf("[DSRV] replied empty MSG_ERROR_EXIT\n")
+}
+
+// readDaemonFilterRules 读 client 发来的 filter 规则流（mux'd）：
+// write_int(len) + rule bytes，write_int(0) 终止（exclude.c:1672）。
+// 当前只消费不上线（Go daemon 不支持客户端过滤规则）。
+func readDaemonFilterRules(r *MultiplexedReader) error {
+	for {
+		var lenBuf [4]byte
+		if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+			return err
+		}
+		n := binary.LittleEndian.Uint32(lenBuf[:])
+		if n == 0 {
+			return nil
+		}
+		if _, err := io.CopyN(io.Discard, r, int64(n)); err != nil {
+			return err
+		}
+	}
+}

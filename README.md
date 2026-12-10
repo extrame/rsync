@@ -103,8 +103,8 @@ The project is under active development. The core protocol stack has passed end-
 - ⚠️ SHA1 checksum (not implemented; not offered in negotiation)
 
 ### Networking
-- ❌ rsync daemon mode (rsyncd)
-- ❌ IPv6 support
+- ✅ rsync daemon client & server mode (`rsync://host:port/module` / `host::module`, module list, MD5 challenge-response auth, `--daemon --config=<file>` endpoint)
+- ✅ IPv6 support (`rsync://[::1]:port/module`, `[::1]::module`, and IPv6 SSH hosts)
 - ✅ `--partial` / `--partial-dir` (pull: interrupted transfers keep received bytes; without `--partial-dir` the partial is kept under its real name and automatically serves as the delta basis on the next run; push forwards the option to the remote receiver)
 
 ### Advanced options
@@ -222,7 +222,9 @@ Debug output is disabled by default; set `GOSYNC_DEBUG=1` to print protocol inte
 |------|------|------|
 | Go sender → rsync 3.x server (push) | ✅ Works | SSH mode, incremental delta, `-z`, `--delete`, mtime, `-p/-o/-g` metadata (chown correct when remote is root); full goodbye handshake, no code 12 |
 | rsync 3.x server → Go receiver (pull) | ✅ Works | SSH mode, incremental delta, `-z`, `--delete`, mtime, `-p/-o/-g` metadata; file list sorted with `f_name_cmp` to align NDX |
-| rsync daemon mode (port 873) | ❌ Not supported | Only SSH exec mode is verified |
+| rsync daemon client → rsync 3.x daemon | ✅ Works | `@RSYNCD` handshake with subprotocol + digest list, MD5 auth (`RawStdEncoding`, pad=0), push/pull/incremental, cross-verified against rsync 3.4.3 |
+| rsync 3.x client → gosync `--daemon` server | ✅ Works | module list + auth, server-side push/pull; goodbye/stats sequence aligned with native rsync (`do_server_sender`), inc_recurse not advertised |
+| IPv6 endpoints | ✅ Works | `[::1]` in daemon URLs and SSH hosts; daemon endpoint listens dual-stack |
 
 ## License
 
@@ -246,9 +248,9 @@ Contributions are welcome! Please make sure existing tests pass and add test cas
 8. **v0.7** ✅ — full filter rule engine (exclude.c rule syntax + wildmatch port, socket-side rule transfer, delete protection/`--delete-excluded` in both directions) and hard link preservation (`-H`, proto>=30 abbreviated entries, verified bidirectionally against real rsync 3.2.7)
 9. **v0.8** ✅ — metadata completeness: ACL (`-A`), xattr (`-X`), device/special files (`-D`). Merge-file filter rules are deliberately dropped (rarely used; the v0.7 engine covers practical usage)
 10. **v0.9** ✅ — large-scale performance: `--bwlimit` (cumulative-average throttle, both directions via server-option forwarding), `--inplace` and `--append(-verify)` (bare-sum_head tail transfers, append-verify fallback, upstream phase-2 handling). Incremental recursion (inc_recurse) was evaluated and deliberately kept out — its sender-side interleaved flist chunks require the select-driven multi-IO loop that gosync's sequential write model cannot express; documented as a protocol boundary (real servers fall back to batch mode since gosync never advertises `CF_INC_RECURSE`)
-11. **v0.10** — beyond-SSH: rsync daemon client mode (`rsync://` handshake + auth), completing the native Go server (receiver-side `--delete`, filter rules, `-H`), IPv6. Batch mode, zlibx and SHA1 stay out of the roadmap (low value)
+11. **v0.10** ✅ — beyond-SSH: rsync daemon client mode (`rsync://` handshake with subprotocol + digest list, MD5 challenge-response auth), a native gosync `--daemon` server endpoint (module list + auth, server-side sender/receiver), and IPv6 endpoints. Both cross-combinations (C client ↔ Go daemon, Go client ↔ C daemon) verified locally against rsync 3.4.3 — push, pull, auth, incremental delta all match native rsync byte-for-byte. Batch mode, zlibx and SHA1 stay out of the roadmap (low value)
 12. **v0.11** — link policy & destination-anchored sync: `-L/--copy-links`, `-k/--copy-dirlinks`, `-K/--keep-dirlinks`, `--safe-links`, `--copy-unsafe-links`, plus the dest family `--link-dest` / `--copy-dest` / `--compare-dest` (the incremental-backup core, reusing the `-H` engine for `--link-dest` hardlinking). Merge-file filter rules stay out (rarely used)
 13. **v0.12** — transfer selection & timing: `--files-from`, `--max-size` / `--min-size`, `--timeout`, `--modify-window`, and the delete-timing family (`--delete-before` / `--delete-during` / `--delete-after`, `--delay-updates`)
-14. **v0.13** — rsync daemon server mode (gosync as an `rsyncd` endpoint with module list + auth, closing the beyond-SSH loop started in v0.10), plus residual-gap cleanup: abbreviated xattr secondary requests for non-transfer entries (directories/symlinks/devices). Incremental recursion (inc_recurse) remains a documented protocol boundary — enabling it would require rewriting the sequential write model, and its benefit does not justify that risk
+14. **v0.13** — residual-gap cleanup: abbreviated xattr secondary requests for non-transfer entries (directories/symlinks/devices). (The daemon server endpoint originally planned here landed early in v0.10.) Incremental recursion (inc_recurse) remains a documented protocol boundary — enabling it would require rewriting the sequential write model, and its benefit does not justify that risk
 
 See [CHANGELOG.md](CHANGELOG.md) for the full change history.

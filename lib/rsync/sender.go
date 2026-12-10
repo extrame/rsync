@@ -51,6 +51,10 @@ type Sender struct {
 	uidList map[uint32]string
 	gidList map[uint32]string
 
+	// daemon 服务端 pull 模式（daemon_server.go 设置）：本进程是 server
+	// sender，SendFiles 前先读 client receiver 的 filter list 终止标记。
+	serverMode bool
+
 	// NDX 增量编码状态（对应 C 代码 read_ndx 中的静态变量）
 	prevNdxPositive int32
 	prevNdxNegative int32
@@ -1884,6 +1888,15 @@ func CollectFilesToSend(srcDir string, rules *filter.RuleSet, preserveXattrs, pr
 //
 // 关键：本方法是测试与生产共用的 sender 高层入口，避免在调用方重新编排协议步骤。
 func (s *Sender) SendFiles(srcDir string) error {
+	// daemon 服务端 pull：client receiver 在 setup 后无条件发送 filter list
+	// 终止标记 write_int(0)（exclude.c:1645，am_sender=false 时 f_out 有效）。
+	// 必须先消费掉，否则与后续 NDX 流错位。
+	if s.serverMode {
+		if err := readDaemonFilterRules(s.mplex); err != nil {
+			return fmt.Errorf("read filter rules: %w", err)
+		}
+	}
+
 	flGenStart := time.Now()
 	srcInfo, err := os.Lstat(srcDir)
 	if err != nil {
@@ -2169,7 +2182,18 @@ func (s *Sender) SendFiles(srcDir string) error {
 		return fmt.Errorf("finish compression: %w", err)
 	}
 
-	// 6. final goodbye 握手（main.c:read_final_goodbye）。
+	// 6. server 模式：发送 stats（对应 do_server_sender 尾部 handle_stats(f_out)）。
+	//    C 的顺序是 send_files → handle_stats → read_final_goodbye；stats 必须在
+	//    goodbye 之前，否则 C client 的 handle_stats 会把 goodbye 帧当成 stats 读，
+	//    表现为 "connection unexpectedly closed" / code 12。
+	if s.serverMode {
+		if err := s.SendServerStats(); err != nil {
+			return fmt.Errorf("send server stats: %w", err)
+		}
+		debugf("[SEND] sent server stats\n")
+	}
+
+	// 7. final goodbye 握手（main.c:read_final_goodbye）。
 	// 这是 push 收尾 code 12 / sibling code 16 的根因：
 	// send_files() 的 phase 循环只消费 phase DONE，generator 在
 	// do_recv() 末尾还会写一个 final goodbye DONE（main.c:1159），
@@ -2242,6 +2266,15 @@ func (s *Sender) ReadFinalGoodbye() error {
 		}
 		debugf("[GOODBYE] wrote echo DONE (proto>=31)\n")
 
+		if s.serverMode {
+			// C 的 do_server_sender 在 stats 之后只 echo 一个 DONE 就退出
+			// （client 不再发后续包，server 读到 EOF）。这里发完 echo 即返回，
+			// 由 ServeConn 关闭连接；继续读会与 client 的 receiver 子进程
+			// 抢帧、且会让对端多读一个 DONE。
+			debugf("[GOODBYE] serverMode: echo sent, stop here\n")
+			return nil
+		}
+
 		echo, echoErr := s.ReadNdx()
 		if echoErr != nil {
 			// 回写 echo DONE 后 generator/receiver 立即退出，echo 方向的
@@ -2258,6 +2291,31 @@ func (s *Sender) ReadFinalGoodbye() error {
 	}
 
 	return nil
+}
+
+// SendServerStats 发送 server sender 的统计块，对应 C main.c:handle_stats
+// 的 am_server && am_sender 分支：5 个 write_varlong30(...,3)。
+// 顺序：total_read / total_written / total_size / flist_buildtime / flist_xfertime。
+// client 侧按相反顺序读前两项（total_written 先、total_read 后），属于 rsync
+// 的历史约定，本端按 sender 顺序发送即可。
+func (s *Sender) SendServerStats() error {
+	var totalRead, totalWritten int64
+	if s.wireIn != nil {
+		totalRead = s.wireIn.n
+	}
+	if s.wireOut != nil {
+		totalWritten = s.wireOut.n
+	}
+	buf := make([]byte, 0, 24)
+	buf = append(buf, EncodeVarlong(totalRead, 3)...)
+	buf = append(buf, EncodeVarlong(totalWritten, 3)...)
+	buf = append(buf, EncodeVarlong(s.bytesTotal, 3)...) // total_size：文件总大小
+	buf = append(buf, EncodeVarlong(int64(s.fileListGenTime/time.Millisecond), 3)...)
+	buf = append(buf, EncodeVarlong(int64(s.fileListXferTime/time.Millisecond), 3)...)
+	if _, err := WriteMultiplexed(s.writer, buf); err != nil {
+		return err
+	}
+	return s.Flush()
 }
 
 func (s *Sender) SendFile(filePath string) error {

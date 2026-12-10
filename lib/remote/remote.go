@@ -44,7 +44,21 @@ func NewSSHConfig(host string) *SSHConfig {
 		host = parts[1]
 	}
 
-	if idx := strings.Index(host, ":"); idx != -1 {
+	// IPv6 字面量用 [addr]:port，不能用第一个 ':' 切分。
+	if strings.HasPrefix(host, "[") {
+		if end := strings.IndexByte(host, ']'); end >= 0 {
+			config.Host = host[1:end]
+			if end+1 < len(host) && host[end+1] == ':' {
+				portStr := host[end+2:]
+				var port int
+				if _, err := fmt.Sscanf(portStr, "%d", &port); err == nil {
+					config.Port = port
+				}
+			}
+		} else {
+			config.Host = host
+		}
+	} else if idx := strings.Index(host, ":"); idx != -1 {
 		config.Host = host[:idx]
 		portStr := host[idx+1:]
 		var port int
@@ -313,10 +327,19 @@ func ParseHostString(hostStr string) (user, host, port string, err error) {
 		hostStr = parts[1]
 	}
 
-	if strings.Contains(hostStr, ":") {
-		hostParts := strings.SplitN(hostStr, ":", 2)
-		host = hostParts[0]
-		port = hostParts[1]
+	// [IPv6]:port；也兼容不带端口的 [IPv6]。
+	if strings.HasPrefix(hostStr, "[") {
+		if end := strings.IndexByte(hostStr, ']'); end >= 0 {
+			host = hostStr[1:end]
+			if end+1 < len(hostStr) && hostStr[end+1] == ':' {
+				port = hostStr[end+2:]
+			}
+		} else {
+			host = hostStr
+		}
+	} else if idx := strings.LastIndexByte(hostStr, ':'); idx >= 0 {
+		host = hostStr[:idx]
+		port = hostStr[idx+1:]
 	} else {
 		host = hostStr
 	}
@@ -331,7 +354,20 @@ func IsRemotePath(path string) bool {
 }
 
 func ParseRemotePath(path string) (host, remotePath string) {
-	if idx := strings.Index(path, ":"); idx != -1 {
+	idx := strings.IndexByte(path, ':')
+	// IPv6 字面量 [::1] 内部的 ':' 不是 host/path 分隔符：跳过 [...] 再找。
+	if open := strings.IndexByte(path, '['); open >= 0 && (idx < 0 || open < idx) {
+		if close := strings.IndexByte(path[open:], ']'); close >= 0 {
+			after := open + close + 1
+			if idx < after {
+				idx = strings.IndexByte(path[after:], ':')
+				if idx >= 0 {
+					idx += after
+				}
+			}
+		}
+	}
+	if idx != -1 {
 		host = path[:idx]
 		remotePath = path[idx+1:]
 		return host, remotePath

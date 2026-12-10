@@ -2,8 +2,10 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -12,7 +14,7 @@ import (
 )
 
 const (
-	version         = "0.9.1"
+	version         = "0.10.0"
 	protocolVersion = 32
 )
 
@@ -40,6 +42,11 @@ func main() {
 func run(args []string) error {
 	if len(args) > 1 && args[1] == "--version" {
 		return printVersion()
+	}
+
+	// daemon 服务端模式：gosync --daemon --config=<rsyncd.conf> [--port=N]
+	if len(args) > 1 && args[1] == "--daemon" {
+		return runDaemon(args[2:])
 	}
 
 	parser, err := cli.NewParser(args)
@@ -130,6 +137,49 @@ func progressMode(options *cli.Options) rsync.ProgressMode {
 		return rsync.ProgressPerFile
 	}
 	return rsync.ProgressOff
+}
+
+// runDaemon 启动 daemon 服务端（gosync --daemon --config=<rsyncd.conf>）。
+// 参数解析保持最小：--config、--port、--no-detach（当前恒为前台运行）。
+func runDaemon(args []string) error {
+	configPath := ""
+	port := 0
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--config" && i+1 < len(args):
+			i++
+			configPath = args[i]
+		case strings.HasPrefix(args[i], "--config="):
+			configPath = strings.TrimPrefix(args[i], "--config=")
+		case args[i] == "--port" && i+1 < len(args):
+			i++
+			if p, err := strconv.Atoi(args[i]); err == nil {
+				port = p
+			}
+		case strings.HasPrefix(args[i], "--port="):
+			if p, err := strconv.Atoi(strings.TrimPrefix(args[i], "--port=")); err == nil {
+				port = p
+			}
+		}
+	}
+	if configPath == "" {
+		return fmt.Errorf("--daemon requires --config=<rsyncd.conf>")
+	}
+	cfg, err := rsync.ParseDaemonConfig(configPath)
+	if err != nil {
+		return fmt.Errorf("parse daemon config: %w", err)
+	}
+	if port == 0 {
+		port = cfg.Port // rsyncd.conf 全局 port
+	}
+	addr := fmt.Sprintf(":%d", port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", addr, err)
+	}
+	fmt.Printf("gosync daemon started, listening on %s (%d modules)\n", addr, len(cfg.Modules))
+	srv := rsync.NewDaemonServer(cfg)
+	return srv.Serve(ln)
 }
 
 func printVersion() error {

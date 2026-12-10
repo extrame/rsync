@@ -83,3 +83,36 @@ func TestBuildRemotePath(t *testing.T) {
 		t.Errorf("Expected '%s', got '%s'", expected, path)
 	}
 }
+
+func TestNewSSHConfigIPv6(t *testing.T) {
+	config := NewSSHConfig("user@[::1]:2222")
+	if config.Host != "::1" {
+		t.Errorf("Expected host '::1', got '%s'", config.Host)
+	}
+	if config.Port != 2222 {
+		t.Errorf("Expected port 2222, got %d", config.Port)
+	}
+	if config.User != "user" {
+		t.Errorf("Expected user 'user', got '%s'", config.User)
+	}
+}
+
+func TestParseHostStringIPv6(t *testing.T) {
+	user, host, port, err := ParseHostString("e2e@[2001:db8::1]:2222")
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if user != "e2e" || host != "2001:db8::1" || port != "2222" {
+		t.Errorf("got user=%q host=%q port=%q", user, host, port)
+	}
+}
+
+func TestParseRemotePathIPv6(t *testing.T) {
+	host, path := ParseRemotePath("user@[::1]:/path/to/file")
+	if host != "user@[::1]" {
+		t.Errorf("Expected host 'user@[::1]', got '%s'", host)
+	}
+	if path != "/path/to/file" {
+		t.Errorf("Expected path '/path/to/file', got '%s'", path)
+	}
+}

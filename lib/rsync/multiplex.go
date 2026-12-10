@@ -14,6 +14,10 @@ const (
 	MSG_INFO   = 1
 	MSG_ERROR  = 2
 	MSG_LOG    = 3
+	// MSG_ERROR_EXIT 是 protocol>=31 的会话终止信号（rsync.h 中值 86）。
+	// 收到方需回一个空 MSG_ERROR_EXIT 后再退出（io.c:1666-1700），
+	// 否则对端会一直阻塞等待确认。
+	MSG_ERROR_EXIT = 86
 )
 
 // debugEnabled 由环境变量 GOSYNC_DEBUG 控制，调试输出默认关闭
@@ -89,6 +93,9 @@ type MultiplexedReader struct {
 	bufPos  int       // buf 中的读取位置
 	rawLog  []byte    // 原始字节记录（如果启用）
 	logging bool      // 是否记录原始字节
+	// onErrorExit 在收到 MSG_ERROR_EXIT 时调用（daemon server 用于回空帧，
+	// 完成 io.c 的双向退出确认）。调用后 Read 统一返回 io.EOF。
+	onErrorExit func()
 }
 
 // NewMultiplexedReader 创建一个 multiplexed 输入流解析器
@@ -106,6 +113,11 @@ func (m *MultiplexedReader) EnableRawLog() {
 	m.logging = true
 	m.rawLog = make([]byte, 0)
 }
+
+// SetErrorExitHandler 注册 MSG_ERROR_EXIT 回调。回调在收到该帧后、
+// Read 返回 io.EOF 之前调用；daemon server 在这里回一个空 MSG_ERROR_EXIT，
+// 完成 C 端 io.c:1666 要求的双向退出确认。
+func (m *MultiplexedReader) SetErrorExitHandler(f func()) { m.onErrorExit = f }
 
 // GetRawLog 获取记录的原始字节
 func (m *MultiplexedReader) GetRawLog() []byte {
@@ -211,6 +223,15 @@ func (m *MultiplexedReader) Read(p []byte) (int, error) {
 					m.rawLog = append(m.rawLog, msgData...)
 				}
 				debugf("[DBG_MPLEX] non-DATA type=%d payload=%s\n", tagType, string(msgData))
+			}
+			if tagType == MSG_ERROR_EXIT {
+				// 对端发起退出（正常完成或出错）。按 io.c:1666-1700 语义，
+				// 收到方要回一个空 MSG_ERROR_EXIT，随后本端也结束会话。
+				debugf("[MPLEX] got MSG_ERROR_EXIT, replying empty & ending session\n")
+				if m.onErrorExit != nil {
+					m.onErrorExit()
+				}
+				return totalRead, io.EOF
 			}
 		}
 	}

@@ -83,7 +83,7 @@ func ParseDaemonTarget(s string) (*DaemonTarget, bool) {
 	}
 
 	// host::module[/path]
-	if idx := strings.Index(s, "::"); idx >= 0 {
+	if idx := daemonDoubleColon(s); idx >= 0 {
 		authority := s[:idx]
 		tail := s[idx+2:]
 		at := strings.Index(authority, "@")
@@ -105,6 +105,25 @@ func ParseDaemonTarget(s string) (*DaemonTarget, bool) {
 		return &DaemonTarget{Host: host, Port: port, User: user, Module: module, Path: subPath}, true
 	}
 	return nil, false
+}
+
+// daemonDoubleColon 找 host::module 的分隔符 "::"。
+// 若 host 是 IPv6 字面量 [::1]，其中的 "::" 不能当分隔符——跳过整个 [...] 再找。
+func daemonDoubleColon(s string) int {
+	from := 0
+	if at := strings.IndexByte(s, '@'); at >= 0 {
+		from = at + 1 // 越过 user@ 再找 IPv6 字面量
+	}
+	if from < len(s) && s[from] == '[' {
+		if end := strings.IndexByte(s[from:], ']'); end >= 0 {
+			from += end + 1
+		}
+	}
+	idx := strings.Index(s[from:], "::")
+	if idx < 0 {
+		return -1
+	}
+	return from + idx
 }
 
 // splitHostPort 拆 host[:port]，兼容 IPv6 [::1]:port。
