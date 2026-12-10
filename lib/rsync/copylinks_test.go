@@ -20,7 +20,7 @@ func TestCollectFilesCopyLinksDereference(t *testing.T) {
 	}
 
 	// copyLinks=false：link.txt 是 symlink，带 LinkTarget。
-	plain, err := collectFilesToSendPolicy(src, nil, false, false, false)
+	plain, err := collectFilesToSendPolicy(src, nil, false, false, LinkPolicy{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +35,7 @@ func TestCollectFilesCopyLinksDereference(t *testing.T) {
 	}
 
 	// copyLinks=true：link.txt 变成普通文件，内容=目标内容。
-	deref, err := collectFilesToSendPolicy(src, nil, false, false, true)
+	deref, err := collectFilesToSendPolicy(src, nil, false, false, LinkPolicy{CopyLinks: true})
 	if err != nil {
 		t.Fatal(err)
 	}

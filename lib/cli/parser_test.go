@@ -52,3 +52,22 @@ func TestTransferModeImplications(t *testing.T) {
 		t.Fatalf("--inplace must not imply append, got inplace=%v append=%v", o.Inplace, o.Append)
 	}
 }
+
+// TestLinkPolicyFlags 验证 link policy 家族短/长选项的绑定。
+func TestLinkPolicyFlags(t *testing.T) {
+	o, err := newParsed(t, []string{"rsync", "-L", "-k", "-K", "--safe-links", "--copy-unsafe-links", "a", "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !o.CopyLinks || !o.CopyDirLinks || !o.KeepDirLinks || !o.SafeLinks || !o.CopyUnsafeLinks {
+		t.Fatalf("link policy flags not all set: %+v", o)
+	}
+
+	o, err = newParsed(t, []string{"rsync", "a", "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.CopyLinks || o.CopyDirLinks || o.KeepDirLinks || o.SafeLinks || o.CopyUnsafeLinks {
+		t.Fatalf("link policy flags should default false: %+v", o)
+	}
+}

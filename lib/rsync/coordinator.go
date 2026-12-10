@@ -30,6 +30,15 @@ type SyncCoordinator struct {
 	preserveHardLinks bool
 	// -L/--copy-links：symlink dereference 成目标（远端命令 + sender file list）
 	copyLinks bool
+	// preserveLinks -l：远端 receiver 需据此在 flist 中读取 symlink_name 字段。
+	// push 时必须转发，否则链接条目会与后续条目错位。
+	preserveLinks bool
+	// link policy 家族（-k / --copy-unsafe-links 为 sender 侧；-K / --safe-links
+	// 为 receiver 侧，只影响远端命令转发）。
+	copyDirLinks    bool
+	keepDirLinks    bool
+	safeLinks       bool
+	copyUnsafeLinks bool
 	// -D 设备/特殊文件保留（远端命令 + sender rdev 编码）
 	preserveDevs bool
 	// -X 扩展属性保留（远端命令 + sender xattr 字段）
@@ -90,7 +99,14 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 	sc.protocol.SetBackup(sc.backup, sc.backupDir, sc.suffix)
 	sc.protocol.SetPreserveMetadata(sc.preservePerms, sc.preserveUID, sc.preserveGID)
 	sc.protocol.SetPreserveHardLinks(sc.preserveHardLinks)
-	sc.protocol.SetCopyLinks(sc.copyLinks)
+	sc.protocol.SetLinkPolicy(LinkPolicy{
+		CopyLinks:       sc.copyLinks,
+		CopyDirLinks:    sc.copyDirLinks,
+		CopyUnsafeLinks: sc.copyUnsafeLinks,
+	})
+	sc.protocol.SetKeepDirLinks(sc.keepDirLinks)
+	sc.protocol.SetSafeLinks(sc.safeLinks)
+	sc.protocol.SetPreserveLinks(sc.preserveLinks)
 	sc.protocol.SetPreserveDevices(sc.preserveDevs)
 	sc.protocol.SetPreserveXattrs(sc.preserveXattrs)
 	sc.protocol.SetPreserveAcls(sc.preserveAcls)
@@ -132,7 +148,11 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 		sc.sender.SetFilterRules(sc.filterRules)
 		sc.sender.SetDeleteExcluded(sc.deleteExcluded)
 		sc.sender.SetPreserveHardLinks(sc.preserveHardLinks)
-		sc.sender.SetCopyLinks(sc.copyLinks)
+		sc.sender.SetLinkPolicy(LinkPolicy{
+			CopyLinks:       sc.copyLinks,
+			CopyDirLinks:    sc.copyDirLinks,
+			CopyUnsafeLinks: sc.copyUnsafeLinks,
+		})
 		sc.sender.SetAppendMode(sc.appendMode)
 		sc.sender.SetPreserveDevices(sc.preserveDevs)
 		sc.sender.SetPreserveXattrs(sc.preserveXattrs)
@@ -182,6 +202,19 @@ func (sc *SyncCoordinator) SetPreserveHardLinks(v bool) { sc.preserveHardLinks =
 
 // SetCopyLinks 设置 -L/--copy-links（须在 Connect 前调用）。
 func (sc *SyncCoordinator) SetCopyLinks(v bool) { sc.copyLinks = v }
+
+// SetPreserveLinks 设置 -l/-a（须在 Connect 前调用）。push 时远端 receiver
+// 必须知道 flist 是否携带 symlink_name 字段，否则解析错位。
+func (sc *SyncCoordinator) SetPreserveLinks(v bool) { sc.preserveLinks = v }
+
+// SetLinkPolicy 设置 link policy 家族（须在 Connect 前调用）。
+func (sc *SyncCoordinator) SetLinkPolicy(p LinkPolicy, keepDirLinks, safeLinks bool) {
+	sc.copyLinks = p.CopyLinks
+	sc.copyDirLinks = p.CopyDirLinks
+	sc.copyUnsafeLinks = p.CopyUnsafeLinks
+	sc.keepDirLinks = keepDirLinks
+	sc.safeLinks = safeLinks
+}
 
 // SetPreserveDevices 设置 -D（须在 Connect 前调用）。
 func (sc *SyncCoordinator) SetPreserveDevices(v bool) { sc.preserveDevs = v }

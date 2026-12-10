@@ -121,13 +121,23 @@ type Sender struct {
 	// 零值 false 保持目录源/内部桥接路径的既有行为。
 	omitTopDir bool
 
-	// -L/--copy-links：把符号链接 dereference 成目标（普通文件/目录），
-	// 而非传输链接本身。对应 C 端 copy_links 让 link_stat 用 x_stat。
-	copyLinks bool
+	// linkPolicy 汇总 -L/--copy-links、-k/--copy-dirlinks、
+	// --copy-unsafe-links：决定符号链接是作为链接发送，还是 dereference
+	// 成目标后发送。对应 C 端 copy_links / copy_dirlinks / copy_unsafe_links。
+	linkPolicy LinkPolicy
 }
 
 // SetCopyLinks 设置 -L/--copy-links（须在 SendFiles 前调用）。
-func (s *Sender) SetCopyLinks(v bool) { s.copyLinks = v }
+func (s *Sender) SetCopyLinks(v bool) { s.linkPolicy.CopyLinks = v }
+
+// SetCopyDirLinks 设置 -k/--copy-dirlinks（须在 SendFiles 前调用）。
+func (s *Sender) SetCopyDirLinks(v bool) { s.linkPolicy.CopyDirLinks = v }
+
+// SetCopyUnsafeLinks 设置 --copy-unsafe-links（须在 SendFiles 前调用）。
+func (s *Sender) SetCopyUnsafeLinks(v bool) { s.linkPolicy.CopyUnsafeLinks = v }
+
+// SetLinkPolicy 一次性设置完整 link policy（须在 SendFiles 前调用）。
+func (s *Sender) SetLinkPolicy(p LinkPolicy) { s.linkPolicy = p }
 
 // SetAppendMode 设置 --append 模式（须在 NDX 循环前调用）。
 func (s *Sender) SetAppendMode(v int) { s.appendMode = v }
@@ -1745,69 +1755,65 @@ func collectXattrs(path string) []syscompat.XAttr {
 }
 
 func CollectFilesToSend(srcDir string, rules *filter.RuleSet, preserveXattrs, preserveAcls bool) ([]FileToSend, error) {
-	return collectFilesToSendPolicy(srcDir, rules, preserveXattrs, preserveAcls, false)
+	return collectFilesToSendPolicy(srcDir, rules, preserveXattrs, preserveAcls, LinkPolicy{})
 }
 
-// collectFilesToSendPolicy 是文件收集的实现。copyLinks 对应 -L/--copy-links：
-// 符号链接被 dereference 成目标（对齐 C 端 link_stat 在 copy_links 时用
-// x_stat 而非 x_lstat）。目标是普通文件时，发送目标的内容与元数据，
-// entry 不再是 symlink；目标是目录时保持链接语义（copy-dirlinks -k 单独处理）。
-func collectFilesToSendPolicy(srcDir string, rules *filter.RuleSet, preserveXattrs, preserveAcls, copyLinks bool) ([]FileToSend, error) {
+// dirID 是目录的 (dev,ino) 标识，用于 dereference 目录链接时的循环保护。
+type dirID struct{ dev, ino uint64 }
+
+// derefForPolicy 判断一个符号链接是否应被 dereference，并返回目标的 stat。
+//
+// 优先级对齐 C 端 flist.c:link_stat + readlink_stat：
+//  1. copy_links (-L)：无条件 deref（link_stat 直接 x_stat）；
+//  2. copy_dirlinks (-k)：仅当目标是目录时 deref；
+//  3. copy_unsafe_links：仅当链接不安全（越出传输树）时 deref。
+//
+// 断链（目标不存在）时返回 ok=false，保留为 symlink 条目——与既有 -L 行为
+// 及上游遇错跳过一致。
+func derefForPolicy(absPath, relPath string, policy LinkPolicy) (os.FileInfo, bool) {
+	if !policy.Enabled() {
+		return nil, false
+	}
+	if _, err := os.Lstat(absPath); err != nil {
+		return nil, false
+	}
+	targetInfo, err := os.Stat(absPath)
+	if err != nil {
+		return nil, false
+	}
+	if policy.CopyLinks {
+		return targetInfo, true
+	}
+	if policy.CopyDirLinks && targetInfo.IsDir() {
+		return targetInfo, true
+	}
+	if policy.CopyUnsafeLinks {
+		if link, e := os.Readlink(absPath); e == nil && unsafeSymlink(link, relPath) {
+			return targetInfo, true
+		}
+	}
+	return nil, false
+}
+
+// collectFilesToSendPolicy 是文件收集的实现。policy 对应 link policy 家族
+// （-L / -k / --copy-unsafe-links），决定符号链接是作为链接发送，还是
+// dereference 成目标（文件或目录）后发送。
+//
+// 相比 filepath.Walk，这里用自定义递归，原因有二：
+//  1. filepath.Walk 不会进入符号链接目录；-L/-k 需要递归进入被解引用的目录。
+//  2. 需要 (dev,ino) 循环保护，避免链接成环时无限递归。
+func collectFilesToSendPolicy(srcDir string, rules *filter.RuleSet, preserveXattrs, preserveAcls bool, policy LinkPolicy) ([]FileToSend, error) {
 	var files []FileToSend
 	hasRules := rules != nil && len(rules.Rules()) > 0
+	// ancestors 记录当前递归链上的目录 (dev,ino)，只用于拦截真正的环
+	// （如 d/sub/loop -> d）。不能做成全局 visited 集合：-k/-L 下同一个
+	// 真实目录可能通过不同链接以不同名字出现多次（rsync 会把它们都发送），
+	// 全局去重会静默丢失条目。
+	ancestors := make(map[dirID]bool)
 
-	// 单文件源：filepath.Walk 只对源本身回调一次且 relPath=="."。
-	// 目录源必须跳过这个顶层 "."（SendFileList 会单独发送 "." 条目），
-	// 但单文件源要把它作为 file entry 发出，名字取 basename —— 这正是
-	// rsync 的语义：目标为目录时写入 目标/basename。此前无条件跳过导致
-	// 单文件 push 的 file list 为空（Files scanned: 0，文件不传输）。
-	// 用 Lstat 而非 Stat，符号链接源才能保持 symlink 语义而不是跟随。
-	srcInfo, err := os.Lstat(srcDir)
-	if err != nil {
-		return nil, err
-	}
-	singleSource := !srcInfo.IsDir()
-
-	err = filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-
-		// -L/--copy-links：符号链接 dereference 成目标（C link_stat 用 x_stat）。
-		// 目标是普通文件时以目标 info 参与后续所有判断，entry 变成普通文件；
-		// 目标是目录时保持链接语义（filepath.Walk 默认不跟随，避免递归歧义）。
-		// 断链（目标不存在）时保留链接条目，与原版 copy_links 遇错跳过一致。
-		if copyLinks && info.Mode()&os.ModeSymlink != 0 {
-			if targetInfo, statErr := os.Stat(path); statErr == nil && targetInfo.Mode().IsRegular() {
-				info = targetInfo
-			}
-		}
-
-		relPath, err := filepath.Rel(srcDir, path)
-		if err != nil {
-			return err
-		}
-
-		if relPath == "." {
-			if !singleSource {
-				return nil
-			}
-			relPath = filepath.Base(srcDir)
-		}
-
-		relPath = filepath.ToSlash(relPath)
-
-		// 过滤规则（exclude.c 语义：第一条命中的规则生效；排除目录剪枝）
-		if hasRules {
-			switch rules.Check(relPath, info.IsDir(), true) {
-			case -1:
-				if info.IsDir() {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-		}
-
+	// emit 构造并追加一个 file entry。info 是“最终语义”的 stat：
+	// 对未被 deref 的符号链接是 lstat 结果，对 deref 的是目标 stat。
+	emit := func(absPath, relPath string, info os.FileInfo) error {
 		mode := FileModeToUnixMode(info.Mode())
 
 		var data []byte
@@ -1815,14 +1821,17 @@ func collectFilesToSendPolicy(srcDir string, rules *filter.RuleSet, preserveXatt
 		size := info.Size()
 		isSpecial := !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0
 		if info.Mode().IsRegular() {
-			data, err = os.ReadFile(path)
+			// os.ReadFile 会跟随符号链接；deref 后正需要读目标内容。
+			var err error
+			data, err = os.ReadFile(absPath)
 			if err != nil {
 				return err
 			}
 		} else if info.Mode()&os.ModeSymlink != 0 {
-			// 符号链接：读取链接目标，作为 file entry 的 symlink_name 发送。
-			// 注意不能用 os.ReadFile（会跟随链接），必须 os.Readlink。
-			linkTarget, err = os.Readlink(path)
+			// 未 deref 的符号链接：读取链接目标，作为 symlink_name 发送。
+			// 不能用 os.ReadFile（会跟随链接），必须 os.Readlink。
+			var err error
+			linkTarget, err = os.Readlink(absPath)
 			if err != nil {
 				return err
 			}
@@ -1844,7 +1853,7 @@ func collectFilesToSendPolicy(srcDir string, rules *filter.RuleSet, preserveXatt
 		// send_xattr_request 二次请求响应（collectXattrs 已处理）。
 		var xattrs []syscompat.XAttr
 		if preserveXattrs {
-			xattrs = collectXattrs(path)
+			xattrs = collectXattrs(absPath)
 		}
 
 		// ACL（-A）：读取 access ACL；目录额外读 default ACL。
@@ -1852,9 +1861,9 @@ func collectFilesToSendPolicy(srcDir string, rules *filter.RuleSet, preserveXatt
 		if preserveAcls && !info.IsDir() && info.Mode()&os.ModeSymlink != 0 {
 			// 符号链接：上游 preserve_acls && !S_ISLNK 才发送，跳过。
 		} else if preserveAcls {
-			accACL, _ = syscompat.GetFileACL(path)
+			accACL, _ = syscompat.GetFileACL(absPath)
 			if info.IsDir() {
-				defACL, _ = syscompat.GetDefaultACL(path)
+				defACL, _ = syscompat.GetDefaultACL(absPath)
 			}
 			// strip_perms：去掉可从 mode 推导的 obj perms（flist.c:send_acl）。
 			if accACL != nil {
@@ -1895,11 +1904,99 @@ func collectFilesToSendPolicy(srcDir string, rules *filter.RuleSet, preserveXatt
 			Ino:        ino,
 			Nlink:      nlink,
 		})
-
 		return nil
-	})
+	}
 
-	return files, err
+	// walkDir 遍历一个真实目录（可能是被 deref 的目录链接的路径）的子项。
+	// absDir 允许是符号链接路径：os.ReadDir/os.Lstat 会按其解析到实际目录。
+	var walkDir func(absDir, relDir string) error
+	// walk 处理单个条目：按 link policy 解析类型，emit 后若为目录则递归。
+	var walk func(absPath, relPath string, linfo os.FileInfo) error
+
+	walkDir = func(absDir, relDir string) error {
+		info, err := os.Stat(absDir)
+		if err != nil {
+			return err
+		}
+		dev, ino, _ := syscompat.StatDevIno(info)
+		id := dirID{dev, ino}
+		if ancestors[id] {
+			// 目录已成环（如 dirlink 指回祖先）：跳过，避免无限递归。
+			return nil
+		}
+		ancestors[id] = true
+		// 退出本层时移出祖先链：同一 inode 在不同分支可再次进入。
+		defer delete(ancestors, id)
+
+		entries, err := os.ReadDir(absDir)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			childAbs := filepath.Join(absDir, e.Name())
+			childRel := e.Name()
+			if relDir != "" {
+				childRel = relDir + "/" + e.Name()
+			}
+			childLinfo, err := os.Lstat(childAbs)
+			if err != nil {
+				return err
+			}
+			if err := walk(childAbs, childRel, childLinfo); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	walk = func(absPath, relPath string, linfo os.FileInfo) error {
+		info := linfo
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			if targetInfo, ok := derefForPolicy(absPath, relPath, policy); ok {
+				info = targetInfo
+			}
+		}
+
+		// 过滤规则（exclude.c 语义：第一条命中的规则生效；排除目录剪枝）
+		if hasRules {
+			switch rules.Check(relPath, info.IsDir(), true) {
+			case -1:
+				return nil
+			}
+		}
+
+		if err := emit(absPath, relPath, info); err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return walkDir(absPath, relPath)
+		}
+		return nil
+	}
+
+	// 用 Lstat 判断源本身：符号链接源在未 deref 时是单文件条目，
+	// 而不是目录源（不能对它的目标做“目录内容”遍历）。
+	srcInfo, err := os.Lstat(srcDir)
+	if err != nil {
+		return nil, err
+	}
+
+	if srcInfo.IsDir() {
+		// 目录源：跳过顶层 "." 条目（SendFileList 会单独发送它），
+		// 直接从子项开始。根目录由 walkDir 自身登记 visited，
+		// 链接成环指回根时会被正确拦截。
+		if err := walkDir(srcDir, ""); err != nil {
+			return nil, err
+		}
+		return files, nil
+	}
+
+	// 单文件/单链接源：以 basename 作为条目名发出。deref 后若是目录，
+	// walk 会继续递归其内容（对应 `rsync -L linkdir dest` → dest/linkdir/...）。
+	if err := walk(srcDir, filepath.Base(srcDir), srcInfo); err != nil {
+		return nil, err
+	}
+	return files, nil
 }
 
 // SendFiles 执行完整的 client sender 推送流程：
@@ -1933,7 +2030,7 @@ func (s *Sender) SendFiles(srcDir string) error {
 	}
 	// 单文件源省略 "." 顶层目录（上游 main.c:768：目标是文件时 file_total 必须为 1）。
 	s.omitTopDir = !srcInfo.IsDir()
-	files, err := collectFilesToSendPolicy(srcDir, s.filterRules, s.preserveXattrs, s.preserveAcls, s.copyLinks)
+	files, err := collectFilesToSendPolicy(srcDir, s.filterRules, s.preserveXattrs, s.preserveAcls, s.linkPolicy)
 	if err != nil {
 		return fmt.Errorf("collect files: %w", err)
 	}

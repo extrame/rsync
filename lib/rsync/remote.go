@@ -135,7 +135,13 @@ func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.S
 	coordinator.SetFilterRules(r.options.FilterRules)
 	coordinator.SetDeleteExcluded(r.options.DeleteExcluded)
 	coordinator.SetPreserveHardLinks(r.options.HardLinks)
-	coordinator.SetCopyLinks(r.options.CopyLinks)
+	coordinator.SetLinkPolicy(LinkPolicy{
+		CopyLinks:       r.options.CopyLinks,
+		CopyDirLinks:    r.options.CopyDirLinks,
+		CopyUnsafeLinks: r.options.CopyUnsafeLinks,
+	}, r.options.KeepDirLinks, r.options.SafeLinks)
+	// -l/-a：远端 receiver 据此在 flist 中读取 symlink_name 字段。
+	coordinator.SetPreserveLinks(r.options.Links || r.options.Archive)
 	coordinator.SetBwLimit(r.options.BwLimit)
 	// --inplace/--append：appendMode 语义（0=off 1=append 2=append-verify），
 	// append 隐含 inplace（对齐 options.c）。
@@ -254,7 +260,12 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	proto.deleteMode = false
 	proto.SetPreserveMetadata(r.options.Perms, r.options.Owner, r.options.Group)
 	proto.SetPreserveLinks(r.options.Links || r.options.Archive)
-	proto.SetCopyLinks(r.options.CopyLinks)
+	proto.SetLinkPolicy(LinkPolicy{
+		CopyLinks:       r.options.CopyLinks,
+		CopyDirLinks:    r.options.CopyDirLinks,
+		CopyUnsafeLinks: r.options.CopyUnsafeLinks,
+	})
+	proto.SetSafeLinks(r.options.SafeLinks)
 	proto.SetChecksumChoice(r.options.ChecksumChoice)
 	proto.SetCompressChoice(r.options.CompressChoice)
 	// -H：远端 sender 据此在 flist 中发送 XMIT_HLINKED 条目（含缩写 follower）
@@ -294,6 +305,9 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	recv.SetPreserveUIDGID(r.options.Owner, r.options.Group)
 	recv.SetPreservePerms(r.options.Perms)
 	recv.SetPreserveLinks(r.options.Links || r.options.Archive)
+	// --safe-links：本地 receiver 过滤越界链接；-K：目标端目录链接保留。
+	recv.SetSafeLinks(r.options.SafeLinks)
+	recv.SetKeepDirLinks(r.options.KeepDirLinks)
 	recv.SetDelete(r.options.Delete)
 	recv.SetDeleteExcluded(r.options.DeleteExcluded)
 	recv.SetFilterRules(r.options.FilterRules)

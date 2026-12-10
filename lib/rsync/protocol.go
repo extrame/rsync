@@ -83,7 +83,14 @@ type Protocol struct {
 	preserveGID       bool
 	preserveLinks     bool
 	copyLinksOpt      bool // -L/--copy-links：push 时作为 server option 'L' 转发
-	preserveHardLinks bool
+	// link policy 家族（server_options 转发规则对齐 options.c:2640-2660）：
+	//   push（本地 sender）：'K' 发 receiver；--copy-unsafe-links/--safe-links 长参数
+	//   pull（远端 sender）：'L'/'k' 发 sender；长参数同上
+	copyDirLinksOpt    bool // -k/--copy-dirlinks
+	keepDirLinksOpt    bool // -K/--keep-dirlinks
+	safeLinksOpt       bool // --safe-links
+	copyUnsafeLinksOpt bool // --copy-unsafe-links
+	preserveHardLinks  bool
 	preserveDevs      bool // -D：设备 + 特殊文件（上游 'D' 不区分两者）
 	preserveXattrs    bool // -X：扩展属性（远端须在 flist entry 尾部收发 xattr 字段）
 	preserveAcls      bool // -A：ACL（远端须在 flist entry 尾部收发 ACL 字段）
@@ -103,6 +110,33 @@ func (p *Protocol) SetBwLimit(v string) { p.bwlimitOpt = v }
 
 // SetCopyLinks 设置 -L/--copy-links（须在 Connect 前调用）。
 func (p *Protocol) SetCopyLinks(v bool) { p.copyLinksOpt = v }
+
+// SetLinkPolicy 设置 link policy 家族的其余选项（须在 Connect 前调用）。
+func (p *Protocol) SetLinkPolicy(pol LinkPolicy) {
+	p.copyLinksOpt = pol.CopyLinks
+	p.copyDirLinksOpt = pol.CopyDirLinks
+	p.copyUnsafeLinksOpt = pol.CopyUnsafeLinks
+}
+
+// SetKeepDirLinks 设置 -K/--keep-dirlinks（须在 Connect 前调用）。
+func (p *Protocol) SetKeepDirLinks(v bool) { p.keepDirLinksOpt = v }
+
+// SetSafeLinks 设置 --safe-links（须在 Connect 前调用）。
+func (p *Protocol) SetSafeLinks(v bool) { p.safeLinksOpt = v }
+
+// linkPolicyLongArgs 生成本次传输的 link policy 长参数（--copy-unsafe-links /
+// --safe-links）。这两个选项与原版一致，无论 push/pull 都转发给对端：
+// --copy-unsafe-links 需要 sender 侧生效，--safe-links 需要 receiver 侧生效。
+func (p *Protocol) linkPolicyLongArgs() string {
+	s := ""
+	if p.copyUnsafeLinksOpt {
+		s += " --copy-unsafe-links"
+	}
+	if p.safeLinksOpt {
+		s += " --safe-links"
+	}
+	return s
+}
 
 // SetTransferMode 设置转发给远端 rsync 的 --inplace / --append 模式
 // （须在 Connect 前调用）。
@@ -293,11 +327,20 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		opts := "-rt"
 		if p.archive {
 			opts += "a"
+		} else if p.preserveLinks {
+			// 非 -a 的 -l：远端 receiver 必须知道 flist 携带 symlink_name，
+			// 否则链接条目之后的所有 entry 解析错位。
+			opts += "l"
 		}
 		// -L/--copy-links：本地 sender 已 dereference symlink，远端 receiver
 		// 需同样以 -L 运行（server_options 在 receiver 侧转发 'L'）。
 		if p.copyLinksOpt {
 			opts += "L"
+		}
+		// -K/--keep-dirlinks：receiver 侧语义（options.c:2641，am_sender 时
+		// 把 'K' 转发给远端 receiver），push 时远端正是 receiver。
+		if p.keepDirLinksOpt {
+			opts += "K"
 		}
 		// -p/-o/-g：远端 receiver 据此决定是否 chmod/chown 落盘。
 		// 必须与本地选项一致，否则远端只收数据不落盘元数据。
@@ -372,7 +415,9 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		//    "rsync --server <opts> . <path>"。若把 --server 放到末尾，远端走
 		//    旧式参数解析分支，-z 不会置位 do_compression → 服务端不发送
 		//    compress 协商列表，而客户端发了并等待读取 → 握手死锁。
-		rsyncCmd = fmt.Sprintf("rsync --server %s %s%s%s%s%s . %s", eFlag, opts, deleteArg, backupArg+choiceArg, modeArg, bwArg, remotePath)
+		// link policy 长参数（options.c:2898-2902 无条件转发）。
+		linkArg := p.linkPolicyLongArgs()
+		rsyncCmd = fmt.Sprintf("rsync --server %s %s%s%s%s%s%s . %s", eFlag, opts, deleteArg, backupArg+choiceArg, modeArg, bwArg, linkArg, remotePath)
 	} else {
 		// 本地是 receiver，远程启动 sender 模式
 		opts := "-rt"
@@ -388,6 +433,11 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		// -L 隐含不保留链接，故此时不加 'l'（即使 preserveLinks 为真）。
 		if p.copyLinksOpt {
 			opts += "L"
+		}
+		// -k/--copy-dirlinks：sender 侧语义（options.c:2657，非 am_sender
+		// 即本地是 receiver 时，把 'k' 转发给远端 sender）。
+		if p.copyDirLinksOpt {
+			opts += "k"
 		}
 		// -o/-g：远端 sender 据此发送 uid/gid 字段与 id lists，
 		// 本地 receiver 才能拿到数字 id 落盘 chown。-p 对 sender 无副作用，
@@ -437,7 +487,9 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		}
 		// --server --sender 必须在选项之前（见 push 路径注释）：放在末尾会让
 		// 远端走旧式参数解析，-z 不置位 do_compression，默认压缩协商死锁。
-		rsyncCmd = fmt.Sprintf("rsync --server --sender -e.Cv %s%s%s%s . %s", opts, choiceArg, modeArg, bwArg, remotePath)
+		// link policy 长参数（options.c:2898-2902 无条件转发）。
+		linkArg := p.linkPolicyLongArgs()
+		rsyncCmd = fmt.Sprintf("rsync --server --sender -e.Cv %s%s%s%s%s . %s", opts, choiceArg, modeArg, bwArg, linkArg, remotePath)
 	}
 	debugf("[HS_TRACE] rsyncCmd: %s\n", rsyncCmd)
 

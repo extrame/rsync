@@ -43,6 +43,15 @@ type Options struct {
 	Suffix         string
 	Links          bool
 	CopyLinks      bool
+	// -k/--copy-dirlinks：仅把“指向目录”的符号链接 dereference 成目录。
+	CopyDirLinks bool
+	// -K/--keep-dirlinks：接收端把已存在的“指向目录的符号链接”当作目录，
+	// 把内容写进其目标，而不是替换成真实目录。
+	KeepDirLinks bool
+	// --safe-links：接收端丢弃指向传输树外部的符号链接。
+	SafeLinks bool
+	// --copy-unsafe-links：把指向传输树外部的符号链接 dereference 成目标。
+	CopyUnsafeLinks bool
 	Perms          bool
 	Times          bool
 	Owner          bool
@@ -171,6 +180,10 @@ func (p *Parser) setupFlags() {
 	fs.StringVar(&p.options.Suffix, "suffix", "", "backup suffix (default ~, or empty with --backup-dir)")
 	fs.BoolVarP(&p.options.Links, "links", "l", false, "copy symlinks as symlinks")
 	fs.BoolVarP(&p.options.CopyLinks, "copy-links", "L", false, "transform symlinks into referent files/dirs")
+	fs.BoolVarP(&p.options.CopyDirLinks, "copy-dirlinks", "k", false, "transform symlink to a dir into referent dir")
+	fs.BoolVarP(&p.options.KeepDirLinks, "keep-dirlinks", "K", false, "treat symlinked dir on receiver as dir")
+	fs.BoolVar(&p.options.SafeLinks, "safe-links", false, "ignore symlinks that point outside the copied tree")
+	fs.BoolVar(&p.options.CopyUnsafeLinks, "copy-unsafe-links", false, "transform unsafe symlinks into referent files")
 	fs.BoolVarP(&p.options.Perms, "perms", "p", false, "preserve permissions")
 	fs.BoolVarP(&p.options.Times, "times", "t", false, "preserve times")
 	fs.BoolVarP(&p.options.Owner, "owner", "o", false, "preserve owner")

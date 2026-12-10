@@ -179,6 +179,11 @@ type daemonArgs struct {
 	preserveDevs      bool
 	preservePerms     bool
 	copyLinks         bool // -L：server sender 端 dereference symlink
+	// link policy 家族（命名对应本地端最终语义，见 parseDaemonServerArgs）
+	copyDirLinks    bool // -k：sender 端仅 deref 目录链接
+	keepDirLinks    bool // -K：receiver 端保留目标端目录链接
+	safeLinks       bool // --safe-links：receiver 端丢弃越界链接
+	copyUnsafeLinks bool // --copy-unsafe-links：sender 端 deref 越界链接
 }
 
 // parseDaemonServerArgs 解析 daemon 参数流。C client 会把短选项合并成
@@ -198,6 +203,10 @@ func parseDaemonServerArgs(args []string) (*daemonArgs, error) {
 			a.copyLinks = true
 		case arg == "--copy-links":
 			a.copyLinks = true
+		case arg == "--copy-unsafe-links":
+			a.copyUnsafeLinks = true
+		case arg == "--safe-links":
+			a.safeLinks = true
 		case arg == "--delete":
 			a.deleteMode = true
 		case arg == "--compress-choice=zstd":
@@ -220,6 +229,10 @@ func parseDaemonServerArgs(args []string) (*daemonArgs, error) {
 					a.preserveLinks = true
 				case 'L': // copy-links（簇中 'e' 之前的 'L'）
 					a.copyLinks = true
+				case 'k': // copy-dirlinks（sender 侧）
+					a.copyDirLinks = true
+				case 'K': // keep-dirlinks（receiver 侧）
+					a.keepDirLinks = true
 				case 'H':
 					a.preserveHardLinks = true
 				case 'D':
@@ -510,7 +523,13 @@ func (s *DaemonServer) runPull(br *bufio.Reader, bw *bufio.Writer, a *daemonArgs
 	sender.SetChecksumParams(kind, 16, compatFlags&CF_CHKSUM_SEED_FIX != 0)
 	sender.SetPreserveUID(a.preserveUID)
 	sender.SetPreserveGID(a.preserveGID)
-	sender.SetCopyLinks(a.copyLinks)
+	sender.SetLinkPolicy(LinkPolicy{
+		CopyLinks:       a.copyLinks,
+		CopyDirLinks:    a.copyDirLinks,
+		CopyUnsafeLinks: a.copyUnsafeLinks,
+	})
+	// -L 下所有链接都被 deref，不再有 symlink 条目，无需 preserveLinks；
+	// -k / --copy-unsafe-links 只解引用部分链接，其余仍是 symlink，必须保留。
 	if !a.copyLinks {
 		sender.SetPreserveLinks(a.preserveLinks)
 	}
@@ -553,6 +572,8 @@ func (s *DaemonServer) runPush(br *bufio.Reader, bw *bufio.Writer, a *daemonArgs
 	recv.SetPreserveLinks(a.preserveLinks)
 	recv.SetPreserveHardLinks(a.preserveHardLinks)
 	recv.SetPreserveDevices(a.preserveDevs)
+	recv.SetSafeLinks(a.safeLinks)
+	recv.SetKeepDirLinks(a.keepDirLinks)
 	recv.SetDelete(a.deleteMode)
 	if a.compress {
 		if a.compressZstd {

@@ -261,7 +261,7 @@ ok:
 	if err := bw.Flush(); err != nil {
 		return fmt.Errorf("flush daemon args: %w", err)
 	}
-	debugf("[DAEMON] sent %d args (proto=%d nul=%v)\n", len(args), proto, proto >= 30)
+	debugf("[DAEMON] sent %d args (proto=%d nul=%v): %q\n", len(args), proto, proto >= 30, args)
 
 	// 5. 之后 socket 进入 multiplexed 协议流：版本已在 greeting 定案，
 	//    直接从 compat_flags / negotiated strings / checksum_seed 接续。
@@ -325,10 +325,28 @@ func (p *Protocol) daemonServerArgs(t *DaemonTarget, sender bool, proto int) []s
 	// -L/--copy-links：symlink dereference 成目标。
 	// push（本地 sender）：远端 receiver 需 -L；pull（远端 sender）：
 	// --sender 进程需 -L。两种情形都要转发，且 -L 与 -l 互斥。
+	// -L 时所有链接都被 deref，不再需要 -l；否则只要 preserveLinks（-l/-a）
+	// 就必须让对端知道 flist 携带 symlink_name 字段。push 传给远端 receiver、
+	// pull 传给远端 sender，两个方向都不能少，否则链接条目会与后续条目错位。
 	if p.copyLinksOpt {
 		args = append(args, "-L")
-	} else if sender && p.preserveLinks {
+	} else if p.preserveLinks {
 		args = append(args, "-l")
+	}
+	// -K（receiver 侧）在 push 时转发给远端 receiver；-k（sender 侧）在
+	// pull 时转发给远端 sender。对齐 options.c:2641/2657 的 am_sender 分支。
+	if sender && p.keepDirLinksOpt {
+		args = append(args, "-K")
+	}
+	if !sender && p.copyDirLinksOpt {
+		args = append(args, "-k")
+	}
+	// --copy-unsafe-links / --safe-links 为长参数，双向无条件转发。
+	if p.copyUnsafeLinksOpt {
+		args = append(args, "--copy-unsafe-links")
+	}
+	if p.safeLinksOpt {
+		args = append(args, "--safe-links")
 	}
 	if p.preserveHardLinks {
 		args = append(args, "-H")

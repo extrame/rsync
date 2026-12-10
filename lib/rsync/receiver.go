@@ -58,6 +58,10 @@ type Receiver struct {
 	// -H 硬链接保留：与远端 sender 的 'H' 选项一致，决定 flist reader
 	// 是否解析 XMIT_HLINKED 条目
 	preserveHardLinks bool
+	// --safe-links：落地符号链接前忽略指向传输树外部的链接。
+	safeLinks bool
+	// -K/--keep-dirlinks：目标端目录链接保留为目录，内容写进其目标。
+	keepDirLinks bool
 	// --partial / --partial-dir：传输中断时保留已接收的部分文件
 	keepPartial bool
 	partialDir  string
@@ -357,6 +361,24 @@ func (r *Receiver) SetFilterRules(rs *filter.RuleSet) { r.filterRules = rs }
 // SetPreserveHardLinks 设置 -H（须与远端命令的 'H' 一致）。
 // FileListReader 在 PullFromRemote 创建时读取此标志。
 func (r *Receiver) SetPreserveHardLinks(v bool) { r.preserveHardLinks = v }
+
+// SetSafeLinks 设置 --safe-links：落地符号链接前用 unsafeSymlink 判断，
+// 指向传输树外部的链接被忽略（对齐 generator.c:1558）。
+func (r *Receiver) SetSafeLinks(v bool) { r.safeLinks = v }
+
+// SetKeepDirLinks 设置 -K/--keep-dirlinks：目标端已存在“指向目录的符号链接”、
+// 且源条目是目录时，保留该链接并把内容写进其目标，而不是替换成真实目录。
+func (r *Receiver) SetKeepDirLinks(v bool) { r.keepDirLinks = v }
+
+// symlinkAllowed 判断一条符号链接是否应被落地。未启用 --safe-links 时恒为 true；
+// 启用时用 unsafeSymlink 检查目标是否逃出传输树，逃出则丢弃（对齐
+// generator.c:1558）。linkName 是链接目标，entryName 是链接相对传输根的路径。
+func (r *Receiver) symlinkAllowed(linkName, entryName string) bool {
+	if !r.safeLinks {
+		return true
+	}
+	return !unsafeSymlink(linkName, entryName)
+}
 
 // SetPreserveDevices 设置 -D（设备 + 特殊文件）。须与远端命令的 'D' 一致。
 func (r *Receiver) SetPreserveDevices(v bool) { r.preserveDevs = v }
@@ -785,9 +807,23 @@ func (r *Receiver) ReceiveFiles() error {
 	}
 
 	for i, file := range files {
-		// 跳过目录（C sender 会发送 "." 作为第一个条目）
+		// 目录：本实现不在此处落盘元数据（由子项 MkdirAll 隐含创建），
+		// 但需要处理 -K/--keep-dirlinks：目标端若是指向目录的符号链接，
+		// 启用 -K 时保留，否则删除链接并创建真实目录。顶层 "." 不处理。
 		if file.Mode&0xF000 == 0x4000 { // S_IFDIR
-			fmt.Printf("skip directory: %s\n", file.Name)
+			if file.Name != "." {
+				dirPath := filepath.Join(r.outputDir, file.Name)
+				if fi, statErr := os.Lstat(dirPath); statErr == nil && fi.Mode()&os.ModeSymlink != 0 {
+					if ti, e := os.Stat(dirPath); e != nil || !ti.IsDir() || !r.keepDirLinks {
+						if err := os.Remove(dirPath); err != nil {
+							return fmt.Errorf("replace dirlink %s: %w", file.Name, err)
+						}
+					}
+				}
+				if err := os.MkdirAll(dirPath, 0755); err != nil {
+					return fmt.Errorf("mkdir %s: %w", file.Name, err)
+				}
+			}
 			continue
 		}
 
@@ -799,6 +835,15 @@ func (r *Receiver) ReceiveFiles() error {
 				// 对齐原版：未启用 -l/-a 时不落地符号链接（file list 中
 				// 也没有链接目标字段）；仍回 NDX echo 保持流一致。
 				debugf("[RECV] skipping non-regular file %s\n", file.Name)
+				if err := r.sendNonTransferRequest(i, file.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW); err != nil {
+					return err
+				}
+				continue
+			}
+			// --safe-links：链接指向传输树外部时直接丢弃，不落地。
+			// 对齐 generator.c:1558 的 safe_symlinks 分支（itemize 后 cleanup）。
+			if !r.symlinkAllowed(file.LinkTarget, file.Name) {
+				debugf("[RECV] ignoring unsafe symlink %s -> %s\n", file.Name, file.LinkTarget)
 				if err := r.sendNonTransferRequest(i, file.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW); err != nil {
 					return err
 				}
@@ -1109,11 +1154,26 @@ func (r *Receiver) PullFromRemote() error {
 		switch {
 		case entry.IsDir:
 			dirPath := filepath.Join(r.outputDir, entry.Name)
-			_, statErr := os.Lstat(dirPath)
+			destInfo, statErr := os.Lstat(dirPath)
 			isNew := statErr != nil
+			// -K/--keep-dirlinks：目标端是“指向目录的符号链接”且源是目录时，
+			// 保留该链接（内容写进其目标），不替换成真实目录。
+			// 未启用 -K 时对齐原版：删除该链接并创建真实目录。
+			// 顶层 "." 永不删除，避免误删目标根。
+			keepLink := false
+			if statErr == nil && destInfo.Mode()&os.ModeSymlink != 0 && entry.Name != "." {
+				if ti, e := os.Stat(dirPath); e == nil && ti.IsDir() && r.keepDirLinks {
+					keepLink = true
+				} else if err := os.Remove(dirPath); err != nil {
+					return fmt.Errorf("replace dirlink %s: %w", entry.Name, err)
+				}
+			}
 			// 目录权限延后应用：先用属主可写模式创建，避免只读 mode 阻断子项写入。
-			if err := os.MkdirAll(dirPath, 0700); err != nil {
-				return fmt.Errorf("mkdir %s: %w", entry.Name, err)
+			// keepLink 时目录已由链接目标提供，无需（也不应）创建。
+			if !keepLink {
+				if err := os.MkdirAll(dirPath, 0700); err != nil {
+					return fmt.Errorf("mkdir %s: %w", entry.Name, err)
+				}
 			}
 			ctimeErr := os.Chtimes(dirPath, time.Unix(entry.ModTime, 0), time.Unix(entry.ModTime, 0))
 			if ctimeErr != nil {
@@ -1165,6 +1225,17 @@ func (r *Receiver) PullFromRemote() error {
 				destInfo.Mode()&os.ModeSymlink != 0 &&
 				destInfo.ModTime().After(time.Unix(entry.ModTime, 0)) {
 				fmt.Printf("%s is newer\n", entry.Name)
+				continue
+			}
+			// --safe-links：链接指向传输树外部时丢弃，但仍按 isNew 回
+			// NDX echo 保持响应流与 sender 的 itemize 序列一致。
+			if !r.symlinkAllowed(entry.LinkName, entry.Name) {
+				debugf("[PULL] ignoring unsafe symlink %s -> %s\n", entry.Name, entry.LinkName)
+				if isNew {
+					if err := r.sendNonTransferRequest(i, entry.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW); err != nil {
+						return err
+					}
+				}
 				continue
 			}
 			os.Remove(linkPath) // 已存在则先删除

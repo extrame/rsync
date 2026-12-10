@@ -6,15 +6,23 @@ All notable changes to this project are documented here. Versioning follows [Sem
 
 ### Added
 
-- **`-L` / `--copy-links` (first link-policy option)**: symlinks whose referent is a regular file are dereferenced into the target's content and metadata instead of being transferred as links. Sender-side file-list expansion (`collectFilesToSendPolicy`, C `link_stat` uses `x_stat` under `copy_links`), `L` forwarded as a server option in both SSH and daemon sessions (push receiver / pull sender), `-L` short flag bound in the CLI. Broken links stay as symlinks, matching upstream. Verified against rsync 3.2.7 daemon in both push and pull (local content byte-identical to native rsync). Symlink-to-directory dereference and the rest of the link/dest family (`-k`, `-K`, `--safe-links`, `--copy-unsafe-links`, `--link-dest`, `--copy-dest`, `--compare-dest`) remain pending.
+- **`-L` / `--copy-links` (link-policy family, part 1)**: symlinks are dereferenced into their referent (regular file *or* directory). The sender-side collector was rewritten as a custom recursive walker (`collectFilesToSendPolicy` + `derefForPolicy`) because `filepath.Walk` never descends into symlinked directories; cycle protection tracks the *ancestor chain* `(dev,ino)` (not a global visited set, so the same real dir may legitimately appear under several link names, matching rsync). Broken links stay symlinks. `L` is forwarded as a server option in both SSH and daemon sessions (push receiver / pull sender).
+- **`-k` / `--copy-dirlinks`**: only symlinks whose referent is a directory are dereferenced; file links stay links. Sender-side, forwarded as `k` to the remote sender on pull.
+- **`-K` / `--keep-dirlinks`**: receiver-side. When the destination already holds a symlink-to-directory and the source entry is a directory, the link is kept and the contents are written through it instead of replacing it with a real directory. Without `-K` the link is replaced (upstream behaviour). Forwarded as `K` to the remote receiver on push.
+- **`--safe-links`**: receiver-side filter — a symlink whose target escapes the transfer tree is ignored (`unsafeSymlink`, a faithful port of `util1.c:unsafe_symlink`, incl. the "no `/../` except leading" and trailing `/..` rules). Applied on both the push receiver and the local pull receiver; forwarded as the long option in both directions.
+- **`--copy-unsafe-links`**: sender-side — escaping symlinks are dereferenced to their referent instead of being sent as links. Forwarded as the long option in both directions.
+
+  Verified end-to-end against a local rsync 3.4.3 daemon in **both directions** (28/28 assertions): `-L`/`-k`/`-K`/`--safe-links`/`--copy-unsafe-links`, push and pull; `--safe-links` push is additionally compared item-by-item with native rsync (daemon munges link targets, so native also drops them all — gosync matches exactly).
 
 ### Fixed
 
+- **`-l` was not forwarded to a daemon peer** (`daemon.go` / `coordinator.go`): the daemon argument builder expands `-a` into individual short flags but never emitted `l`, and the push path never populated `protocol.preserveLinks` at all. A daemon push or pull that carried symlinks therefore sent a file list without `symlink_name` while the other side parsed it as if present — the entry stream desynchronised and the transfer either silently skipped most files or hung reading the list. Both directions now emit `-l` whenever links are preserved (and never when `-L` already dereferenced everything). Found while validating `-k` (push) and `pull -k`.
 - **Remote errors were silently dropped** (`multiplex.go`): `MSG_ERROR` / `MSG_ERROR_XFER` / `MSG_WARNING` frames from the peer were only `debugf`'d and discarded, so a push where the server could not write (permission denied, `mkstemp` failure) reported `rc=0` with "Files copied: N" while nothing landed. Errors are now accumulated, echoed to stderr (C `rwrite(FERROR,...)` semantics), and turned into a non-zero exit at transfer completion. Also corrected the `MSG_*` constants to the real `enum msgcode` values from `rsync.h` (they were previously unused in logic). Verified: a forced permission-failure push now prints the real errors and exits 1; normal transfers unaffected.
 
 ### Tests
 
 - `TestMultiplexedReaderCollectsServerErrors` / `TestMultiplexedReaderNoServerErrorsOnInfoOnly` (mplex error accumulation), `TestCollectFilesCopyLinksDereference` (dereference + broken-link retention).
+- `TestUnsafeSymlink` (absolute / `/../` / trailing `/..` / depth-margin cases), `TestCollectCopyLinksDir` (`-L` recurses into a linked dir), `TestCollectCopyDirLinks` (`-k` derefs only dirlinks), `TestCollectCopyUnsafeLinks` (only escaping links deref'd), `TestCollectDirlinkCycle` (ancestor-cycle guard terminates), `TestReceiverSymlinkAllowed` (`--safe-links` decision), `TestLinkPolicyFlags` (CLI binding).
 - `go test ./...` green; SSH e2e 112/112.
 
 ## [0.10.0] - 2026-12-10
