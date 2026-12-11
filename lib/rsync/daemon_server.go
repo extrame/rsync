@@ -186,6 +186,16 @@ type daemonArgs struct {
 	copyUnsafeLinks bool // --copy-unsafe-links：sender 端 deref 越界链接
 	// 增量备份基准（--link-dest/--copy-dest/--compare-dest），receiver 侧。
 	destBasis DestBasis
+	// --max-size / --min-size：client 转发的字节数（纯整数）。
+	sizeFilter SizeFilter
+	// --modify-window：mtime 比较容差（秒）。
+	modifyWindow int64
+	// delete 时机家族与 --delay-updates。
+	deleteTiming DeleteTiming
+	delayUpdates bool
+	// timeout：client 转发的 --timeout（秒），0 = 未设置。
+	// 对齐 C 端：daemon 进程解析 client 参数后同样把 io_timeout 套到本端 socket。
+	timeout int
 }
 
 // parseDaemonServerArgs 解析 daemon 参数流。C client 会把短选项合并成
@@ -193,7 +203,8 @@ type daemonArgs struct {
 // client_info 能力串（compat.c:client_info，前导 '.' 要去掉）。
 // 位置参数依次为 "." 与 "module/path"。
 func parseDaemonServerArgs(args []string) (*daemonArgs, error) {
-	a := &daemonArgs{}
+	// sizeFilter 必须初始化为"未设置"：零值 {0,0} 会过滤掉所有非空文件。
+	a := &daemonArgs{sizeFilter: NoSizeFilter()}
 	rest := make([]string, 0, 2)
 	for _, arg := range args {
 		switch {
@@ -218,8 +229,37 @@ func parseDaemonServerArgs(args []string) (*daemonArgs, error) {
 		case strings.HasPrefix(arg, "--compare-dest="):
 			a.destBasis.Entries = append(a.destBasis.Entries, DestBasisEntry{
 				Kind: DestBasisCompare, Dir: strings.TrimPrefix(arg, "--compare-dest=")})
+		case strings.HasPrefix(arg, "--max-size="):
+			v, _ := strconv.ParseInt(strings.TrimPrefix(arg, "--max-size="), 10, 64)
+			a.sizeFilter.Max = v
+		case strings.HasPrefix(arg, "--min-size="):
+			v, _ := strconv.ParseInt(strings.TrimPrefix(arg, "--min-size="), 10, 64)
+			a.sizeFilter.Min = v
+		case strings.HasPrefix(arg, "--modify-window="):
+			v, _ := strconv.ParseInt(strings.TrimPrefix(arg, "--modify-window="), 10, 64)
+			a.modifyWindow = v
+		case strings.HasPrefix(arg, "-@"):
+			v, _ := strconv.ParseInt(strings.TrimPrefix(arg, "-@"), 10, 64)
+			a.modifyWindow = v
 		case arg == "--delete":
 			a.deleteMode = true
+		case arg == "--delete-before":
+			a.deleteMode = true
+			a.deleteTiming = DeleteTimingBefore
+		case arg == "--delete-during" || arg == "--del":
+			a.deleteMode = true
+			a.deleteTiming = DeleteTimingDuring
+		case arg == "--delete-delay":
+			a.deleteMode = true
+			a.deleteTiming = DeleteTimingDelay
+		case arg == "--delete-after":
+			a.deleteMode = true
+			a.deleteTiming = DeleteTimingAfter
+		case arg == "--delay-updates":
+			a.delayUpdates = true
+		case strings.HasPrefix(arg, "--timeout="):
+			v, _ := strconv.Atoi(strings.TrimPrefix(arg, "--timeout="))
+			a.timeout = v
 		case arg == "--compress-choice=zstd":
 			a.compress = true
 			a.compressZstd = true
@@ -280,8 +320,11 @@ func parseRest(a *daemonArgs, rest []string) (*daemonArgs, error) {
 
 // ServeConn 处理一条 daemon 连接（greeting → module → auth → args → 传输）。
 func (s *DaemonServer) ServeConn(conn net.Conn) error {
-	br := bufio.NewReader(conn)
-	bw := bufio.NewWriter(conn)
+	// 包装层先以"未启用"状态套上，等解析出 client 的 --timeout 后再激活；
+	// 这样既能覆盖后续的 mux 传输，又不影响握手阶段的既有行为。
+	ic := newIdleConn(conn, 0)
+	br := bufio.NewReader(ic)
+	bw := bufio.NewWriter(ic)
 
 	// 1. greeting：先发自己的（对齐 output_daemon_greeting），再读 client 的。
 	fmt.Fprintf(bw, "@RSYNCD: %d.0 md5 md4\n", s.ourProto)
@@ -380,6 +423,13 @@ func (s *DaemonServer) ServeConn(conn net.Conn) error {
 	debugf("[DSRV] args=%d clientPull=%v module=%s sub=%q delete=%v compress=%v info=%q\n",
 		len(args), a.clientPull, module.Name, a.subPath, a.deleteMode, a.compress, a.clientInfo)
 
+	// client 转发来的 --timeout：从此刻起对本端 socket 生效（对齐 C 端
+	// io_timeout 为全局量，daemon 进程同样受它约束）。
+	if a.timeout > 0 {
+		ic.setTimeout(a.timeout)
+		debugf("[DSRV] io timeout = %ds\n", a.timeout)
+	}
+
 	// module 内子路径（防穿越）
 	root := module.Path
 	if a.subPath != "" {
@@ -449,6 +499,9 @@ func (s *DaemonServer) ServeConn(conn net.Conn) error {
 		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
 			_ = bw.Flush()
 			_ = cw.CloseWrite()
+			// 尾部 drain 用固定 3s 期限：先关掉 --timeout 包装层，
+			// 否则它会在每次 Read 前重设 deadline，把 3s 覆盖成 timeout。
+			ic.setTimeout(0)
 			// 半关闭后等对端读完并主动关闭（读到 EOF），而不是定时强关：
 			// client 在收到 FIN 前还在读尾部数据，过早 Close 会发 RST，
 			// 表现为 "connection reset by peer" / code 12。
@@ -546,6 +599,7 @@ func (s *DaemonServer) runPull(br *bufio.Reader, bw *bufio.Writer, a *daemonArgs
 	}
 	sender.SetPreserveHardLinks(a.preserveHardLinks)
 	sender.SetPreserveDevices(a.preserveDevs)
+	sender.SetSizeFilter(a.sizeFilter)
 	sender.SetArchive(true)
 	if a.compress {
 		if a.compressZstd {
@@ -585,8 +639,15 @@ func (s *DaemonServer) runPush(br *bufio.Reader, bw *bufio.Writer, a *daemonArgs
 	recv.SetPreserveDevices(a.preserveDevs)
 	recv.SetSafeLinks(a.safeLinks)
 	recv.SetKeepDirLinks(a.keepDirLinks)
+	a.destBasis.ModifyWindow = a.modifyWindow
 	recv.SetDestBasis(a.destBasis)
+	recv.SetModifyWindow(a.modifyWindow)
+	// --max-size / --min-size：push 时 generator 在本端（receiver），
+	// 由这里决定跳过哪些文件（对齐 C 端 server 侧 generator 的行为）。
+	recv.SetSizeFilter(a.sizeFilter)
 	recv.SetDelete(a.deleteMode)
+	recv.SetDeleteTiming(a.deleteTiming)
+	recv.SetDelayUpdates(a.delayUpdates)
 	if a.compress {
 		if a.compressZstd {
 			recv.SetCompressCodec("zstd")

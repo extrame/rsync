@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/extrame/rsync/lib/filter"
@@ -82,7 +85,19 @@ type RsyncOptions struct {
 	CopyUnsafeLinks bool
 	// DestBasis 是 --link-dest / --copy-dest / --compare-dest 的基准目录集合：
 	// 目标端命中一致文件时硬链接 / 复制 / 跳过，而不是重新传输。
-	DestBasis   DestBasis
+	DestBasis DestBasis
+	// SizeFilter --max-size / --min-size：按文件大小跳过条目（对齐 generator.c）。
+	SizeFilter SizeFilter
+	// ModifyWindow --modify-window：mtime 比较容差（秒），默认 0。
+	ModifyWindow int64
+	// FilesFrom --files-from：按文件列表选择传输项（含隐含父目录）。
+	FilesFrom FilesFrom
+	// DeleteTiming / DelayUpdates：delete 时机家族与 --delay-updates。
+	DeleteTiming DeleteTiming
+	DelayUpdates bool
+	// Timeout --timeout：I/O 空闲超时（秒），0 = 不启用。
+	// 触发后以 ErrIOTimeout 结束本次传输（对齐 C 端 RERR_TIMEOUT=30）。
+	Timeout     int
 	Perms       bool
 	Owner       bool
 	Group       bool
@@ -114,6 +129,11 @@ type SyncStats struct {
 }
 
 func NewRsync(opts *RsyncOptions) *Rsync {
+	// SizeFilter 零值 {0,0} 表示"只允许空文件"，与"未设置"不同；
+	// 库调用方很可能不填这个字段，这里把零值归一化为未设置。
+	if opts != nil && opts.SizeFilter == (SizeFilter{}) {
+		opts.SizeFilter = NoSizeFilter()
+	}
 	return &Rsync{
 		options: opts,
 		stats:   &SyncStats{},
@@ -209,12 +229,42 @@ func (r *Rsync) syncLocal(source, dest string) error {
 		return nil
 	}
 
+	// --delete（本地路径）：计算实际会传输的名字集合（应用 files-from /
+	// max-min-size 过滤），据此删除目标端多余条目。delete-before 在传输前，
+	// delete-after 在传输后；其余 timing 结果等价，按 before 处理。
+	var deleteKeep map[string]bool
+	deleteEnabled := r.options.Delete && r.options.Recursive
+	if deleteEnabled {
+		deleteKeep = make(map[string]bool, len(fl.Entries))
+		for _, e := range fl.Entries {
+			name := filepath.ToSlash(e.Name)
+			if r.options.FilesFrom.Enabled() && name != "." && !r.options.FilesFrom.Allow[name] {
+				continue
+			}
+			if e.FileType == flist.FileTypeRegular && !r.options.SizeFilter.Allows(e.Size) {
+				continue
+			}
+			deleteKeep[name] = true
+		}
+		if r.options.DeleteTiming != DeleteTimingAfter {
+			if err := localDeleteExtraneous(dest, deleteKeep); err != nil {
+				return err
+			}
+		}
+	}
+
 	if r.options.Recursive {
 		if err := r.syncDirectory(source, dest, fl); err != nil {
 			return err
 		}
 	} else {
 		if err := r.syncFile(source, dest); err != nil {
+			return err
+		}
+	}
+
+	if deleteEnabled && r.options.DeleteTiming == DeleteTimingAfter {
+		if err := localDeleteExtraneous(dest, deleteKeep); err != nil {
 			return err
 		}
 	}
@@ -227,6 +277,12 @@ func (r *Rsync) syncLocal(source, dest string) error {
 
 func (r *Rsync) syncDirectory(source, dest string, fl *flist.FileList) error {
 	for _, entry := range fl.Entries {
+		// --files-from：只处理列表中的条目（及其隐含父目录）。
+		if r.options.FilesFrom.Enabled() {
+			if entry.Name != "." && !r.options.FilesFrom.Allow[filepath.ToSlash(entry.Name)] {
+				continue
+			}
+		}
 		srcPath := filepath.Join(source, entry.Name)
 		dstPath := filepath.Join(dest, entry.Name)
 
@@ -249,6 +305,11 @@ func (r *Rsync) syncDirectory(source, dest string, fl *flist.FileList) error {
 			}
 
 		case flist.FileTypeRegular:
+			// --max-size / --min-size：跳过过大/过小的普通文件。
+			if !r.options.SizeFilter.Allows(entry.Size) {
+				r.stats.FilesSkipped++
+				continue
+			}
 			// --link-dest / --copy-dest / --compare-dest：基准中已有一致文件时
 			// 硬链接 / 复制 / 跳过，而不是重新复制。
 			if !r.options.DestBasis.Empty() {
@@ -414,4 +475,50 @@ func (r *Rsync) printStats() {
 	if r.stats.Errors > 0 {
 		fmt.Printf("  Errors: %d\n", r.stats.Errors)
 	}
+}
+
+// localDeleteExtraneous 删除 dest 下存在、但 keep 集合中名字不在的条目
+// （对应 C 版 delete_in_dir）。按深度递减删除，保证先删子项再删目录。
+// keep 的名字是相对传输根的 Unix 风格路径；传输根 "." 永不删除。
+func localDeleteExtraneous(dest string, keep map[string]bool) error {
+	root := filepath.Clean(dest)
+	type item struct {
+		rel string
+		abs string
+		dir bool
+	}
+	var items []item
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if rel == "." {
+			return nil
+		}
+		items = append(items, item{rel: rel, abs: path, dir: d.IsDir()})
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("scan dest for delete: %w", err)
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return strings.Count(items[i].rel, "/") > strings.Count(items[j].rel, "/")
+	})
+	for _, it := range items {
+		if keep[it.rel] {
+			continue
+		}
+		if err := os.RemoveAll(it.abs); err != nil {
+			return fmt.Errorf("delete %s: %w", it.rel, err)
+		}
+	}
+	return nil
 }

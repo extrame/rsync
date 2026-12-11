@@ -31,6 +31,8 @@ type DestBasisEntry struct {
 // --link-dest，按出现顺序取第一个命中项。
 type DestBasis struct {
 	Entries []DestBasisEntry
+	// ModifyWindow --modify-window：命中时的 mtime 容差（秒），0 为精确。
+	ModifyWindow int64
 }
 
 // Empty 表示没有配置任何基准目录。
@@ -48,7 +50,7 @@ func (e DestBasisEntry) resolveDir(destRoot string) string {
 // basisMatches 判断基准文件是否与源条目一致。默认走 rsync 的 quick check：
 // 普通文件、大小相同、mtime 相同（秒级）。srcPath 非空且 checksum 为真时
 // 改为内容比较（仅本地源可用）。
-func basisMatches(basisPath string, size, mtime int64, srcPath string, checksum bool) bool {
+func basisMatches(basisPath string, size, mtime int64, srcPath string, checksum bool, modifyWindow int64) bool {
 	fi, err := os.Lstat(basisPath)
 	if err != nil || !fi.Mode().IsRegular() {
 		return false
@@ -59,7 +61,7 @@ func basisMatches(basisPath string, size, mtime int64, srcPath string, checksum 
 	if checksum && srcPath != "" {
 		return filesEqual(srcPath, basisPath)
 	}
-	return fi.ModTime().Unix() == mtime
+	return sameTime(fi.ModTime().Unix(), mtime, modifyWindow)
 }
 
 // filesEqual 逐字节比较两个文件。
@@ -124,7 +126,7 @@ func (d DestBasis) TryBasis(destRoot, rel, dst string, size, mtime int64, srcPat
 	for _, e := range d.Entries {
 		dir := e.resolveDir(destRoot)
 		basisPath := filepath.Join(dir, filepath.FromSlash(rel))
-		if !basisMatches(basisPath, size, mtime, srcPath, checksum) {
+		if !basisMatches(basisPath, size, mtime, srcPath, checksum, d.ModifyWindow) {
 			continue
 		}
 		switch e.Kind {

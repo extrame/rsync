@@ -58,6 +58,17 @@ type SyncCoordinator struct {
 	// 过滤规则集与 --delete-excluded（push 本地过滤 + wire 发送）
 	filterRules    *filter.RuleSet
 	deleteExcluded bool
+	// --max-size / --min-size：本地收集后按大小剔除普通文件
+	sizeFilter SizeFilter
+	// --modify-window：mtime 比较容差（秒）
+	modifyWindow int64
+	// --files-from：本地收集后按白名单筛选
+	filesFrom FilesFrom
+	// delete 时机家族与 --delay-updates
+	deleteTiming DeleteTiming
+	delayUpdates bool
+	// --timeout：I/O 空闲超时（秒），0 = 不启用
+	timeout int
 	// --bwlimit：输出限速（rsync 语义）。空串/0 表示不限速。
 	bwlimit string
 	// --inplace / --append（appendMode: 0/1/2），push 时传给远端命令与 sender。
@@ -82,6 +93,25 @@ func (sc *SyncCoordinator) SetTransferMode(inplace bool, appendMode int) {
 
 // SetFilterRules 注入过滤规则集（转发给 Sender）。
 func (sc *SyncCoordinator) SetFilterRules(rs *filter.RuleSet) { sc.filterRules = rs }
+
+// SetSizeFilter 注入 --max-size / --min-size（本地收集后过滤）。
+func (sc *SyncCoordinator) SetSizeFilter(f SizeFilter) { sc.sizeFilter = f }
+
+// SetModifyWindow 注入 --modify-window（须在 Connect 前调用）。
+func (sc *SyncCoordinator) SetModifyWindow(v int64) { sc.modifyWindow = v }
+
+// SetFilesFrom 注入 --files-from 白名单（须在 Connect 前调用）。
+func (sc *SyncCoordinator) SetFilesFrom(f FilesFrom) { sc.filesFrom = f }
+
+// SetDeleteTiming 注入 delete 时机家族（须在 Connect 前调用）。
+func (sc *SyncCoordinator) SetDeleteTiming(t DeleteTiming) { sc.deleteTiming = t }
+
+// SetDelayUpdates 注入 --delay-updates（须在 Connect 前调用）。
+func (sc *SyncCoordinator) SetDelayUpdates(v bool) { sc.delayUpdates = v }
+
+// SetTimeout 设置 --timeout（秒）——本地对传输连接强制 I/O 空闲超时，
+// 并作为 server option 转发给远端 rsync。
+func (sc *SyncCoordinator) SetTimeout(secs int) { sc.timeout = secs }
 
 // SetDeleteExcluded 设置 --delete-excluded（转发给 Sender）。
 func (sc *SyncCoordinator) SetDeleteExcluded(v bool) { sc.deleteExcluded = v }
@@ -110,6 +140,11 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 	sc.protocol.SetSafeLinks(sc.safeLinks)
 	sc.protocol.SetPreserveLinks(sc.preserveLinks)
 	sc.protocol.SetDestBasis(sc.destBasis)
+	sc.protocol.SetSizeFilter(sc.sizeFilter)
+	sc.protocol.SetModifyWindow(sc.modifyWindow)
+	sc.protocol.SetDeleteTiming(sc.deleteTiming)
+	sc.protocol.SetDelayUpdates(sc.delayUpdates)
+	sc.protocol.SetTimeout(sc.timeout)
 	sc.protocol.SetPreserveDevices(sc.preserveDevs)
 	sc.protocol.SetPreserveXattrs(sc.preserveXattrs)
 	sc.protocol.SetPreserveAcls(sc.preserveAcls)
@@ -149,6 +184,8 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 		sc.sender.deleteMode = sc.deleteMode
 		sc.sender.SetArchive(sc.archive)
 		sc.sender.SetFilterRules(sc.filterRules)
+		sc.sender.SetSizeFilter(sc.sizeFilter)
+		sc.sender.SetFilesFrom(sc.filesFrom)
 		sc.sender.SetDeleteExcluded(sc.deleteExcluded)
 		sc.sender.SetPreserveHardLinks(sc.preserveHardLinks)
 		sc.sender.SetLinkPolicy(LinkPolicy{
@@ -248,6 +285,10 @@ func (sc *SyncCoordinator) SendLocalFileList(localPath string) error {
 	files, err := sc.collectFilesToSend(localPath)
 	if err != nil {
 		return err
+	}
+	files = filterFilesBySize(files, sc.sizeFilter)
+	if sc.filesFrom.Enabled() {
+		files = filterEntriesByFilesFrom(files, sc.filesFrom.Allow)
 	}
 
 	sc.stats.FilesScanned = len(files)

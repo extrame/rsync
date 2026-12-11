@@ -22,6 +22,13 @@ type Options struct {
 	UpdateLinks  bool
 	PlacementLog string
 	Delete       bool
+	// delete-timing：--delete-before/during/delay/after（互斥；0=未指定=默认）
+	DeleteBefore bool
+	DeleteDuring bool
+	DeleteDelay  bool
+	DeleteAfter  bool
+	// --delay-updates：更新先落临时目录，传输结束后统一替换。
+	DelayUpdates bool
 	DryRun       bool
 	Compress     bool
 	// --checksum-choice / --compress-choice 显式算法选择。
@@ -71,6 +78,8 @@ type Options struct {
 	IgnoreExisting bool
 	MaxSize        string
 	MinSize        string
+	// ModifyWindow --modify-window/-@：mtime 比较容差（秒）；0 为精确比较。
+	ModifyWindow   int
 	BwLimit        string
 	Timeout        int
 	Stats          bool
@@ -168,6 +177,11 @@ func (p *Parser) setupFlags() {
 	// 文件名的普通文件清单（每行一个相对路径），供监控进程做后处理。
 	fs.StringVar(&p.options.PlacementLog, "placement-log", "", "log files that reached their final destination name to FILE")
 	fs.BoolVar(&p.options.Delete, "delete", false, "delete extraneous files")
+	fs.BoolVar(&p.options.DeleteBefore, "delete-before", false, "delete before transfer")
+	fs.BoolVar(&p.options.DeleteDuring, "delete-during", false, "delete during transfer")
+	fs.BoolVar(&p.options.DeleteDelay, "delete-delay", false, "delete after transfer, during it")
+	fs.BoolVar(&p.options.DeleteAfter, "delete-after", false, "delete after transfer")
+	fs.BoolVar(&p.options.DelayUpdates, "delay-updates", false, "put all updated files into place at end")
 	fs.BoolVar(&p.options.DeleteExcluded, "delete-excluded", false, "also delete excluded files on the receiving side")
 	fs.BoolVarP(&p.options.HardLinks, "hard-links", "H", false, "preserve hard links")
 	fs.BoolVarP(&p.options.Compress, "compress", "z", false, "compress data")
@@ -207,6 +221,7 @@ func (p *Parser) setupFlags() {
 	fs.BoolVar(&p.options.IgnoreExisting, "ignore-existing", false, "skip existing files")
 	fs.StringVar(&p.options.MaxSize, "max-size", "", "max file size")
 	fs.StringVar(&p.options.MinSize, "min-size", "", "min file size")
+	fs.IntVarP(&p.options.ModifyWindow, "modify-window", "@", 0, "mtime comparison window in seconds")
 	fs.StringVar(&p.options.BwLimit, "bwlimit", "", "bandwidth limit")
 	fs.IntVar(&p.options.Timeout, "timeout", 0, "I/O timeout")
 	fs.BoolVar(&p.options.Stats, "stats", false, "show stats")
@@ -351,6 +366,21 @@ func BuildArgv(options *Options, source []string, dest string) []string {
 	if options.Delete {
 		argv = append(argv, "--delete")
 	}
+	if options.DeleteBefore {
+		argv = append(argv, "--delete-before")
+	}
+	if options.DeleteDuring {
+		argv = append(argv, "--delete-during")
+	}
+	if options.DeleteDelay {
+		argv = append(argv, "--delete-delay")
+	}
+	if options.DeleteAfter {
+		argv = append(argv, "--delete-after")
+	}
+	if options.DelayUpdates {
+		argv = append(argv, "--delay-updates")
+	}
 	if options.Partial {
 		argv = append(argv, "--partial")
 	}
@@ -389,6 +419,9 @@ func BuildArgv(options *Options, source []string, dest string) []string {
 	}
 	if options.MinSize != "" {
 		argv = append(argv, "--min-size="+options.MinSize)
+	}
+	if options.ModifyWindow != 0 {
+		argv = append(argv, fmt.Sprintf("--modify-window=%d", options.ModifyWindow))
 	}
 	if options.BwLimit != "" {
 		argv = append(argv, "--bwlimit="+options.BwLimit)

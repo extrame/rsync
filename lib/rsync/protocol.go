@@ -93,7 +93,21 @@ type Protocol struct {
 	preserveHardLinks  bool
 	// destBasisOpt 是 push 时转发给远端 receiver 的增量备份基准目录
 	// （--link-dest / --copy-dest / --compare-dest）。
-	destBasisOpt   DestBasis
+	destBasisOpt DestBasis
+	// sizeFilterOpt --max-size / --min-size：双向作为 server option 转发
+	// （options.c:2831-2834），远端 generator 据此跳过过大/过小文件。
+	sizeFilterOpt SizeFilter
+	// modifyWindowOpt --modify-window：push 时转发给远端 receiver/generator。
+	modifyWindowOpt int64
+	// delete 时机家族与 --delay-updates（push 时转发给远端 receiver）。
+	deleteTimingOpt DeleteTiming
+	delayUpdatesOpt bool
+	// timeoutOpt --timeout：I/O 空闲超时（秒），0 = 未设置。
+	// 客户侧本地强制（--timeout 的实质作用），同时作为 server option 转发
+	// （options.c:2792），让远端 C rsync 也启用同一阈值。
+	timeoutOpt int
+	// idleGuard 是 ssh 通道上的空闲看门狗；daemon 走 idleConn，不需要它。
+	idleGuard      *sshIdleGuard
 	preserveDevs   bool // -D：设备 + 特殊文件（上游 'D' 不区分两者）
 	preserveXattrs bool // -X：扩展属性（远端须在 flist entry 尾部收发 xattr 字段）
 	preserveAcls   bool // -A：ACL（远端须在 flist entry 尾部收发 ACL 字段）
@@ -127,6 +141,62 @@ func (p *Protocol) SetKeepDirLinks(v bool) { p.keepDirLinksOpt = v }
 // SetDestBasis 设置增量备份基准（--link-dest/--copy-dest/--compare-dest），
 // push 时作为 server option 转发给远端 receiver（须在 Connect 前调用）。
 func (p *Protocol) SetDestBasis(b DestBasis) { p.destBasisOpt = b }
+
+// SetSizeFilter 设置 --max-size / --min-size，双向转发给远端 generator。
+func (p *Protocol) SetSizeFilter(f SizeFilter) { p.sizeFilterOpt = f }
+
+// SetModifyWindow 设置 --modify-window（mtime 容差），push 时转发给远端 receiver。
+func (p *Protocol) SetModifyWindow(v int64) { p.modifyWindowOpt = v }
+
+// SetDeleteTiming 设置 delete 时机家族，push 时转发给远端 receiver。
+func (p *Protocol) SetDeleteTiming(t DeleteTiming) { p.deleteTimingOpt = t }
+
+// SetDelayUpdates 设置 --delay-updates，push 时转发给远端 receiver。
+func (p *Protocol) SetDelayUpdates(v bool) { p.delayUpdatesOpt = v }
+
+// SetTimeout 设置 --timeout（秒，<=0 表示不启用）：
+// 本地对传输连接做 I/O 空闲超时，并作为 server option 转发给远端 rsync。
+func (p *Protocol) SetTimeout(secs int) { p.timeoutOpt = secs }
+
+// timeoutArg 生成转发给远端的 --timeout 参数（对齐 options.c:2792）。
+func (p *Protocol) timeoutArg() string {
+	if p.timeoutOpt <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(" --timeout=%d", p.timeoutOpt)
+}
+
+// deleteTimingArgs 生成 delete 时机 + delay-updates 的 server option 参数。
+func (p *Protocol) deleteTimingArgs() string {
+	s := ""
+	switch p.deleteTimingOpt {
+	case DeleteTimingBefore:
+		s += " --delete-before"
+	case DeleteTimingDuring:
+		s += " --delete-during"
+	case DeleteTimingDelay:
+		s += " --delete-delay"
+	case DeleteTimingAfter:
+		s += " --delete-after"
+	}
+	if p.delayUpdatesOpt {
+		s += " --delay-updates"
+	}
+	return s
+}
+
+// modifyWindowArg 生成转发给远端的 --modify-window 参数（对齐 options.c:2872：
+// 负数用 -@N，非负数用 --modify-window=N）。0（未设置）不转发。
+func (p *Protocol) modifyWindowArg() string {
+	v := p.modifyWindowOpt
+	if v == 0 {
+		return ""
+	}
+	if v < 0 {
+		return fmt.Sprintf(" -@%d", v)
+	}
+	return fmt.Sprintf(" --modify-window=%d", v)
+}
 
 // destBasisArgs 生成 push 时转发给远端 receiver 的基准目录长参数。
 func (p *Protocol) destBasisArgs() string {
@@ -400,7 +470,9 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		// --delete 作为独立长参数传递（不是短选项字符）
 		// 参考 options.c:2824-2846，仅 am_sender 时追加
 		deleteArg := ""
-		if p.deleteMode {
+		if p.deleteMode && p.deleteTimingOpt == DeleteTimingDefault {
+			// 对齐 options.c:2835-2843：指定了 timing 时只发 timing 参数，
+			// 否则发 --delete。
 			deleteArg = " --delete"
 		}
 		// --backup 由远端 C receiver 执行：把将被覆盖/删除的旧文件备份。
@@ -442,7 +514,7 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		//    旧式参数解析分支，-z 不会置位 do_compression → 服务端不发送
 		//    compress 协商列表，而客户端发了并等待读取 → 握手死锁。
 		// link policy 长参数（options.c:2898-2902 无条件转发）+ 增量备份基准。
-		linkArg := p.linkPolicyLongArgs() + p.destBasisArgs()
+		linkArg := p.linkPolicyLongArgs() + p.destBasisArgs() + p.sizeFilterOpt.sizeFilterArgs() + p.modifyWindowArg() + p.deleteTimingArgs() + p.timeoutArg()
 		rsyncCmd = fmt.Sprintf("rsync --server %s %s%s%s%s%s%s . %s", eFlag, opts, deleteArg, backupArg+choiceArg, modeArg, bwArg, linkArg, remotePath)
 	} else {
 		// 本地是 receiver，远程启动 sender 模式
@@ -514,7 +586,7 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		// --server --sender 必须在选项之前（见 push 路径注释）：放在末尾会让
 		// 远端走旧式参数解析，-z 不置位 do_compression，默认压缩协商死锁。
 		// link policy 长参数（options.c:2898-2902 无条件转发）。
-		linkArg := p.linkPolicyLongArgs()
+		linkArg := p.linkPolicyLongArgs() + p.sizeFilterOpt.sizeFilterArgs() + p.modifyWindowArg() + p.timeoutArg()
 		rsyncCmd = fmt.Sprintf("rsync --server --sender -e.Cv %s%s%s%s%s . %s", opts, choiceArg, modeArg, bwArg, linkArg, remotePath)
 	}
 	debugf("[HS_TRACE] rsyncCmd: %s\n", rsyncCmd)
@@ -581,8 +653,22 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		return fmt.Errorf("exec request rejected by remote: %s", rsyncCmd)
 	}
 
-	p.reader = bufio.NewReader(sessCh) // 通道数据 = 远端 stdout
-	p.writer = bufio.NewWriter(sessCh) // 写通道 = 远端 stdin
+	// --timeout：ssh.Channel 不支持 deadline，改用看门狗 + 关连接模拟
+	// （C 端在 ssh 传输时同样把 io_timeout 套在管道上，见 io.c:check_timeout）。
+	var chanIn io.Reader = sessCh
+	var chanOut io.Writer = sessCh
+	if p.timeoutOpt > 0 {
+		guard := newSSHIdleGuard(p.timeoutOpt, func() error {
+			// 关闭整条 SSH 连接，使阻塞中的通道读写立即返回错误。
+			return client.Close()
+		})
+		p.idleGuard = guard
+		chanIn = &activityReader{r: sessCh, g: guard}
+		chanOut = &activityWriter{w: sessCh, g: guard}
+	}
+
+	p.reader = bufio.NewReader(chanIn)  // 通道数据 = 远端 stdout
+	p.writer = bufio.NewWriter(chanOut) // 写通道 = 远端 stdin
 
 	go func() {
 		buf := make([]byte, 4096)
@@ -829,6 +915,9 @@ func (p *Protocol) ReadMsg() (byte, []byte, error) {
 }
 
 func (p *Protocol) Close() error {
+	if p.idleGuard != nil {
+		p.idleGuard.Stop()
+	}
 	if p.writer != nil {
 		p.writer.Flush()
 	}

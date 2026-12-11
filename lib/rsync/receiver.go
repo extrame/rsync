@@ -64,6 +64,16 @@ type Receiver struct {
 	keepDirLinks bool
 	// DestBasis 是 --link-dest/--copy-dest/--compare-dest 的基准集合。
 	destBasis DestBasis
+	// --modify-window：mtime 比较容差（秒），0 为精确。
+	modifyWindow int64
+	// --max-size / --min-size：接收端作为 generator 时，超出范围的文件
+	// 直接跳过（不请求、不落地），对齐 generator.c:1707/1715 的 goto cleanup。
+	// C 端 push 时 generator 在远端（daemon 侧），因此 daemon receiver 必须
+	// 自己应用该过滤；pull 时 client 就是 generator。
+	sizeFilter SizeFilter
+	// delete 时机家族与 --delay-updates。
+	deleteTiming DeleteTiming
+	delayUpdates bool
 	// --partial / --partial-dir：传输中断时保留已接收的部分文件
 	keepPartial bool
 	partialDir  string
@@ -200,6 +210,8 @@ func NewReceiver(r io.Reader, w io.Writer, outputDir string) *Receiver {
 		prevNdxNegative:  1,
 		readPrevPositive: -1,
 		readPrevNegative: 1,
+		// SizeFilter 零值 {0,0} 是"只允许空文件"，必须显式初始化为未设置。
+		sizeFilter: NoSizeFilter(),
 	}
 }
 
@@ -374,6 +386,19 @@ func (r *Receiver) SetKeepDirLinks(v bool) { r.keepDirLinks = v }
 
 // SetDestBasis 设置增量备份基准（--link-dest/--copy-dest/--compare-dest）。
 func (r *Receiver) SetDestBasis(b DestBasis) { r.destBasis = b }
+
+// SetModifyWindow 设置 --modify-window：mtime 比较容差（秒）。
+func (r *Receiver) SetModifyWindow(v int64) { r.modifyWindow = v }
+
+// SetSizeFilter 注入 --max-size / --min-size：接收端充当 generator 时，
+// 超出大小的普通文件不请求、不落地（对齐 generator.c 的 skip 分支）。
+func (r *Receiver) SetSizeFilter(f SizeFilter) { r.sizeFilter = f }
+
+// SetDeleteTiming 设置 --delete-before/during/delay/after 的时机。
+func (r *Receiver) SetDeleteTiming(t DeleteTiming) { r.deleteTiming = t }
+
+// SetDelayUpdates 设置 --delay-updates。
+func (r *Receiver) SetDelayUpdates(v bool) { r.delayUpdates = v }
 
 // symlinkAllowed 判断一条符号链接是否应被落地。未启用 --safe-links 时恒为 true；
 // 启用时用 unsafeSymlink 检查目标是否逃出传输树，逃出则丢弃（对齐
@@ -872,6 +897,16 @@ func (r *Receiver) ReceiveFiles() error {
 
 		localPath := filepath.Join(r.outputDir, file.Name)
 
+		// --max-size / --min-size：generator 直接跳过该文件——不发 NDX、
+		// 不请求传输、也不在目标端创建（对齐 generator.c:1707/1715：
+		// 判断后 goto cleanup，协议上什么都不发）。仅对普通文件生效，
+		// 设备/特殊文件不受影响。
+		if r.sizeFilter.Enabled() && isRegularFileMode(file.Mode) && !r.sizeFilter.Allows(file.Size) {
+			debugf("[RECV] skip %s: size %d outside [%d,%d]\n",
+				file.Name, file.Size, r.sizeFilter.Min, r.sizeFilter.Max)
+			continue
+		}
+
 		// --link-dest / --copy-dest / --compare-dest：基准中已有一致文件时
 		// 本地硬链接 / 复制 / 跳过，不向 sender 请求传输。
 		if !r.destBasis.Empty() {
@@ -1093,8 +1128,13 @@ func (r *Receiver) PullFromRemote() error {
 		if err := os.MkdirAll(r.outputDir, 0755); err != nil {
 			return fmt.Errorf("create output dir: %w", err)
 		}
-		if err := r.deleteExtraneous(fl.Entries); err != nil {
-			return fmt.Errorf("delete extraneous: %w", err)
+		// --delete-after：删除推迟到传输完成后（收尾 NDX_DONE 之前）。
+		// 其余 timing（before/during/delay/default）在循环前一次性删除：
+		// 对最终文件系统状态与 C 端各 timing 一致（删除集合相同）。
+		if r.deleteTiming != DeleteTimingAfter {
+			if err := r.deleteExtraneous(fl.Entries); err != nil {
+				return fmt.Errorf("delete extraneous: %w", err)
+			}
 		}
 	}
 
@@ -1170,6 +1210,16 @@ func (r *Receiver) PullFromRemote() error {
 		// generator 每检查完一个条目（传输或跳过）都递减 progress2 的 to-chk
 		r.progress.MarkChecked()
 
+		// --max-size / --min-size：generator 对超出范围的普通文件直接跳过——
+		// 不发 NDX、不请求传输、也不在目标端创建（对齐 generator.c:1707/1715
+		// 判断后 goto cleanup，协议上什么都不发）。目录/符号链接/设备不受影响。
+		if r.sizeFilter.Enabled() && !entry.IsDir && !entry.IsSymlink &&
+			!entry.IsDevice && !entry.IsSpecial && !r.sizeFilter.Allows(entry.Size) {
+			debugf("[PULL] skip %s: size %d outside [%d,%d]\n",
+				entry.Name, entry.Size, r.sizeFilter.Min, r.sizeFilter.Max)
+			continue
+		}
+
 		switch {
 		case entry.IsDir:
 			dirPath := filepath.Join(r.outputDir, entry.Name)
@@ -1209,7 +1259,7 @@ func (r *Receiver) PullFromRemote() error {
 			var iflags uint16
 			if isNew {
 				iflags = ITEM_IS_NEW
-			} else if time.Unix(entry.ModTime, 0).Unix() != dirMtime(dirPath) {
+			} else if !sameTime(time.Unix(entry.ModTime, 0).Unix(), dirMtime(dirPath), r.modifyWindow) {
 				iflags = ITEM_REPORT_TIME
 			} else {
 				fmt.Printf("created dir: %s (unchanged, no ndx)\n", entry.Name)
@@ -1300,7 +1350,7 @@ func (r *Receiver) PullFromRemote() error {
 				wantType := destInfo.Mode() & os.ModeType
 				gotType := nodeModeType(entry.Mode)
 				if wantType == gotType &&
-					destInfo.ModTime().Unix() == entry.ModTime {
+					sameTime(destInfo.ModTime().Unix(), entry.ModTime, r.modifyWindow) {
 					continue
 				}
 				if err := os.Remove(nodePath); err != nil {
@@ -1462,6 +1512,14 @@ func (r *Receiver) PullFromRemote() error {
 
 	// progress2：传输全部结束后打印最终全局行。
 	r.progress.Finish()
+
+	// --delete-after：传输完成后再删除多余条目（在 del stats 上报前完成，
+	// 保证统计数字正确）。
+	if r.deleteMode && r.deleteTiming == DeleteTimingAfter {
+		if err := r.deleteExtraneous(fl.Entries); err != nil {
+			return fmt.Errorf("delete extraneous (after): %w", err)
+		}
+	}
 
 	// 5. 生成器收尾 NDX_DONE 序列（对应 generator.c:generate_files 末尾，
 	// proto 31、无 --delay-updates、--delete during/无删除的选项组合）：

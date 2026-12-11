@@ -144,6 +144,12 @@ func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.S
 	coordinator.SetPreserveLinks(r.options.Links || r.options.Archive)
 	// --link-dest / --copy-dest / --compare-dest：远端 receiver 执行基准命中。
 	coordinator.SetDestBasis(r.options.DestBasis)
+	coordinator.SetSizeFilter(r.options.SizeFilter)
+	coordinator.SetModifyWindow(r.options.ModifyWindow)
+	coordinator.SetFilesFrom(r.options.FilesFrom)
+	coordinator.SetDeleteTiming(r.options.DeleteTiming)
+	coordinator.SetDelayUpdates(r.options.DelayUpdates)
+	coordinator.SetTimeout(r.options.Timeout)
 	coordinator.SetBwLimit(r.options.BwLimit)
 	// --inplace/--append：appendMode 语义（0=off 1=append 2=append-verify），
 	// append 隐含 inplace（对齐 options.c）。
@@ -280,6 +286,9 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	// append 模式与带宽上限都经 server option 转发。
 	proto.SetTransferMode(r.options.Inplace, appendModeOf(r.options))
 	proto.SetBwLimit(r.options.BwLimit)
+	proto.SetSizeFilter(r.options.SizeFilter)
+	proto.SetModifyWindow(r.options.ModifyWindow)
+	proto.SetTimeout(r.options.Timeout)
 	if dt != nil {
 		if err := proto.ConnectDaemon(dt, false); err != nil {
 			return fmt.Errorf("rsync daemon connection failed: %w", err)
@@ -313,6 +322,11 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	// --link-dest / --copy-dest / --compare-dest：本地 receiver 作为 generator
 	// 直接按基准判断是否请求传输。
 	recv.SetDestBasis(r.options.DestBasis)
+	recv.SetModifyWindow(r.options.ModifyWindow)
+	// --max-size / --min-size：pull 时 client 就是 generator，过滤在本端生效。
+	recv.SetSizeFilter(r.options.SizeFilter)
+	recv.SetDeleteTiming(r.options.DeleteTiming)
+	recv.SetDelayUpdates(r.options.DelayUpdates)
 	recv.SetDelete(r.options.Delete)
 	recv.SetDeleteExcluded(r.options.DeleteExcluded)
 	recv.SetFilterRules(r.options.FilterRules)

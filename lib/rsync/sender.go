@@ -77,6 +77,10 @@ type Sender struct {
 	deleteExcluded bool
 	// 过滤规则集（push 本地 flist 过滤 + --delete 时线上发送给 receiver）
 	filterRules *filter.RuleSet
+	// --max-size / --min-size：本地收集后按大小剔除普通文件
+	sizeFilter SizeFilter
+	// --files-from：本地收集后按白名单筛选普通文件
+	filesFrom FilesFrom
 
 	// 传输统计（SendFiles 成功后填充，供上层展示）
 	filesSent int
@@ -180,6 +184,9 @@ func NewSender(r io.Reader, w io.Writer) *Sender {
 		genPrevNegative: 1,
 		uidList:         make(map[uint32]string),
 		gidList:         make(map[uint32]string),
+		// SizeFilter 零值是 {0,0}（= 只允许空文件），必须显式初始化为未设置，
+		// 否则任何忘记调用 SetSizeFilter 的路径都会丢掉所有非空文件。
+		sizeFilter: NoSizeFilter(),
 	}
 }
 
@@ -303,6 +310,12 @@ func (s *Sender) SetDeleteExcluded(v bool) { s.deleteExcluded = v }
 
 // SetFilterRules 注入过滤规则集（push 本地过滤 + wire 发送共用）
 func (s *Sender) SetFilterRules(rs *filter.RuleSet) { s.filterRules = rs }
+
+// SetSizeFilter 注入 --max-size / --min-size（本地收集时跳过不符文件）。
+func (s *Sender) SetSizeFilter(f SizeFilter) { s.sizeFilter = f }
+
+// SetFilesFrom 注入 --files-from 白名单（本地收集后筛选）。
+func (s *Sender) SetFilesFrom(f FilesFrom) { s.filesFrom = f }
 
 // SetPreserveHardLinks 设置 -H：保留硬链接
 func (s *Sender) SetPreserveHardLinks(v bool) { s.preserveHardLinks = v }
@@ -2033,6 +2046,10 @@ func (s *Sender) SendFiles(srcDir string) error {
 	files, err := collectFilesToSendPolicy(srcDir, s.filterRules, s.preserveXattrs, s.preserveAcls, s.linkPolicy)
 	if err != nil {
 		return fmt.Errorf("collect files: %w", err)
+	}
+	files = filterFilesBySize(files, s.sizeFilter)
+	if s.filesFrom.Enabled() {
+		files = filterEntriesByFilesFrom(files, s.filesFrom.Allow)
 	}
 	s.fileListGenTime = time.Since(flGenStart)
 	debugf("[SEND] collected %d files (omitTopDir=%v)\n", len(files), s.omitTopDir)

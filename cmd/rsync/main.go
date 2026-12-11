@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	version         = "0.10.0"
+	version         = "0.12.0"
 	protocolVersion = 32
 )
 
@@ -31,6 +31,11 @@ func main() {
 	case err := <-errChan:
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			// --timeout 触发的 I/O 空闲超时对齐 C 端 RERR_TIMEOUT=30
+			// （errcode.h），便于脚本按退出码识别"超时"而非普通失败。
+			if rsync.IsIOTimeout(err) {
+				os.Exit(30)
+			}
 			os.Exit(1)
 		}
 	case sig := <-sigChan:
@@ -67,6 +72,22 @@ func run(args []string) error {
 		return parser.PrintHelp()
 	}
 
+	// --max-size / --min-size：解析非法值直接报错（对齐 C 端拒绝非法参数）。
+	sizeFilter, err := rsync.BuildSizeFilter(options.MaxSize, options.MinSize)
+	if err != nil {
+		return err
+	}
+	// --files-from：读取文件列表并构建白名单（含隐含父目录）。
+	filesFrom, err := rsync.LoadFilesFrom(options.FilesFrom, options.From0)
+	if err != nil {
+		return err
+	}
+	// delete-timing 家族互斥解析（对齐 options.c:2209，多于一个报错）。
+	deleteTiming, err := buildDeleteTiming(options)
+	if err != nil {
+		return err
+	}
+
 	// daemon 认证口令：--password-file 优先，其次 RSYNC_PASSWORD 环境变量。
 	password := os.Getenv("RSYNC_PASSWORD")
 	if options.PasswordFile != "" {
@@ -95,7 +116,9 @@ func run(args []string) error {
 		Xattrs:          options.Xattrs,
 		Acls:            options.Acls,
 		DryRun:          options.DryRun,
-		Delete:          options.Delete,
+		Delete:          options.Delete || deleteTiming.IsDelete(),
+		DeleteTiming:    deleteTiming,
+		DelayUpdates:    options.DelayUpdates,
 		Partial:         options.Partial,
 		PartialDir:      options.PartialDir,
 		Backup:          options.Backup,
@@ -123,6 +146,10 @@ func run(args []string) error {
 		SafeLinks:       options.SafeLinks,
 		CopyUnsafeLinks: options.CopyUnsafeLinks,
 		DestBasis:       buildDestBasis(options),
+		SizeFilter:      sizeFilter,
+		ModifyWindow:    int64(options.ModifyWindow),
+		FilesFrom:       filesFrom,
+		Timeout:         options.Timeout,
 		Port:            options.Port,
 		Source:          options.Source,
 		Destination:     options.Destination,
@@ -146,7 +173,34 @@ func buildDestBasis(o *cli.Options) rsync.DestBasis {
 	for _, d := range o.CompareDest {
 		b.Entries = append(b.Entries, rsync.DestBasisEntry{Kind: rsync.DestBasisCompare, Dir: d})
 	}
+	b.ModifyWindow = int64(o.ModifyWindow)
 	return b
+}
+
+// buildDeleteTiming 解析互斥的 delete-timing 选项（对齐 options.c:2209：
+// 多于一个 --delete-before/during/delay/after 报错）。
+func buildDeleteTiming(o *cli.Options) (rsync.DeleteTiming, error) {
+	flags := []struct {
+		on bool
+		t  rsync.DeleteTiming
+	}{
+		{o.DeleteBefore, rsync.DeleteTimingBefore},
+		{o.DeleteDuring, rsync.DeleteTimingDuring},
+		{o.DeleteDelay, rsync.DeleteTimingDelay},
+		{o.DeleteAfter, rsync.DeleteTimingAfter},
+	}
+	var result rsync.DeleteTiming
+	count := 0
+	for _, f := range flags {
+		if f.on {
+			count++
+			result = f.t
+		}
+	}
+	if count > 1 {
+		return 0, fmt.Errorf("only one of --delete-before, --delete-during, --delete-delay, --delete-after may be specified")
+	}
+	return result, nil
 }
 
 // progressMode 决定实时进度模式：

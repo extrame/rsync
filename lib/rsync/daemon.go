@@ -181,9 +181,16 @@ func (p *Protocol) ConnectDaemon(t *DaemonTarget, sender bool) error {
 	p.daemonConn = conn
 	p.exitCode = 0 // daemon 模式无 SSH exit-status；以协议状态为准
 
-	// 握手用裸行读写（ multiplex 尚未开始），用 bufio.Reader/Writer 缓存。
-	br := bufio.NewReader(conn)
-	bw := bufio.NewWriter(conn)
+	// --timeout：给整条 TCP 连接套上 I/O 空闲超时（对齐 C 端把 io_timeout
+	// 作为全局量，从握手阶段就生效）。握手用裸行读写（multiplex 尚未开始），
+	// 用 bufio.Reader/Writer 缓存；包装层对上层透明。
+	// 注意 p.daemonConn 仍保存原始 conn，CloseWrite 的半关闭需要真实 *net.TCPConn。
+	var rw net.Conn = conn
+	if p.timeoutOpt > 0 {
+		rw = newIdleConn(conn, p.timeoutOpt)
+	}
+	br := bufio.NewReader(rw)
+	bw := bufio.NewWriter(rw)
 
 	// 1. greeting：客户端先写自己的版本（带子协议号 + daemon auth digest 列表，
 	//    对齐 compat.c:output_daemon_greeting），再读服务端版本。
@@ -361,6 +368,21 @@ func (p *Protocol) daemonServerArgs(t *DaemonTarget, sender bool, proto int) []s
 			}
 		}
 	}
+	// --max-size / --min-size：双向 server option（options.c:2831-2834）。
+	if p.sizeFilterOpt.Max >= 0 {
+		args = append(args, fmt.Sprintf("--max-size=%d", p.sizeFilterOpt.Max))
+	}
+	if p.sizeFilterOpt.Min >= 0 {
+		args = append(args, fmt.Sprintf("--min-size=%d", p.sizeFilterOpt.Min))
+	}
+	// --modify-window（mtime 容差）。push 时远端是 receiver/generator。
+	if p.modifyWindowOpt != 0 {
+		if p.modifyWindowOpt < 0 {
+			args = append(args, fmt.Sprintf("-@%d", p.modifyWindowOpt))
+		} else {
+			args = append(args, fmt.Sprintf("--modify-window=%d", p.modifyWindowOpt))
+		}
+	}
 	if p.preserveHardLinks {
 		args = append(args, "-H")
 	}
@@ -385,8 +407,26 @@ func (p *Protocol) daemonServerArgs(t *DaemonTarget, sender bool, proto int) []s
 	if p.compressChoiceOpt != "" {
 		args = append(args, "--compress-choice="+p.compressChoiceOpt)
 	}
-	if p.deleteMode && sender {
-		args = append(args, "--delete")
+	if sender {
+		// 对齐 options.c:2835-2843：指定 timing 时只发 timing 参数（隐含 delete），
+		// 否则由 --delete 单独启用。
+		if p.deleteMode && p.deleteTimingOpt == DeleteTimingDefault {
+			args = append(args, "--delete")
+		}
+		switch p.deleteTimingOpt {
+		case DeleteTimingBefore:
+			args = append(args, "--delete-before")
+		case DeleteTimingDuring:
+			args = append(args, "--delete-during")
+		case DeleteTimingDelay:
+			args = append(args, "--delete-delay")
+		case DeleteTimingAfter:
+			args = append(args, "--delete-after")
+		}
+		// --delay-updates（options.c:2890，sender 转发）。
+		if p.delayUpdatesOpt {
+			args = append(args, "--delay-updates")
+		}
 	}
 	if p.backup {
 		args = append(args, "--backup")
@@ -399,6 +439,10 @@ func (p *Protocol) daemonServerArgs(t *DaemonTarget, sender bool, proto int) []s
 	}
 	if p.bwlimitOpt != "" && p.bwlimitOpt != "0" {
 		args = append(args, "--bwlimit="+p.bwlimitOpt)
+	}
+	// --timeout（options.c:2792）：让 daemon 侧也启用同一空闲超时。
+	if p.timeoutOpt > 0 {
+		args = append(args, fmt.Sprintf("--timeout=%d", p.timeoutOpt))
 	}
 	if p.appendModeOpt > 1 {
 		args = append(args, "--append-verify")

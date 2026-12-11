@@ -10,6 +10,20 @@ import (
 	"strings"
 )
 
+// DeleteTiming 对应 rsync 的 delete 时机家族（generator.c）。
+type DeleteTiming int
+
+const (
+	DeleteTimingDefault DeleteTiming = iota // 未显式指定，按 --delete 处理（before）
+	DeleteTimingBefore                      // --delete-before
+	DeleteTimingDuring                      // --delete-during / --del
+	DeleteTimingDelay                       // --delete-delay
+	DeleteTimingAfter                       // --delete-after
+)
+
+// IsDelete 表示该 timing 隐含启用 --delete（C 里 delete-before/during/after 均置 delete_mode）。
+func (t DeleteTiming) IsDelete() bool { return t != DeleteTimingDefault }
+
 // deleteExtraneous 实现接收端 --delete：删除本地 outputDir 下存在、
 // 但 sender 的 file list 中没有的条目。对应 C 版 generator.c 的
 // delete_in_dir/do_delete_pass（这里采用 delete_before 语义：在 generator

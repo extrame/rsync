@@ -2,7 +2,37 @@
 
 All notable changes to this project are documented here. Versioning follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] — v0.11 (in progress)
+## [Unreleased]
+
+## [0.12.0] - 2026-12-11
+
+Transfer selection & timing. Every item below is cross-checked against a local
+rsync 3.4.3, both on plain paths and over `rsync://`.
+
+### Added
+
+- **`--files-from` / `--from0`**: transfer only the listed paths. `--from0` reads a NUL-separated stream, otherwise the file is scanned line by line; blank lines and `#`/`;` comments are skipped, any path containing a `..` segment is rejected (`f_name_cmp`-grade refusal), and every implied parent directory is added to the allow-list so `sub/n.txt` works without listing `sub`. Filtering is applied to the sender collector and to the local directory walker. Verified locally and over rsync:// — **18/18** (comment/blank handling, implied parents, non-listed files excluded).
+- **`--max-size` / `--min-size`**: a faithful port of `options.c:parse_size_arg` — decimal sizes, unit suffixes `b/k/m/g/t/p`, `KB`=1000 vs `KiB`=1024, a doubled `b` after a unit selects the 1000-based ladder, and the trailing `+1`/`-1` byte adjustment (`1K-1` = 1023). Comparison semantics match `generator.c:1707/1715`: `max` skips `size > max`, `min` skips `size < min`, boundaries are allowed, and only regular files are affected. Filtering happens in the **generator** — which for a push lives on the receiver side, so both the sender collector *and* the receiving generator apply it. Verified against rsync 3.4.3 — **26/26** (local max / min / range + daemon push).
+- **`--modify-window` / `-@`**: mtime tolerance as a port of `util1.c:same_time` — negative means "require equality", `0` means whole seconds, positive means `|f1-f2| <= window`. Applied to the directory and device quick-checks, to the local file quick-check, and to `--link-dest` basis matching. Forwarded as `-@N` for negative values and `--modify-window=N` otherwise (`options.c:2872`). Verified against a native daemon with one target inside and one outside the window — **5/5** (only the out-of-window file re-transferred; resulting mtimes identical to native).
+- **`--delete-before` / `--delete-during` / `--delete-delay` / `--delete-after`, `--delay-updates`**: the delete-timing family as `options.c:2209/2835-2843` defines it — specifying more than one timing is an error, any timing implies `--delete`, and when a timing is present only the timing flag is forwarded (never a bare `--delete`). `--delay-updates` is forwarded as its own option. The local path gained a real delete pass (`localDeleteExtraneous`, depth-descending so children go first) wired to before/after ordering, and the receiver runs its delete pass before the transfer unless the timing is `after`, in which case it runs after `progress.Finish()` and before the closing `NDX_DONE` sequence so the del-stats stay correct. Verified locally and over rsync:// — **40/40** across all four timings.
+- **`--timeout`**: I/O idle timeout on the transfer connection. The deadline is re-anchored to the timestamp of the last successful I/O in *either* direction before every read and write, which reproduces `io.c:check_timeout`'s `chk = MAX(last_io_out, last_io_in)` rule: as long as one direction is moving, the session is alive. Applied to daemon sockets via `SetReadDeadline`/`SetWriteDeadline`; SSH channels cannot carry deadlines, so they get an activity watchdog that closes the connection when the window elapses and translates the resulting error. The daemon server applies the client's `--timeout` to its own socket as well, and the value is forwarded as a server option (`options.c:2792`). A trip exits with code **30** (`RERR_TIMEOUT`) with the upstream wording `io timeout after N seconds -- exiting`. Verified against a fake daemon that completes the handshake and then goes silent: gosync abandons at 2.0 s and native at 3.0 s, both rc=30, while neither exits without the flag — **20/20**.
+
+### Fixed
+
+- **`SizeFilter`'s zero value silently meant "only zero-length files"** (self-inflicted in this milestone): `{Max:0, Min:0}` is a *valid* filter — it is not the same as "unset" — so any construction site that forgot to initialise it dropped every non-empty file. The daemon argument parser was one such site: a push that carried no `--max-size`/`--min-size` had its entire payload filtered out. `NoSizeFilter()` now marks the unset state explicitly, is used by `BuildSizeFilter`, `NewSender`, `NewReceiver`, `parseDaemonServerArgs` and `NewRsync` (which normalises a zero-valued `RsyncOptions.SizeFilter` for library callers), and `TestNoSizeFilter` / `TestSenderDefaultSizeFilter` / `TestParseDaemonArgsSizeFilterUnset` lock the invariant down.
+- **A daemon push ignored `--max-size` / `--min-size` entirely**: in a push the *receiver* is the generator, and the gosync daemon receiver applied no size filter, so oversized files were transferred even though the client had forwarded `--max-size=N`. `Receiver.SetSizeFilter` now skips out-of-range regular files before any NDX is sent — matching `generator.c`'s `goto cleanup`, which emits nothing on the wire — and is wired into both the daemon push path and the client pull path.
+
+### Known limitations
+
+- `--delay-updates` is forwarded and accepted, but the local and Go↔Go paths do not stage files into a temporary directory and rename them at the end; the final tree is identical, only intermediate visibility differs.
+- gosync does not emit keep-alive frames while a peer is busy elsewhere, so a legitimate long pause (huge file list, slow disk) can trip `--timeout` where C rsync would have kept the session alive.
+
+### Tests
+
+- `TestParseSizeArg` (17 forms incl. `1K-1`, `1KB`, `1KiB`, `1.5K`), `TestSizeFilterAllows`, `TestNoSizeFilter`, `TestSenderDefaultSizeFilter`, `TestParseDaemonArgsSizeFilterUnset`; `TestSameTime` (8 cases), `TestTryBasisModifyWindow`; `TestCleanFilesFromName`, `TestReadFilesFrom`, `TestReadFilesFrom0`, `TestFilesFromFilter`; `TestIdleConnReadTimeout`, `TestIdleConnWriteTimeout`, `TestIdleConnActivityKeepsAlive`, `TestIdleConnDisabled`, `TestSSHIdleGuardFires`, `TestSSHIdleGuardStops`, `TestIsIOTimeoutStringFallback`, `TestDaemonServerArgsTimeout`, `TestParseDaemonArgsTimeout`.
+- `go test ./...` green; local + rsync:// cross-checks against rsync 3.4.3: size filter 26/26, modify-window 5/5, files-from 18/18, delete timing 40/40, timeout 20/20.
+
+## [0.11.0] - 2026-12-11
 
 ### Added
 
