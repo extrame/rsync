@@ -348,6 +348,19 @@ func (p *Protocol) daemonServerArgs(t *DaemonTarget, sender bool, proto int) []s
 	if p.safeLinksOpt {
 		args = append(args, "--safe-links")
 	}
+	// 增量备份基准（receiver 侧）：push 时远端是 receiver，需要转发。
+	if sender {
+		for _, e := range p.destBasisOpt.Entries {
+			switch e.Kind {
+			case DestBasisLink:
+				args = append(args, "--link-dest="+e.Dir)
+			case DestBasisCopy:
+				args = append(args, "--copy-dest="+e.Dir)
+			case DestBasisCompare:
+				args = append(args, "--compare-dest="+e.Dir)
+			}
+		}
+	}
 	if p.preserveHardLinks {
 		args = append(args, "-H")
 	}

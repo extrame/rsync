@@ -91,9 +91,12 @@ type Protocol struct {
 	safeLinksOpt       bool // --safe-links
 	copyUnsafeLinksOpt bool // --copy-unsafe-links
 	preserveHardLinks  bool
-	preserveDevs       bool // -D：设备 + 特殊文件（上游 'D' 不区分两者）
-	preserveXattrs     bool // -X：扩展属性（远端须在 flist entry 尾部收发 xattr 字段）
-	preserveAcls       bool // -A：ACL（远端须在 flist entry 尾部收发 ACL 字段）
+	// destBasisOpt 是 push 时转发给远端 receiver 的增量备份基准目录
+	// （--link-dest / --copy-dest / --compare-dest）。
+	destBasisOpt   DestBasis
+	preserveDevs   bool // -D：设备 + 特殊文件（上游 'D' 不区分两者）
+	preserveXattrs bool // -X：扩展属性（远端须在 flist entry 尾部收发 xattr 字段）
+	preserveAcls   bool // -A：ACL（远端须在 flist entry 尾部收发 ACL 字段）
 	// --bwlimit：原样转发给远端 rsync（options.c:server_options 把 client
 	// 的 bwlimit 作为 server option 转发，两端各限自己的写方向）。
 	bwlimitOpt string
@@ -120,6 +123,29 @@ func (p *Protocol) SetLinkPolicy(pol LinkPolicy) {
 
 // SetKeepDirLinks 设置 -K/--keep-dirlinks（须在 Connect 前调用）。
 func (p *Protocol) SetKeepDirLinks(v bool) { p.keepDirLinksOpt = v }
+
+// SetDestBasis 设置增量备份基准（--link-dest/--copy-dest/--compare-dest），
+// push 时作为 server option 转发给远端 receiver（须在 Connect 前调用）。
+func (p *Protocol) SetDestBasis(b DestBasis) { p.destBasisOpt = b }
+
+// destBasisArgs 生成 push 时转发给远端 receiver 的基准目录长参数。
+func (p *Protocol) destBasisArgs() string {
+	s := ""
+	add := func(flag, dir string) {
+		s += " --" + flag + "=" + shellQuote(dir)
+	}
+	for _, e := range p.destBasisOpt.Entries {
+		switch e.Kind {
+		case DestBasisLink:
+			add("link-dest", e.Dir)
+		case DestBasisCopy:
+			add("copy-dest", e.Dir)
+		case DestBasisCompare:
+			add("compare-dest", e.Dir)
+		}
+	}
+	return s
+}
 
 // SetSafeLinks 设置 --safe-links（须在 Connect 前调用）。
 func (p *Protocol) SetSafeLinks(v bool) { p.safeLinksOpt = v }
@@ -415,8 +441,8 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		//    "rsync --server <opts> . <path>"。若把 --server 放到末尾，远端走
 		//    旧式参数解析分支，-z 不会置位 do_compression → 服务端不发送
 		//    compress 协商列表，而客户端发了并等待读取 → 握手死锁。
-		// link policy 长参数（options.c:2898-2902 无条件转发）。
-		linkArg := p.linkPolicyLongArgs()
+		// link policy 长参数（options.c:2898-2902 无条件转发）+ 增量备份基准。
+		linkArg := p.linkPolicyLongArgs() + p.destBasisArgs()
 		rsyncCmd = fmt.Sprintf("rsync --server %s %s%s%s%s%s%s . %s", eFlag, opts, deleteArg, backupArg+choiceArg, modeArg, bwArg, linkArg, remotePath)
 	} else {
 		// 本地是 receiver，远程启动 sender 模式

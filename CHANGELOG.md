@@ -14,16 +14,26 @@ All notable changes to this project are documented here. Versioning follows [Sem
 
   Verified end-to-end against a local rsync 3.4.3 daemon in **both directions** (28/28 assertions): `-L`/`-k`/`-K`/`--safe-links`/`--copy-unsafe-links`, push and pull; `--safe-links` push is additionally compared item-by-item with native rsync (daemon munges link targets, so native also drops them all — gosync matches exactly).
 
+- **`--link-dest` / `--copy-dest` / `--compare-dest` (dest-basis family)**: incremental-backup basis directories. A `DestBasis` entry (`Kind` + `Dir`) is resolved relative to the destination root (absolute dirs used as-is); `TryBasis` walks the entries in order and quick-checks each basis file (size + mtime; content compare when `--checksum` and a local source is available), applying the first hit:
+  - `--link-dest` → hardlink the basis file into the destination (`nlink>=2`, no bytes transferred),
+  - `--copy-dest` → copy its contents and backfill mtime so a later quick-check matches (not a hardlink),
+  - `--compare-dest` → treat as "no transfer needed" and leave the destination absent (sparse-backup semantics).
+
+  Wired through CLI (`StringArrayVar`, repeatable) → `RsyncOptions.DestBasis` → local `syncDirectory`, SSH push (`destBasisArgs`) and daemon push (`daemonServerArgs`, NUL-separated `--link-dest=…`); daemon-server arg parsing and the receiver generator/pull loops call `TryBasis` before transferring. Multiple bases are tried in order. Verified locally against rsync 3.4.3 (**28/28**, incl. sub-directory hardlinks, mtime backfill, compare leaving gaps, quick-check mismatches) and via daemon push against a native C daemon (**17/17**, incl. a real `/basL` basis where both native and gosync hardlink to the same inode and skip unchanged files).
+
 ### Fixed
 
 - **`-l` was not forwarded to a daemon peer** (`daemon.go` / `coordinator.go`): the daemon argument builder expands `-a` into individual short flags but never emitted `l`, and the push path never populated `protocol.preserveLinks` at all. A daemon push or pull that carried symlinks therefore sent a file list without `symlink_name` while the other side parsed it as if present — the entry stream desynchronised and the transfer either silently skipped most files or hung reading the list. Both directions now emit `-l` whenever links are preserved (and never when `-L` already dereferenced everything). Found while validating `-k` (push) and `pull -k`.
 - **Remote errors were silently dropped** (`multiplex.go`): `MSG_ERROR` / `MSG_ERROR_XFER` / `MSG_WARNING` frames from the peer were only `debugf`'d and discarded, so a push where the server could not write (permission denied, `mkstemp` failure) reported `rc=0` with "Files copied: N" while nothing landed. Errors are now accumulated, echoed to stderr (C `rwrite(FERROR,...)` semantics), and turned into a non-zero exit at transfer completion. Also corrected the `MSG_*` constants to the real `enum msgcode` values from `rsync.h` (they were previously unused in logic). Verified: a forced permission-failure push now prints the real errors and exits 1; normal transfers unaffected.
+- **`MSG_WARNING` was miscounted as a fatal remote error** (`multiplex.go`): C rsync sets `got_xfer_error` (→ exit 23) only on `rwrite(FERROR_XFER)`; `FWARNING` is written to stderr but does not affect the exit code. gosync had folded warnings into `HasServerError()`, so a harmless daemon warning such as `--link-dest arg does not exist` made it exit 1 while native rsync exits 0. Warnings are still echoed to stderr but no longer counted as failures; only `MSG_ERROR` / `MSG_ERROR_XFER` are. Found while cross-checking `--link-dest` over rsync://.
+- **Local recursive sync flattened subdirectories** (`flist.ScanDirectory`): `AddEntry` used `filepath.Base(path)` as the entry name, so `sub/nested.txt` became `nested.txt` and `syncDirectory` re-joined it against the source root → `stat` failure plus a spurious `dst/<root-name>/` directory (the walk root itself was emitted as an entry). Relative-to-root names are now computed with `filepath.Rel` and the walk root is skipped, matching native rsync's file list. Found while validating `--link-dest` on local paths with a sub-directory.
 
 ### Tests
 
 - `TestMultiplexedReaderCollectsServerErrors` / `TestMultiplexedReaderNoServerErrorsOnInfoOnly` (mplex error accumulation), `TestCollectFilesCopyLinksDereference` (dereference + broken-link retention).
 - `TestUnsafeSymlink` (absolute / `/../` / trailing `/..` / depth-margin cases), `TestCollectCopyLinksDir` (`-L` recurses into a linked dir), `TestCollectCopyDirLinks` (`-k` derefs only dirlinks), `TestCollectCopyUnsafeLinks` (only escaping links deref'd), `TestCollectDirlinkCycle` (ancestor-cycle guard terminates), `TestReceiverSymlinkAllowed` (`--safe-links` decision), `TestLinkPolicyFlags` (CLI binding).
-- `go test ./...` green; SSH e2e 112/112.
+- `TestTryBasisLink` / `TestTryBasisCopy` / `TestTryBasisCompare` / `TestTryBasisQuickCheckMismatch` / `TestTryBasisChecksum` (dest-basis actions + quick-check), `TestMultiplexedReaderWarningIsNotServerError` (FWARNING non-fatal regression).
+- `go test ./...` green; SSH e2e 112/112; local dest-family cross-check 28/28; daemon-push dest-family cross-check 17/17.
 
 ## [0.10.0] - 2026-12-10
 

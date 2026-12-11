@@ -62,6 +62,8 @@ type Receiver struct {
 	safeLinks bool
 	// -K/--keep-dirlinks：目标端目录链接保留为目录，内容写进其目标。
 	keepDirLinks bool
+	// DestBasis 是 --link-dest/--copy-dest/--compare-dest 的基准集合。
+	destBasis DestBasis
 	// --partial / --partial-dir：传输中断时保留已接收的部分文件
 	keepPartial bool
 	partialDir  string
@@ -369,6 +371,9 @@ func (r *Receiver) SetSafeLinks(v bool) { r.safeLinks = v }
 // SetKeepDirLinks 设置 -K/--keep-dirlinks：目标端已存在“指向目录的符号链接”、
 // 且源条目是目录时，保留该链接并把内容写进其目标，而不是替换成真实目录。
 func (r *Receiver) SetKeepDirLinks(v bool) { r.keepDirLinks = v }
+
+// SetDestBasis 设置增量备份基准（--link-dest/--copy-dest/--compare-dest）。
+func (r *Receiver) SetDestBasis(b DestBasis) { r.destBasis = b }
 
 // symlinkAllowed 判断一条符号链接是否应被落地。未启用 --safe-links 时恒为 true；
 // 启用时用 unsafeSymlink 检查目标是否逃出传输树，逃出则丢弃（对齐
@@ -867,6 +872,20 @@ func (r *Receiver) ReceiveFiles() error {
 
 		localPath := filepath.Join(r.outputDir, file.Name)
 
+		// --link-dest / --copy-dest / --compare-dest：基准中已有一致文件时
+		// 本地硬链接 / 复制 / 跳过，不向 sender 请求传输。
+		if !r.destBasis.Empty() {
+			handled, basisErr := r.destBasis.TryBasis(
+				r.outputDir, file.Name, localPath, file.Size, file.ModTime, "", false)
+			if basisErr != nil {
+				return fmt.Errorf("dest-basis %s: %w", file.Name, basisErr)
+			}
+			if handled {
+				fmt.Printf("reused from dest-basis: %s\n", file.Name)
+				continue
+			}
+		}
+
 		if err := os.MkdirAll(filepath.Dir(localPath), 0755); err != nil {
 			return fmt.Errorf("create dir for %s: %w", file.Name, err)
 		}
@@ -1318,6 +1337,22 @@ func (r *Receiver) PullFromRemote() error {
 			if !entry.IsDir && !entry.IsSymlink && (entry.IsDevice || entry.IsSpecial) {
 				debugf("[PULL] warning: skipping %s (device/special not supported)\n", entry.Name)
 				continue
+			}
+			// --link-dest / --copy-dest / --compare-dest：基准中已有与源条目
+			// 一致的文件时，按动作硬链接 / 复制 / 跳过，不向 sender 请求传输。
+			// 与 rsync 相同，命中比较只用 flist 的 size/mtime（--checksum 的
+			// 内容比较需要远端 flist 携带文件校验和，暂不支持）。
+			if !r.destBasis.Empty() {
+				dstPath := filepath.Join(r.outputDir, entry.Name)
+				handled, err := r.destBasis.TryBasis(
+					r.outputDir, entry.Name, dstPath, entry.Size, entry.ModTime, "", false)
+				if err != nil {
+					return fmt.Errorf("dest-basis %s: %w", entry.Name, err)
+				}
+				if handled {
+					fmt.Printf("reused from dest-basis: %s\n", entry.Name)
+					continue
+				}
 			}
 			if err := r.pullOneFile(i, entry); err != nil {
 				return err

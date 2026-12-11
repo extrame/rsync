@@ -122,6 +122,7 @@ func run(args []string) error {
 		KeepDirLinks:    options.KeepDirLinks,
 		SafeLinks:       options.SafeLinks,
 		CopyUnsafeLinks: options.CopyUnsafeLinks,
+		DestBasis:       buildDestBasis(options),
 		Port:            options.Port,
 		Source:          options.Source,
 		Destination:     options.Destination,
@@ -129,6 +130,23 @@ func run(args []string) error {
 
 	sync := rsync.NewRsync(opts)
 	return sync.Sync()
+}
+
+// buildDestBasis 把 CLI 的 --link-dest/--copy-dest/--compare-dest 汇总为
+// 按顺序尝试的基准集合。pflag 不保留跨 flag 的原始顺序，这里按
+// link → copy → compare 归组；实际使用中通常只用其中一种。
+func buildDestBasis(o *cli.Options) rsync.DestBasis {
+	var b rsync.DestBasis
+	for _, d := range o.LinkDest {
+		b.Entries = append(b.Entries, rsync.DestBasisEntry{Kind: rsync.DestBasisLink, Dir: d})
+	}
+	for _, d := range o.CopyDest {
+		b.Entries = append(b.Entries, rsync.DestBasisEntry{Kind: rsync.DestBasisCopy, Dir: d})
+	}
+	for _, d := range o.CompareDest {
+		b.Entries = append(b.Entries, rsync.DestBasisEntry{Kind: rsync.DestBasisCompare, Dir: d})
+	}
+	return b
 }
 
 // progressMode 决定实时进度模式：

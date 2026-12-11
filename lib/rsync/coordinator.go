@@ -39,6 +39,8 @@ type SyncCoordinator struct {
 	keepDirLinks    bool
 	safeLinks       bool
 	copyUnsafeLinks bool
+	// destBasis 是 push 时转发给远端 receiver 的增量备份基准。
+	destBasis DestBasis
 	// -D 设备/特殊文件保留（远端命令 + sender rdev 编码）
 	preserveDevs bool
 	// -X 扩展属性保留（远端命令 + sender xattr 字段）
@@ -107,6 +109,7 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 	sc.protocol.SetKeepDirLinks(sc.keepDirLinks)
 	sc.protocol.SetSafeLinks(sc.safeLinks)
 	sc.protocol.SetPreserveLinks(sc.preserveLinks)
+	sc.protocol.SetDestBasis(sc.destBasis)
 	sc.protocol.SetPreserveDevices(sc.preserveDevs)
 	sc.protocol.SetPreserveXattrs(sc.preserveXattrs)
 	sc.protocol.SetPreserveAcls(sc.preserveAcls)
@@ -206,6 +209,9 @@ func (sc *SyncCoordinator) SetCopyLinks(v bool) { sc.copyLinks = v }
 // SetPreserveLinks 设置 -l/-a（须在 Connect 前调用）。push 时远端 receiver
 // 必须知道 flist 是否携带 symlink_name 字段，否则解析错位。
 func (sc *SyncCoordinator) SetPreserveLinks(v bool) { sc.preserveLinks = v }
+
+// SetDestBasis 设置增量备份基准（须在 Connect 前调用）。
+func (sc *SyncCoordinator) SetDestBasis(b DestBasis) { sc.destBasis = b }
 
 // SetLinkPolicy 设置 link policy 家族（须在 Connect 前调用）。
 func (sc *SyncCoordinator) SetLinkPolicy(p LinkPolicy, keepDirLinks, safeLinks bool) {

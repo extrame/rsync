@@ -43,18 +43,41 @@ func TestMultiplexedReaderCollectsServerErrors(t *testing.T) {
 	if !m.HasServerError() {
 		t.Fatal("HasServerError() = false, want true")
 	}
-	if len(errs) != 3 {
-		t.Fatalf("ServerErrors() has %d entries, want 3: %q", len(errs), errs)
+	// MSG_WARNING 只回显、不计入失败（对齐 C rsync FWARNING 不影响退出码）。
+	// 故这里只有 ERROR_XFER + ERROR 两条。
+	if len(errs) != 2 {
+		t.Fatalf("ServerErrors() has %d entries, want 2: %q", len(errs), errs)
 	}
 	want := []string{
 		"mkstemp \".a.txt\" failed: Permission denied (13)",
 		"failed to set times: Operation not permitted (1)",
-		"some warning",
 	}
 	for i := range want {
 		if errs[i] != want[i] {
 			t.Errorf("ServerErrors()[%d] = %q, want %q", i, errs[i], want[i])
 		}
+	}
+}
+
+func TestMultiplexedReaderWarningIsNotServerError(t *testing.T) {
+	// 回归：C 端 "--link-dest arg does not exist" 走 FWARNING(MSG_WARNING)。
+	// 它应被回显但不计入失败，否则无害告警会让 gosync 误判 RC=1
+	// （原生 rsync 此时 RC=0）。
+	stream := bytes.Join([][]byte{
+		mplexFrame(MSG_WARNING, "--link-dest arg does not exist: basL\n"),
+		mplexFrame(MSG_DATA, "data"),
+	}, nil)
+
+	m := NewMultiplexedReader(bytes.NewReader(stream))
+	buf := make([]byte, 32)
+	for {
+		_, err := m.Read(buf)
+		if err != nil {
+			break
+		}
+	}
+	if m.HasServerError() {
+		t.Errorf("HasServerError() = true for WARNING only, want false: %q", m.ServerErrors())
 	}
 }
 

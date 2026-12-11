@@ -184,6 +184,8 @@ type daemonArgs struct {
 	keepDirLinks    bool // -K：receiver 端保留目标端目录链接
 	safeLinks       bool // --safe-links：receiver 端丢弃越界链接
 	copyUnsafeLinks bool // --copy-unsafe-links：sender 端 deref 越界链接
+	// 增量备份基准（--link-dest/--copy-dest/--compare-dest），receiver 侧。
+	destBasis DestBasis
 }
 
 // parseDaemonServerArgs 解析 daemon 参数流。C client 会把短选项合并成
@@ -207,6 +209,15 @@ func parseDaemonServerArgs(args []string) (*daemonArgs, error) {
 			a.copyUnsafeLinks = true
 		case arg == "--safe-links":
 			a.safeLinks = true
+		case strings.HasPrefix(arg, "--link-dest="):
+			a.destBasis.Entries = append(a.destBasis.Entries, DestBasisEntry{
+				Kind: DestBasisLink, Dir: strings.TrimPrefix(arg, "--link-dest=")})
+		case strings.HasPrefix(arg, "--copy-dest="):
+			a.destBasis.Entries = append(a.destBasis.Entries, DestBasisEntry{
+				Kind: DestBasisCopy, Dir: strings.TrimPrefix(arg, "--copy-dest=")})
+		case strings.HasPrefix(arg, "--compare-dest="):
+			a.destBasis.Entries = append(a.destBasis.Entries, DestBasisEntry{
+				Kind: DestBasisCompare, Dir: strings.TrimPrefix(arg, "--compare-dest=")})
 		case arg == "--delete":
 			a.deleteMode = true
 		case arg == "--compress-choice=zstd":
@@ -574,6 +585,7 @@ func (s *DaemonServer) runPush(br *bufio.Reader, bw *bufio.Writer, a *daemonArgs
 	recv.SetPreserveDevices(a.preserveDevs)
 	recv.SetSafeLinks(a.safeLinks)
 	recv.SetKeepDirLinks(a.keepDirLinks)
+	recv.SetDestBasis(a.destBasis)
 	recv.SetDelete(a.deleteMode)
 	if a.compress {
 		if a.compressZstd {

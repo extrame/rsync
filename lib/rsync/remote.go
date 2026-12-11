@@ -142,6 +142,8 @@ func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.S
 	}, r.options.KeepDirLinks, r.options.SafeLinks)
 	// -l/-a：远端 receiver 据此在 flist 中读取 symlink_name 字段。
 	coordinator.SetPreserveLinks(r.options.Links || r.options.Archive)
+	// --link-dest / --copy-dest / --compare-dest：远端 receiver 执行基准命中。
+	coordinator.SetDestBasis(r.options.DestBasis)
 	coordinator.SetBwLimit(r.options.BwLimit)
 	// --inplace/--append：appendMode 语义（0=off 1=append 2=append-verify），
 	// append 隐含 inplace（对齐 options.c）。
@@ -308,6 +310,9 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	// --safe-links：本地 receiver 过滤越界链接；-K：目标端目录链接保留。
 	recv.SetSafeLinks(r.options.SafeLinks)
 	recv.SetKeepDirLinks(r.options.KeepDirLinks)
+	// --link-dest / --copy-dest / --compare-dest：本地 receiver 作为 generator
+	// 直接按基准判断是否请求传输。
+	recv.SetDestBasis(r.options.DestBasis)
 	recv.SetDelete(r.options.Delete)
 	recv.SetDeleteExcluded(r.options.DeleteExcluded)
 	recv.SetFilterRules(r.options.FilterRules)

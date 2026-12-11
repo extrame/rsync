@@ -91,8 +91,16 @@ func (fl *FileList) AddEntry(path string, info os.FileInfo, linkTarget string) e
 }
 
 func (fl *FileList) ScanDirectory(root string) error {
+	root = filepath.Clean(root)
 	return filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
+			return nil
+		}
+
+		// 跳过源根目录自身：rsync 的 flist 不含顶层 "." 条目（目标根目录
+		// 由接收端隐式创建）。否则会把 basename(root) 当成一个真实子目录
+		// 发过去，产生多余的 dst/<root-name>/ 目录。
+		if path == root {
 			return nil
 		}
 
@@ -110,7 +118,18 @@ func (fl *FileList) ScanDirectory(root string) error {
 			}
 		}
 
-		return fl.AddEntry(path, info, linkTarget)
+		if err := fl.AddEntry(path, info, linkTarget); err != nil {
+			return err
+		}
+		// rsync flist 的 name 是相对传输根的路径（含子目录，如 sub/n.txt），
+		// 不是 basename。syncDirectory 会用 filepath.Join(source, entry.Name)
+		// 重建源路径；用 basename 会把子目录文件扁平化到根目录。
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		fl.Entries[len(fl.Entries)-1].Name = filepath.ToSlash(rel)
+		return nil
 	})
 }
 

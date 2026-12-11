@@ -80,13 +80,16 @@ type RsyncOptions struct {
 	SafeLinks bool
 	// CopyUnsafeLinks --copy-unsafe-links：sender 端 deref 越界链接。
 	CopyUnsafeLinks bool
-	Perms           bool
-	Owner           bool
-	Group           bool
-	Times           bool
-	Port            int
-	Source          []string
-	Destination     string
+	// DestBasis 是 --link-dest / --copy-dest / --compare-dest 的基准目录集合：
+	// 目标端命中一致文件时硬链接 / 复制 / 跳过，而不是重新传输。
+	DestBasis   DestBasis
+	Perms       bool
+	Owner       bool
+	Group       bool
+	Times       bool
+	Port        int
+	Source      []string
+	Destination string
 }
 
 type Rsync struct {
@@ -246,6 +249,22 @@ func (r *Rsync) syncDirectory(source, dest string, fl *flist.FileList) error {
 			}
 
 		case flist.FileTypeRegular:
+			// --link-dest / --copy-dest / --compare-dest：基准中已有一致文件时
+			// 硬链接 / 复制 / 跳过，而不是重新复制。
+			if !r.options.DestBasis.Empty() {
+				handled, err := r.options.DestBasis.TryBasis(
+					dest, entry.Name, dstPath, entry.Size, entry.Mtime.Unix(), srcPath, r.options.Checksum)
+				if err != nil {
+					r.stats.Errors++
+					r.Printf("dest-basis %s: %v", entry.Name, err)
+				} else if handled {
+					r.stats.FilesSkipped++
+					if r.options.Verbose {
+						fmt.Printf("reused from dest-basis: %s\n", entry.Name)
+					}
+					continue
+				}
+			}
 			if err := r.syncFile(srcPath, dstPath); err != nil {
 				r.stats.Errors++
 				r.Printf("failed to sync %s: %v", srcPath, err)

@@ -101,11 +101,16 @@ type MultiplexedReader struct {
 	bufPos  int       // buf 中的读取位置
 	rawLog  []byte    // 原始字节记录（如果启用）
 	logging bool      // 是否记录原始字节
-	// serverErrors 累积对端经 mplex 发来的错误/警告文本（MSG_ERROR、
-	// MSG_ERROR_XFER、MSG_WARNING）。C rsync 会把这些 rwrite 到 stderr 并
-	// 累加错误计数，最终以 code 23（partial transfer）退出；gosync 此前
-	// 只 debugf 打印后丢弃，导致服务端拒写时误报成功（RC=0）。传输完成后
-	// 由调用方通过 ServerErrors() 检查并转成非零退出码。
+	// serverErrors 累积对端经 mplex 发来的错误文本（MSG_ERROR、
+	// MSG_ERROR_XFER）。C rsync 的 got_xfer_error（→ exit 23）只在
+	// rwrite(FERROR_XFER) 时置位；FERROR/MSG_ERROR 由各失败路径自行
+	// exit_cleanup，也代表真实远端错误，故一并计入失败。gosync 此前
+	// 只 debugf 打印后丢弃，导致服务端拒写时误报成功（RC=0）。
+	// 传输完成后由调用方通过 ServerErrors() 检查并转成非零退出码。
+	//
+	// 注意 MSG_WARNING（FWARNING）不计入失败：C 端只把它写到 stderr，
+	// 不影响退出码（如 "--link-dest arg does not exist" 这类无害告警）。
+	// 警告文本仍会即时回显，但不进入本切片。
 	serverErrors []string
 	// onErrorExit 在收到 MSG_ERROR_EXIT 时调用（daemon server 用于回空帧，
 	// 完成 io.c 的双向退出确认）。调用后 Read 统一返回 io.EOF。
@@ -133,8 +138,9 @@ func (m *MultiplexedReader) EnableRawLog() {
 // 完成 C 端 io.c:1666 要求的双向退出确认。
 func (m *MultiplexedReader) SetErrorExitHandler(f func()) { m.onErrorExit = f }
 
-// ServerErrors 返回对端报告的错误/警告文本（已去除末尾换行）。
-// 对应 C rsync 经 mplex 发来的 MSG_ERROR / MSG_ERROR_XFER / MSG_WARNING。
+// ServerErrors 返回对端报告的**错误**文本（已去除末尾换行）。
+// 对应 C rsync 经 mplex 发来的 MSG_ERROR / MSG_ERROR_XFER。
+// MSG_WARNING 不在此列（它只回显，不影响退出码）。
 func (m *MultiplexedReader) ServerErrors() []string {
 	return m.serverErrors
 }
@@ -251,14 +257,19 @@ func (m *MultiplexedReader) Read(p []byte) (int, error) {
 				}
 				debugf("[DBG_MPLEX] non-DATA type=%d payload=%s\n", tagType, string(msgData))
 
-				// MSG_ERROR / MSG_ERROR_XFER / MSG_WARNING：累积错误文本。
+				// 所有远端日志（ERROR / ERROR_XFER / WARNING / INFO / LOG）
+				// 都即时回显到 stderr，对齐 C rsync rwrite() 的行为，让
+				// 用户看到远端发生了什么。但只有错误计入失败判定：
+				//   - MSG_ERROR / MSG_ERROR_XFER：计入 serverErrors（→ 非零退出码）
+				//   - MSG_WARNING：仅回显，不影响退出码（C 端 FWARNING 语义，
+				//     如 "--link-dest arg does not exist" 这类无害告警）
 				// 不在此处直接返回错误——消息可能在数据流中途到达，需先让
 				// 收尾握手（stats/goodbye）正常完成，再由调用方统一检查。
 				if tagType == MSG_ERROR || tagType == MSG_ERROR_XFER || tagType == MSG_WARNING {
 					text := strings.TrimRight(string(msgData), "\r\n")
-					m.serverErrors = append(m.serverErrors, text)
-					// 对齐 C rsync rwrite(FERROR/FERROR_XFER/FWARNING, ...)：
-					// 远端错误即时回显到 stderr，用户能看到具体失败原因。
+					if tagType == MSG_ERROR || tagType == MSG_ERROR_XFER {
+						m.serverErrors = append(m.serverErrors, text)
+					}
 					fmt.Fprintln(os.Stderr, text)
 				}
 			}

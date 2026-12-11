@@ -52,35 +52,42 @@ type Options struct {
 	SafeLinks bool
 	// --copy-unsafe-links：把指向传输树外部的符号链接 dereference 成目标。
 	CopyUnsafeLinks bool
-	Perms           bool
-	Times           bool
-	Owner           bool
-	Group           bool
-	Devices         bool
-	Specials        bool
-	Xattrs          bool
-	Acls            bool
-	Existing        bool
-	IgnoreExisting  bool
-	MaxSize         string
-	MinSize         string
-	BwLimit         string
-	Timeout         int
-	Stats           bool
-	ItemizeChanges  bool
-	Rsh             string
-	Port            int
-	PasswordFile    string
-	Exclude         []string
-	Include         []string
-	ExcludeFrom     []string
-	IncludeFrom     []string
-	Filter          []string
-	CvsExclude      bool
-	DeleteExcluded  bool
-	HardLinks       bool
-	FilesFrom       string
-	From0           bool
+	// 增量备份基准目录（相对目标目录或绝对路径），可重复指定：
+	//   --link-dest    命中时硬链接到基准文件
+	//   --copy-dest    命中时从基准复制
+	//   --compare-dest 命中时只比较、不落地
+	LinkDest       []string
+	CopyDest       []string
+	CompareDest    []string
+	Perms          bool
+	Times          bool
+	Owner          bool
+	Group          bool
+	Devices        bool
+	Specials       bool
+	Xattrs         bool
+	Acls           bool
+	Existing       bool
+	IgnoreExisting bool
+	MaxSize        string
+	MinSize        string
+	BwLimit        string
+	Timeout        int
+	Stats          bool
+	ItemizeChanges bool
+	Rsh            string
+	Port           int
+	PasswordFile   string
+	Exclude        []string
+	Include        []string
+	ExcludeFrom    []string
+	IncludeFrom    []string
+	Filter         []string
+	CvsExclude     bool
+	DeleteExcluded bool
+	HardLinks      bool
+	FilesFrom      string
+	From0          bool
 	// FilterRules 是按命令行出现顺序构建的完整过滤规则集
 	//（--filter/--include/--exclude/... 交叉顺序保留），push 本地过滤、
 	// pull 线上发送与 delete 保护共用。运行时字段，不对应单个 flag。
@@ -184,6 +191,9 @@ func (p *Parser) setupFlags() {
 	fs.BoolVarP(&p.options.KeepDirLinks, "keep-dirlinks", "K", false, "treat symlinked dir on receiver as dir")
 	fs.BoolVar(&p.options.SafeLinks, "safe-links", false, "ignore symlinks that point outside the copied tree")
 	fs.BoolVar(&p.options.CopyUnsafeLinks, "copy-unsafe-links", false, "transform unsafe symlinks into referent files")
+	fs.StringArrayVar(&p.options.LinkDest, "link-dest", nil, "hardlink unchanged files from DIR")
+	fs.StringArrayVar(&p.options.CopyDest, "copy-dest", nil, "copy unchanged files from DIR")
+	fs.StringArrayVar(&p.options.CompareDest, "compare-dest", nil, "skip transferring files unchanged vs DIR")
 	fs.BoolVarP(&p.options.Perms, "perms", "p", false, "preserve permissions")
 	fs.BoolVarP(&p.options.Times, "times", "t", false, "preserve times")
 	fs.BoolVarP(&p.options.Owner, "owner", "o", false, "preserve owner")
@@ -358,6 +368,15 @@ func BuildArgv(options *Options, source []string, dest string) []string {
 	}
 	if options.CopyLinks {
 		argv = append(argv, "--copy-links")
+	}
+	for _, d := range options.LinkDest {
+		argv = append(argv, "--link-dest="+d)
+	}
+	for _, d := range options.CopyDest {
+		argv = append(argv, "--copy-dest="+d)
+	}
+	for _, d := range options.CompareDest {
+		argv = append(argv, "--compare-dest="+d)
 	}
 	if options.Existing {
 		argv = append(argv, "--existing")
