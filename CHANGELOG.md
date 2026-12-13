@@ -4,6 +4,33 @@ All notable changes to this project are documented here. Versioning follows [Sem
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-13
+
+Residual-gap cleanup for `-X` / `-A`. This milestone closes the last entries on
+the roadmap: abbreviated xattr secondary requests for non-transfer entries, and
+the daemon-mode argument chain that made `-X`/`-A` a no-op on `rsync://` in both
+directions.
+
+### Added
+
+- **Abbreviated xattr secondary requests for non-transfer entries** (directories / symlinks / devices): `sendNonTransferRequest` — the generator request path for every entry that carries no file data — now mirrors the transfer path. When `-X` is on and an entry holds an abbreviated value (a value longer than 32 bytes is sent as a 16-byte MD5 digest), the generator sets `ITEM_REPORT_XATTR`, emits the `send_xattr_request` num list right after the iflags, and consumes the sender's full-value response right after the echo iflags (`generator.c:593-598`, `sender.c:197`). Previously this path sent no request, so a directory whose long xattr had no transfer-file twin to fill the shared `xattrCache` slot landed with `skip unresolved abbrev` and lost the attribute silently. Verified against a native rsync 3.4.3 daemon: pure-directory long xattrs (60 and 80 bytes, with no file sharing the cache) and mixed trees (dir + symlink + fifo) now match native byte for byte.
+- **`-X` / `-A` over `rsync://`** (both directions): the daemon argument parser learned the `X` and `A` cluster letters (`daemonArgs.preserveXattrs` / `preserveAcls`), the daemon pull sender now calls `SetPreserveXattrs`/`SetPreserveAcls` so its flist carries the trailing xattr/ACL fields, and the daemon push receiver does the same so it can parse them, request full values and land them. The client already sent `-X`/`-A`; the server side was silently ignoring them.
+
+### Fixed
+
+- **Sender read an xattr request for every transferred file**: the sender's "did the generator request xattrs?" test included `ITEM_TRANSFER`, so a plain file transfer (which sets `ITEM_TRANSFER` but not `ITEM_REPORT_XATTR`) made the sender treat the following `sum_head` as an xattr request list. This never surfaced before because the daemon sender never enabled `preserveXattrs`; once it did, every `-X` pull deadlocked with `read sum_head: unexpected EOF`. The condition now matches upstream exactly — `generator.c:596` only writes request bytes when `iflags & ITEM_REPORT_XATTR` (with `fd = -1` upstream writes nothing at all), so `ITEM_REPORT_XATTR` is now the sole trigger on the sender side too.
+
+### Known limitations
+
+- Plain local→local sync does not apply `-X`/`-A`: `RsyncOptions` carries the flags and the protocol paths honour them, but `syncLocal` has no xattr/ACL landing step. Remote (SSH and `rsync://`) transfers are unaffected.
+- On macOS the wire-name mapping is lossy for attributes the user set *with* a `user.` prefix: `XattrNameForWire` leaves the prefix alone while `XattrNameFromWire` strips it, so `user.foo` comes back as `foo`. The data is preserved; only the name differs. This is the v0.8 namespace design (macOS `com.apple.*` ↔ Linux `user.com.apple.*` round-trip), not a regression here.
+- Symlink xattrs are skipped on landing (documented since v0.8; macOS symlink xattr support is limited and `Setxattr` follows links).
+
+### Tests
+
+- `TestParseDaemonArgsXattrsAcls` (separate flags, the real cluster form `-logDtpXAe.iLsfxCIvu`, none, `-X` only) and `TestAbbrevXattrNums` (only `Digest != nil` entries are requested) lock the two invariants that broke.
+- Cross-checked against rsync 3.4.3 — **25/25**: gosync pull from a native daemon (pure-dir 60 B / 80 B, shared-cache, mixed dir+symlink+fifo), gosync pull from a gosync daemon, gosync push to a gosync daemon with a native push as the control, and `-X -A` combined. `go test ./...` green; v0.11 link-policy (28/28) and v0.12 selection/timing (26/5/18/40/20) regressions stay green.
+
 ## [0.12.0] - 2026-12-11
 
 Transfer selection & timing. Every item below is cross-checked against a local

@@ -2205,11 +2205,16 @@ func (s *Sender) SendFiles(srcDir string) error {
 			}
 			// ITEM_REPORT_XATTR：generator 在 itemize 后附 send_xattr_request
 			// 序列（xattrs.c:623：varint(num 差) 列表 + byte(0) 终止）。
-			// 条件对齐 generator.c:587-590：
-			//   preserve_xattrs && iflags&(REPORT_XATTR|TRANSFER) &&
-			//   !(want_xattr_optim && XNAME_FOLLOWS && LOCAL_CHANGE)
-			// 时 generator 才写 payload（fd=sock_f_out）。gosync 的 eFlag
-			// 无 'x'，proto>=31 → want_xattr_optim=1。
+			//
+			// 关键：C 端 generator.c:593-598 里 send_xattr_request 的 fd 为
+			//   iflags&ITEM_REPORT_XATTR && !(want_xattr_optim && XNAME&&LOCAL)
+			//       ? sock_f_out : -1;
+			// fd==-1 时只把 XSTATE_ABBREV 改成 XSTATE_DONE，**不写任何字节**
+			// （xattrs.c:686 `if (f_out >= 0) write_byte(f_out, 0)`）。
+			// 因此 sender 只有看到 ITEM_REPORT_XATTR 时才能去读请求列表——
+			// 早前这里把 ITEM_TRANSFER 也算进条件，导致普通文件（TRANSFER
+			// 但无 REPORT_XATTR）把 sum_head 当 xattr 请求读，流错位卡死。
+			// gosync 的 eFlag 无 'x'，proto>=31 → want_xattr_optim=1。
 			//
 			// 列表是「相对上一个请求的 num 差」，累加得到 1-based 的 xattr
 			// 编号（对应 file 的 Xattrs 列表索引+1）。gosync 作为 sender 要
@@ -2217,7 +2222,7 @@ func (s *Sender) SendFiles(srcDir string) error {
 			wantXattrOptim := s.proto >= 31
 			hasXnameLocal := iflags&ITEM_XNAME_FOLLOWS != 0 && iflags&ITEM_LOCAL_CHANGE != 0
 			generatorSendsXattrReq := s.preserveXattrs &&
-				iflags&(ITEM_REPORT_XATTR|ITEM_TRANSFER) != 0 &&
+				iflags&ITEM_REPORT_XATTR != 0 &&
 				!(wantXattrOptim && hasXnameLocal)
 			if generatorSendsXattrReq {
 				reqNums, err := s.readXattrRequest()

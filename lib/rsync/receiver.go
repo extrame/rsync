@@ -865,7 +865,7 @@ func (r *Receiver) ReceiveFiles() error {
 				// 对齐原版：未启用 -l/-a 时不落地符号链接（file list 中
 				// 也没有链接目标字段）；仍回 NDX echo 保持流一致。
 				debugf("[RECV] skipping non-regular file %s\n", file.Name)
-				if err := r.sendNonTransferRequest(i, file.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW); err != nil {
+				if err := r.sendNonTransferRequest(i, file.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW, nil); err != nil {
 					return err
 				}
 				continue
@@ -874,7 +874,7 @@ func (r *Receiver) ReceiveFiles() error {
 			// 对齐 generator.c:1558 的 safe_symlinks 分支（itemize 后 cleanup）。
 			if !r.symlinkAllowed(file.LinkTarget, file.Name) {
 				debugf("[RECV] ignoring unsafe symlink %s -> %s\n", file.Name, file.LinkTarget)
-				if err := r.sendNonTransferRequest(i, file.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW); err != nil {
+				if err := r.sendNonTransferRequest(i, file.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW, nil); err != nil {
 					return err
 				}
 				continue
@@ -888,7 +888,7 @@ func (r *Receiver) ReceiveFiles() error {
 				return fmt.Errorf("create symlink %s -> %s: %w", file.Name, file.LinkTarget, err)
 			}
 			r.applyFileMetadata(linkPath, file.Mode, file.UID, file.GID, true)
-			if err := r.sendNonTransferRequest(i, file.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW); err != nil {
+			if err := r.sendNonTransferRequest(i, file.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW, nil); err != nil {
 				return err
 			}
 			fmt.Printf("created symlink: %s -> %s\n", file.Name, file.LinkTarget)
@@ -1265,7 +1265,7 @@ func (r *Receiver) PullFromRemote() error {
 				fmt.Printf("created dir: %s (unchanged, no ndx)\n", entry.Name)
 				continue
 			}
-			if err := r.sendNonTransferRequest(i, entry.Name, iflags); err != nil {
+			if err := r.sendNonTransferRequest(i, entry.Name, iflags, entry); err != nil {
 				return err
 			}
 			fmt.Printf("created dir: %s\n", entry.Name)
@@ -1280,7 +1280,7 @@ func (r *Receiver) PullFromRemote() error {
 				// 保持响应流与 sender 侧 itemize 序列一致。
 				debugf("[PULL] skipping non-regular file %s\n", entry.Name)
 				if isNew {
-					if err := r.sendNonTransferRequest(i, entry.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW); err != nil {
+					if err := r.sendNonTransferRequest(i, entry.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW, nil); err != nil {
 						return err
 					}
 				}
@@ -1301,7 +1301,7 @@ func (r *Receiver) PullFromRemote() error {
 			if !r.symlinkAllowed(entry.LinkName, entry.Name) {
 				debugf("[PULL] ignoring unsafe symlink %s -> %s\n", entry.Name, entry.LinkName)
 				if isNew {
-					if err := r.sendNonTransferRequest(i, entry.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW); err != nil {
+					if err := r.sendNonTransferRequest(i, entry.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW, nil); err != nil {
 						return err
 					}
 				}
@@ -1318,7 +1318,7 @@ func (r *Receiver) PullFromRemote() error {
 			}
 			if isNew {
 				// 对应 generator.c:1038 itemize(..., ITEM_LOCAL_CHANGE, ...) + ITEM_IS_NEW
-				if err := r.sendNonTransferRequest(i, entry.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW); err != nil {
+				if err := r.sendNonTransferRequest(i, entry.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW, entry); err != nil {
 					return err
 				}
 			}
@@ -1330,7 +1330,7 @@ func (r *Receiver) PullFromRemote() error {
 			linkPath := filepath.Join(r.outputDir, entry.Name)
 			_, statErr := os.Lstat(linkPath)
 			if statErr != nil {
-				if err := r.sendNonTransferRequest(i, entry.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW); err != nil {
+				if err := r.sendNonTransferRequest(i, entry.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW, nil); err != nil {
 					return err
 				}
 			}
@@ -1377,7 +1377,7 @@ func (r *Receiver) PullFromRemote() error {
 			r.applyFileMetadata(nodePath, entry.Mode, entry.UID, entry.GID, false)
 			fmt.Printf("created %s: %s\n", nodeKindName(entry.Mode), entry.Name)
 			if isNew {
-				if err := r.sendNonTransferRequest(i, entry.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW); err != nil {
+				if err := r.sendNonTransferRequest(i, entry.Name, ITEM_LOCAL_CHANGE|ITEM_IS_NEW, entry); err != nil {
 					return err
 				}
 			}
@@ -1630,19 +1630,39 @@ func isEOLError(err error) bool {
 	return false
 }
 
-// sendNonTransferRequest 发送目录/符号链接等非传输条目的 generator 请求
+// sendNonTransferRequest 发送目录/符号链接/设备等非传输条目的 generator 请求
 // （NDX + iflags），并消费 sender 回写的 ndx+iflags echo。
 // 对应 sender.c：iflags 无 ITEM_TRANSFER 时 write_ndx_and_attrs 只回写
 // ndx+iflags（无 sum_head/token），不消费会导致响应流错位。
 // echo 若带 ITEM_BASIS_TYPE_FOLLOWS（1 字节 fnamecmp_type）或
 // ITEM_XNAME_FOLLOWS（vstring，-H 硬链接条目恒带，值为组首名字），
 // 必须一并消费（sender.c:write_ndx_and_attrs）。
-func (r *Receiver) sendNonTransferRequest(ndx int, name string, iflags uint16) error {
+//
+// entry 非 nil 且启用 -X 时，若条目含缩写 xattr（Digest 非 nil），按
+// generator.c:593-598 置 ITEM_REPORT_XATTR 并在 iflags 之后发二次请求，
+// 再在 echo iflags 之后消费 sender 的完整值响应（sender.c:197）。此前该
+// 路径漏发请求：只有目录带长 xattr（无传输文件共享 xattrCache）时摘要
+// 无法解析，落地阶段会 skip unresolved abbrev，xattr 静默丢失。
+// 跳过的条目（不落地）传 nil，避免请求无人消费的 xattr 响应。
+func (r *Receiver) sendNonTransferRequest(ndx int, name string, iflags uint16, entry *FileEntry) error {
 	if err := r.SendNdx(int32(ndx)); err != nil {
 		return fmt.Errorf("send ndx for %s: %w", name, err)
 	}
+	var xattrNums []int32
+	if r.preserveXattrs && entry != nil {
+		xattrNums = abbrevXattrNums(entry)
+		if len(xattrNums) > 0 {
+			iflags |= ITEM_REPORT_XATTR
+		}
+	}
 	if err := r.SendIflags(iflags); err != nil {
 		return fmt.Errorf("send iflags for %s: %w", name, err)
+	}
+	if len(xattrNums) > 0 {
+		if err := r.sendXattrRequest(xattrNums); err != nil {
+			return fmt.Errorf("send xattr request for %s: %w", name, err)
+		}
+		debugf("[PULL] xattr request (non-transfer) %s nums=%v\n", name, xattrNums)
 	}
 	echoNdx, err := ReadNdx(r.mplex, &r.readPrevPositive, &r.readPrevNegative, r.proto >= 30)
 	if err != nil {
@@ -1667,6 +1687,11 @@ func (r *Receiver) sendNonTransferRequest(ndx int, name string, iflags uint16) e
 	if echoIflags&ITEM_XNAME_FOLLOWS != 0 {
 		if _, err := readVString(r.mplex); err != nil {
 			return fmt.Errorf("read echo xname for %s: %w", name, err)
+		}
+	}
+	if echoIflags&ITEM_REPORT_XATTR != 0 && len(xattrNums) > 0 && entry != nil {
+		if err := r.recvXattrResponse(entry); err != nil {
+			return fmt.Errorf("read xattr response for %s: %w", name, err)
 		}
 	}
 	return nil

@@ -178,6 +178,8 @@ type daemonArgs struct {
 	preserveHardLinks bool
 	preserveDevs      bool
 	preservePerms     bool
+	preserveXattrs    bool // -X：扩展属性（server sender 收集 + receiver 落地）
+	preserveAcls      bool // -A：ACL（server sender 收集 + receiver 落地）
 	copyLinks         bool // -L：server sender 端 dereference symlink
 	// link policy 家族（命名对应本地端最终语义，见 parseDaemonServerArgs）
 	copyDirLinks    bool // -k：sender 端仅 deref 目录链接
@@ -290,6 +292,10 @@ func parseDaemonServerArgs(args []string) (*daemonArgs, error) {
 					a.preserveDevs = true
 				case 'p':
 					a.preservePerms = true
+				case 'X':
+					a.preserveXattrs = true
+				case 'A':
+					a.preserveAcls = true
 				case 'z':
 					a.compress = true
 				}
@@ -599,6 +605,11 @@ func (s *DaemonServer) runPull(br *bufio.Reader, bw *bufio.Writer, a *daemonArgs
 	}
 	sender.SetPreserveHardLinks(a.preserveHardLinks)
 	sender.SetPreserveDevices(a.preserveDevs)
+	// -X / -A：server sender 需在 flist entry 尾部写出 xattr/ACL 字段。
+	// 缺失会让客户端把 xattr 字节当成下一个 entry，导致流错位
+	// （实测 "xattr index 16399 out of range"）。
+	sender.SetPreserveXattrs(a.preserveXattrs)
+	sender.SetPreserveAcls(a.preserveAcls)
 	sender.SetSizeFilter(a.sizeFilter)
 	sender.SetArchive(true)
 	if a.compress {
@@ -637,6 +648,10 @@ func (s *DaemonServer) runPush(br *bufio.Reader, bw *bufio.Writer, a *daemonArgs
 	recv.SetPreserveLinks(a.preserveLinks)
 	recv.SetPreserveHardLinks(a.preserveHardLinks)
 	recv.SetPreserveDevices(a.preserveDevs)
+	// -X / -A：server receiver（generator 角色）需在 flist 解析时读取
+	// xattr/ACL 字段，并为缩写 xattr 发起二次请求、落地完整值。
+	recv.SetPreserveXattrs(a.preserveXattrs, xattrAbbrevSumLen)
+	recv.SetPreserveAcls(a.preserveAcls)
 	recv.SetSafeLinks(a.safeLinks)
 	recv.SetKeepDirLinks(a.keepDirLinks)
 	a.destBasis.ModifyWindow = a.modifyWindow

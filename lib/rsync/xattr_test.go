@@ -91,3 +91,58 @@ func TestXattrDigestIsBareMD5(t *testing.T) {
 		t.Fatalf("md5 len %d != abbrev sum len %d", len(sum), xattrAbbrevSumLen)
 	}
 }
+
+// TestParseDaemonArgsXattrsAcls 守住 daemon 模式下 -X/-A 的解析：
+// client 侧 daemonServerArgs 会把它们作为独立参数或并入短选项簇发送，
+// 两种形态都必须识别，否则 server sender/receiver 不会处理 xattr 字段，
+// 客户端读 flist 时把 xattr 字节当下一 entry（曾实测 "xattr index out of range"）。
+func TestParseDaemonArgsXattrsAcls(t *testing.T) {
+	cases := []struct {
+		name  string
+		args  []string
+		wantX bool
+		wantA bool
+	}{
+		{"separate", []string{"--server", "--sender", "-X", "-A", "-r", ".", "m/"}, true, true},
+		// 真实 native client 形态：X/A 位于 'e' 之前（实测
+		// "-logDtpXre.iLsfxCIvu"，'e' 之后的 "iLsfxCIvu" 是 client_info）。
+		{"cluster", []string{"--server", "-logDtpXAe.iLsfxCIvu", ".", "m/"}, true, true},
+		{"none", []string{"--server", "--sender", "-r", "-t", ".", "m/"}, false, false},
+		{"x-only", []string{"--server", "--sender", "-X", ".", "m/"}, true, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			a, err := parseDaemonServerArgs(c.args)
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			if a.preserveXattrs != c.wantX {
+				t.Fatalf("preserveXattrs = %v, want %v", a.preserveXattrs, c.wantX)
+			}
+			if a.preserveAcls != c.wantA {
+				t.Fatalf("preserveAcls = %v, want %v", a.preserveAcls, c.wantA)
+			}
+		})
+	}
+}
+
+// TestAbbrevXattrNums 验证只把带 Digest（缩写值）的条目纳入二次请求，
+// 完整值条目不请求（避免把 16 字节摘要当真实值发送）。
+func TestAbbrevXattrNums(t *testing.T) {
+	entry := &FileEntry{Xattrs: []syscompat.XAttr{
+		{Name: "short", Value: []byte("v")},
+		{Name: "abbrev", Value: nil, Digest: make([]byte, 16)},
+		{Name: "short2", Value: []byte("w")},
+		{Name: "abbrev2", Value: nil, Digest: make([]byte, 16)},
+	}}
+	got := abbrevXattrNums(entry)
+	want := []int32{2, 4}
+	if len(got) != len(want) {
+		t.Fatalf("abbrevXattrNums = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("abbrevXattrNums = %v, want %v", got, want)
+		}
+	}
+}
