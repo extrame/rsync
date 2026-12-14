@@ -8,10 +8,10 @@ This document records gosync's **alignment progress and the baseline commit** re
 |---|---|
 | Upstream repo | `https://github.com/WayneD/rsync` (use mirror `https://gitee.com/mirrors/rsync.git` when GitHub is unreachable) |
 | Alignment baseline commit | `e72a464f66e3cfee9c17b5f34329acdfbfdb1194` (`e72a464`, 2026-12-11) |
-| Review scope | The 25 commits `df0bb4e..e72a464`: 16 skip / 4 port / 5 backlog — tables in §2b & §2c |
+| Review scope | The 25 commits `df0bb4e..e72a464`: 16 skip / 5 port / 4 backlog — tables in §2b & §2c |
 | Local C source tree | `../c-rsync/`, `RSYNC_VERSION = 3.5.0dev` (from an early source tarball, not a git clone) |
 | Persistent upstream clone | `../rsync-upstream/` (full git clone of the official repo; replaced the old throwaway `/tmp/rsync-official`) |
-| gosync version | `v0.16.0` |
+| gosync version | `v0.17.0` |
 
 > Next incremental alignment starting point: `git log --date=short --pretty=format:"%h %ad %s" e72a464..HEAD`
 
@@ -25,7 +25,7 @@ This document records gosync's **alignment progress and the baseline commit** re
 | `4f993ff` | 11-26 | flist: skip marked source dirs in local copies | skip | local-copy path only; gosync uses SSH remote mode |
 | `1915782` | 11-26 | progress: exclude skipped files from progress2 totals | **landed (v0.4.0)** | gosync implements `--info=progress2` (v0.4.0) with this commit's semantics: only generator-confirmed transfers (ITEM_TRANSFER) count toward progress2 totals |
 | `02cfb76` | 11-25 | fake-super: `--chmod-dest` for backup perms | skip | gosync had no fake-super / backup system at review time |
-| `cc4eed0` | 11-25 | daemon: named Unix sockets in module access rules | skip | gosync has no rsyncd daemon mode |
+| `cc4eed0` | 11-25 | daemon: named Unix sockets in module access rules | backlog (reclassified) | at review time gosync had no rsyncd daemon; it does now, so this is a real gap — tracked as §2c item 9 (`hosts allow` / `hosts deny` module ACL, incl. the `unix:` peer rule) |
 | `ebe5e2d` | 11-24 | backup: preserve deleted dirs, fail on copy errors | **landed (v0.3.0)** | incremental patch to the C backup system; gosync built its basic `--backup` system accordingly (backup-dir precedence, default `~` suffix, `--backup --delete` routes deletions to the backup dir, internal backup-dir auto-excluded) |
 | `0efa098` | 11-23 | sockopts: more socket options incl. strings | skip | transport-layer tuning, no functional semantics |
 | `88610d3` | 11-23 | generator: preserve newer dest symlinks with `--update-links` | **ported (verified)** | maps to `--update-links`, skip semantics for symlinks independent of `-u` |
@@ -55,7 +55,7 @@ This document records gosync's **alignment progress and the baseline commit** re
 | `e7fc45e` | 12-04 | testsuite: make full-write block count deterministic | skip | testsuite only |
 | `1be121c` | 12-04 | testsuite: avoid preserving daemon module root time | skip | testsuite only |
 | `aee8f3d` | 12-04 | receiver: preserve destination prefixes during sparse append | backlog | sparse-file creation is a real feature; gosync has no sparse foundation (v0.9 append is tail-only) |
-| `adfb1e8` | 12-04 | daemon: support PROXY protocol on filesystem Unix sockets | backlog | PROXY protocol is daemon feature semantics; gosync daemon has no PROXY support |
+| `adfb1e8` | 12-04 | daemon: support PROXY protocol on filesystem Unix sockets | **ported in v0.17.0** | full PROXY protocol (v1/v2 parse + `proxy protocol` / `proxy protocol hosts`) in `proxyproto.go`; peer verification split into the OS layer (`syscompat.DescribePeer`: inet / unix-path / unix-abstract, Windows & other OS stubs), see `docs/proxy-protocol.md` |
 | `970ade5` | 12-04 | syscall: use getentropy for temporary file names | skip | C temp-name safety hardening; no functional/protocol semantics |
 | `94c4b53` | 12-04 | daemon: pad module names in the module list | skip | daemon module-list cosmetic |
 | `60b2ccf` | 12-04 | sender: support exact-size local FIFO transfers on Linux | backlog | `--stream-source` is a real feature; gosync has no stream-source foundation |
@@ -67,7 +67,7 @@ This document records gosync's **alignment progress and the baseline commit** re
 | `02e630a` | 12-03 | progress: show unknown ETA when data remains at zero rate | skip | gosync progress2 column 4 shows **elapsed**, not ETA (model choice since v0.4.0); this commit patches C's ETA zero-rate corner case, which has no counterpart field in gosync. Not a capability gap — progress2 itself is present. (A future "align progress2 ETA column" enhancement could be filed separately.) |
 | `4da5640` | 11-28 | ci: restore LLVM packages and verify blocked endpoint reporting | skip | CI scripts/workflows only |
 
-**Summary**: 25 commits → 16 `skip` (CI/build/docs/testsuite + C-internal no-wire changes + `inc_recurse` boundary + progress elapsed-vs-ETA model difference), 4 `port` (`70a6dff`, `46c031c` landed in v0.14.0; `e72a464` landed in v0.15.0; `305e73b` landed in v0.16.0), 5 `backlog` still open (fileflags/nodump ×2, sparse append, PROXY protocol, stream-source). Baseline `e72a464`; the four ported commits are backlog closures under the corrected criterion. Remaining 5 gaps are tracked in §2c.
+**Summary**: 25 commits → 16 `skip` (CI/build/docs/testsuite + C-internal no-wire changes + `inc_recurse` boundary + progress elapsed-vs-ETA model difference), 5 `port` (`70a6dff`, `46c031c` landed in v0.14.0; `e72a464` landed in v0.15.0; `305e73b` landed in v0.16.0; `adfb1e8` landed in v0.17.0), 4 `backlog` still open (fileflags/nodump ×2, sparse append, stream-source). Baseline `e72a464`; the five ported commits are backlog closures under the corrected criterion. Remaining gaps — including two discovered while porting — are tracked in §2c.
 
 ## 2c. Backlog — feature gaps to close (as of 2026-12-14)
 
@@ -78,12 +78,14 @@ These are genuine rsync features that gosync does not yet implement. Per the cor
 | ~~1~~ | ~~`--stop-at` / `--stop-after` time-bounded transfer~~ | `70a6dff`, `46c031c` | CLI option + transfer-loop deadline check | — | **closed in v0.14.0** |
 | ~~2~~ | ~~daemon auth group rules~~ | `e72a464` | daemon auth (exists) + group-rule parsing in uidlist | — | **closed in v0.15.0** |
 | ~~3~~ | ~~transfer budget (`--file-transfer-budget`)~~ | `305e73b` | options + admit-file accounting + local quick-check | — | **closed in v0.16.0** |
-| 4 | PROXY protocol (daemon Unix sockets) | `adfb1e8` | daemon accept path + PROXY header parse | medium | open |
+| ~~4~~ | ~~PROXY protocol (daemon side)~~ | `adfb1e8` | — | — | **closed in v0.17.0** |
 | 5 | fileflags / `--preserve-nodump` | `298c429`, `a9770f5` | fileflags layer on top of xattr wire format (§5) | large, FreeBSD-specific | open |
 | 6 | sparse files (`--sparse` + append) | `aee8f3d` | sparse file writing + append interplay | large | open |
 | 7 | `--stream-source` (FIFO exact-size) | `60b2ccf` | stream-source option + poll-based FIFO reader | large, Linux-specific | open |
+| 8 | daemon inetd / Unix-socket listener | — (found in `adfb1e8` analysis) | `--daemon` entry that treats stdin as a connected socket, so a filesystem-named Unix socket can actually reach the daemon | medium | open |
+| 9 | `hosts allow` / `hosts deny` module ACL | `cc4eed0`, `adfb1e8` | access-rule engine (token match, `unix:` peer rule, deny/allow precedence) | medium | open |
 
-> Sequence: pick from the top (cheapest foundation first). After each port, update §2c status and advance the baseline in §1. A `backlog` item stays open until ported or explicitly reclassified with a documented protocol-boundary rationale. Closures so far: item 1 (`--stop-at`/`--stop-after`) in v0.14.0; item 2 (daemon auth group rules) in v0.15.0; item 3 (`--file-transfer-budget`) in v0.16.0.
+> Sequence: pick from the top (cheapest foundation first). After each port, update §2c status and advance the baseline in §1. A `backlog` item stays open until ported or explicitly reclassified with a documented protocol-boundary rationale. Closures so far: item 1 (`--stop-at`/`--stop-after`) in v0.14.0; item 2 (daemon auth group rules) in v0.15.0; item 3 (`--file-transfer-budget`) in v0.16.0; item 4 (PROXY protocol) in v0.17.0. Items 8 and 9 were **discovered** while porting item 4: the PROXY header path and the peer-identity layer are in place, but `--daemon` still listens TCP-only and module ACLs do not exist yet.
 
 ### Critical bug found during alignment (fixed in v0.4.1)
 

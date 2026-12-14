@@ -4,6 +4,50 @@ All notable changes to this project are documented here. Versioning follows [Sem
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-14
+
+Fourth upstream-alignment backlog closure: rsync daemon PROXY protocol
+(upstream commit `adfb1e8f`, "daemon: support PROXY protocol on filesystem Unix
+sockets"). gosync's daemon had no PROXY support at all, so this milestone adds
+the header parser, the trusted-proxy list, and — because peer identity is
+platform-specific — a new OS adaptation layer for socket peers.
+
+### Added
+
+- **PROXY protocol v1/v2** (`lib/rsync/proxyproto.go`): parsed before the
+  `@RSYNCD` greeting when `proxy protocol = true`. v1 (`PROXY TCP4|TCP6|UNKNOWN`)
+  and v2 (binary signature, `PROXY`/`LOCAL` commands, TCPv4/TCPv6 families) are
+  both supported. Parsing is bounded exactly like upstream — v1 line ≤107 bytes
+  including `\n`, v2 payload ≤92 bytes — and the v2 length field is read as an
+  **unsigned** 16-bit value, so a negative-length header cannot slip past the
+  bound check (upstream `5da17c57`).
+- **`proxy protocol hosts` global parameter**: token syntax of `hosts allow`
+  (space/comma separated, `*`, exact address, CIDR, dotted/IPv6 netmask, and the
+  upstream `unix:` peer token). Matching lives in `proxyPeerAllowed`, mirroring
+  `access.c:allow_proxy_protocol_peer` with `allow_forward_dns = 0`, so hostname
+  tokens only ever match the `UNDETERMINED` placeholder as in upstream.
+- **OS-layer peer identity** (`lib/syscompat/socketpeer*.go`): new
+  `SocketPeer`/`PeerKind` abstraction plus `DescribePeer(conn)`, classifying a
+  connection as `inet`, `unix-path`, `unix-abstract`, or `other`. The Unix
+  implementation distinguishes a filesystem-named Unix socket (trustable via
+  `unix:` / `*`) from an abstract or unnamed one (always refused). Windows and
+  other platforms ship fail-closed stubs. Cross-platform plan:
+  `docs/proxy-protocol.md`.
+
+### Behaviour notes
+
+- `proxy protocol = true` without `proxy protocol hosts` rejects every
+  connection (fail-closed, as upstream); the daemon now prints the same startup
+  warning so the operator does not mistake it for a client bug.
+- The header read is bounded to 60 s (upstream `DAEMON_HANDSHAKE_TIMEOUT`), so a
+  peer can no longer hold a handshake open by connecting and staying silent.
+- Unsupported v2 families (e.g. UDP) and `LOCAL` connections are accepted with
+  the forwarded address ignored, matching upstream's "keep `ipaddr_buf`" path.
+- Known boundary: `gosync --daemon` still listens TCP only, so a
+  filesystem-named Unix socket cannot yet reach the daemon even though peer
+  classification for it is implemented and unit-tested. Tracked in
+  `UPSTREAM_ALIGNMENT.md` §2c item 8 (with module ACLs as item 9).
+
 ## [0.16.0] - 2026-12-14
 
 Third upstream-alignment backlog closure: `--file-transfer-budget` (upstream

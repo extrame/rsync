@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	version         = "0.16.0"
+	version         = "0.17.0"
 	protocolVersion = 32
 )
 
@@ -285,6 +285,11 @@ func runDaemon(args []string) error {
 	}
 	if port == 0 {
 		port = cfg.Port // rsyncd.conf 全局 port
+	}
+	// proxy protocol = true 但没配 hosts 时所有连接都会被拒（fail-closed），
+	// 启动时明确提示，避免运维以为是客户端问题（对齐 upstream 的启动告警）。
+	if warn := cfg.ProxyProtocolWarning(); warn != "" {
+		fmt.Fprintf(os.Stderr, "gosync daemon: %s\n", warn)
 	}
 	addr := fmt.Sprintf(":%d", port)
 	ln, err := net.Listen("tcp", addr)

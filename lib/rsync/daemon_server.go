@@ -10,6 +10,9 @@ package rsync
 //   - pull（client 参数带 --sender）：
 //     本进程 = sender（复用 Sender.SendFiles，NDX echo/token 直接写给 client）
 //
+// 启用 "proxy protocol = true" 时，greeting 之前先校验直连对端并消费一段
+// PROXY 头（见 proxyproto.go 与 docs/proxy-protocol.md）。
+//
 // 与 SSH 模式 server 的差异（均对拍 rsync 3.4.3 源码）：
 //   - 版本已在 @RSYNCD greeting 阶段定案，setup_protocol 不做版本 int 交换
 //     （compat.c:setup_protocol 的 remote_protocol != 0 分支）
@@ -36,6 +39,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/extrame/rsync/lib/syscompat"
 )
 
 // DaemonModule 是 rsyncd.conf 里一个 module 的最小配置。
@@ -53,6 +58,9 @@ type DaemonModule struct {
 type DaemonServerConfig struct {
 	Port    int // 全局 port 项（rsyncd.conf）
 	Modules []*DaemonModule
+	// proxy protocol 家族（全局项，语义见 proxyproto.go）
+	ProxyProtocol      bool
+	ProxyProtocolHosts string
 }
 
 // ParseDaemonConfig 解析最小化 rsyncd.conf：支持全局 port、module 段的
@@ -81,11 +89,16 @@ func ParseDaemonConfig(path string) (*DaemonServerConfig, error) {
 		key := strings.TrimSpace(line[:eq])
 		val := strings.TrimSpace(line[eq+1:])
 		if cur == nil {
-			// 全局项：只认 port
-			if key == "port" {
+			// 全局项：port 与 proxy protocol 家族
+			switch key {
+			case "port":
 				if p, pErr := strconv.Atoi(val); pErr == nil {
 					cfg.Port = p
 				}
+			case "proxy protocol":
+				cfg.ProxyProtocol = parseConfBool(val)
+			case "proxy protocol hosts":
+				cfg.ProxyProtocolHosts = val
 			}
 			continue
 		}
@@ -110,6 +123,15 @@ func ParseDaemonConfig(path string) (*DaemonServerConfig, error) {
 		}
 	}
 	return cfg, nil
+}
+
+// parseConfBool 按 loadparm 的布尔语义解析配置值：yes/true/1 为真，其余为假。
+func parseConfBool(val string) bool {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "yes", "true", "1":
+		return true
+	}
+	return false
 }
 
 func loadSecretsFile(path string) (map[string]string, error) {
@@ -327,6 +349,44 @@ func parseRest(a *daemonArgs, rest []string) (*daemonArgs, error) {
 	return a, nil
 }
 
+// verifyProxyPeer 校验直连对端是否有资格提供 PROXY 头，然后读取并校验头。
+// 返回客户端地址：优先用头里的转发地址，头里没有地址时退回直连对端地址。
+//
+// 任何一步失败都返回 error 让调用方断开连接——头解析失败时"猜"一个地址
+// 继续握手会让代理信任边界失效。
+func (s *DaemonServer) verifyProxyPeer(conn net.Conn, br *bufio.Reader) (string, error) {
+	peer := syscompat.DescribePeer(conn)
+	if peer.Kind == syscompat.PeerKindUnixPath {
+		peer.Addr = "unix:" // 与 upstream 一致：Unix 传输用固定标记参与匹配与日志
+	}
+
+	switch peer.Kind {
+	case syscompat.PeerKindUnixAbstract:
+		return "", fmt.Errorf("proxy protocol rejected from abstract Unix socket")
+	case syscompat.PeerKindOther:
+		return "", fmt.Errorf("proxy protocol rejected: no verifiable socket peer")
+	}
+	if peer.Addr == "" {
+		return "", fmt.Errorf("proxy protocol rejected: cannot read socket peer address")
+	}
+	if !proxyPeerAllowed(s.cfg.ProxyProtocolHosts, peer) {
+		// 与 upstream 日志一致：proxy 信任检查关闭正向 DNS，主机名恒为 UNDETERMINED。
+		return "", fmt.Errorf("proxy protocol rejected from untrusted peer UNDETERMINED (%s)", peer.Addr)
+	}
+
+	// 头是未认证输入：握手阶段必须有期限，否则对端可以只连不发把进程挂住。
+	_ = conn.SetReadDeadline(time.Now().Add(daemonHandshakeTimeout * time.Second))
+	forwarded, ok := readProxyProtocolHeader(br)
+	_ = conn.SetReadDeadline(time.Time{})
+	if !ok {
+		return "", fmt.Errorf("invalid proxy protocol header from %s", peer.Addr)
+	}
+	if forwarded == "" {
+		forwarded = peer.Addr
+	}
+	return forwarded, nil
+}
+
 // ServeConn 处理一条 daemon 连接（greeting → module → auth → args → 传输）。
 func (s *DaemonServer) ServeConn(conn net.Conn) error {
 	// 包装层先以"未启用"状态套上，等解析出 client 的 --timeout 后再激活；
@@ -334,6 +394,16 @@ func (s *DaemonServer) ServeConn(conn net.Conn) error {
 	ic := newIdleConn(conn, 0)
 	br := bufio.NewReader(ic)
 	bw := bufio.NewWriter(ic)
+
+	// 0. PROXY protocol：必须在 greeting 之前完成。头是未认证的对端输入，
+	//    所以先验证直连对端是否受信任，再限时读头（见 proxyproto.go）。
+	if s.cfg.ProxyProtocol {
+		clientAddr, err := s.verifyProxyPeer(conn, br)
+		if err != nil {
+			return err
+		}
+		debugf("[DSRV] client addr %s (via proxy protocol)\n", clientAddr)
+	}
 
 	// 1. greeting：先发自己的（对齐 output_daemon_greeting），再读 client 的。
 	fmt.Fprintf(bw, "@RSYNCD: %d.0 md5 md4\n", s.ourProto)
