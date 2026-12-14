@@ -150,6 +150,7 @@ func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.S
 	coordinator.SetDeleteTiming(r.options.DeleteTiming)
 	coordinator.SetDelayUpdates(r.options.DelayUpdates)
 	coordinator.SetTimeout(r.options.Timeout)
+	coordinator.SetStopTime(r.options.StopTime)
 	coordinator.SetBwLimit(r.options.BwLimit)
 	// --inplace/--append：appendMode 语义（0=off 1=append 2=append-verify），
 	// append 隐含 inplace（对齐 options.c）。
@@ -289,6 +290,7 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	proto.SetSizeFilter(r.options.SizeFilter)
 	proto.SetModifyWindow(r.options.ModifyWindow)
 	proto.SetTimeout(r.options.Timeout)
+	proto.SetStopTime(r.options.StopTime)
 	if dt != nil {
 		if err := proto.ConnectDaemon(dt, false); err != nil {
 			return fmt.Errorf("rsync daemon connection failed: %w", err)

@@ -4,6 +4,28 @@ All notable changes to this project are documented here. Versioning follows [Sem
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-14
+
+First upstream-alignment backlog closure: `--stop-at` / `--stop-after` time-bounded
+transfer (upstream commits `70a6dff` and `46c031c`, both within the `df0bb4e..e72a464`
+window). This is the first feature ported under the corrected alignment criterion —
+"gosync lacks the foundation" is a backlog item to close, not a skip reason.
+
+### Added
+
+- **`--stop-at=y-m-dTh:m` and `--stop-after=MINS`** (alias `--time-limit`): both reduce to an absolute deadline (`options.c:stop_at_utime`). `parseTime` is a faithful port of `options.c:parse_time`, covering the bare-time (`HH:MM`, `T` / `:` prefixes), `yy-mm-dd`, `mm-dd` and full `yyyy-mm-ddThh:mm` forms with today/tomorrow field completion. It carries the `INT_MAX` overflow guard from upstream `70a6dff`, so oversized values such as `20270101000000` or `2147483648-01-01T00:00` are rejected with `invalid --stop-at format` instead of wrapping into a bogus future date. `--stop-after` validates trailing text and overflow per `46c031c` (`2h`, `1.5`, `307445734561825861` all rejected with `invalid --stop-after value`). `--stop-at` in the past is rejected. The two options are mutually exclusive.
+- **Deadline enforcement**: on remote paths the protocol read stream is wrapped in a `stopDeadlineReader` that checks `time.Now() >= deadline` on every read (mirroring upstream's `perform_io` read-loop check at `io.c:943`); on the local path each file's `syncFile` checks before starting. A trip prints `stopping at requested limit` and exits with code **30** (`RERR_TIMEOUT`) like upstream. This is a client-side-only option — upstream does not forward stop-at/stop-after through `server_options`, and gosync follows suit.
+
+### Known limitations
+
+- On the local→local path the deadline is checked at file boundaries, not mid-file (local copies use a single `io.Copy`); remote paths check on every protocol read, so a mid-transfer deadline is honoured there. This matches gosync's existing local-path simplifications.
+- Like `--timeout`, gosync emits no keep-alive frames; a deadline is a wall-clock limit regardless of activity, matching upstream's absolute `stop_at_utime`.
+
+### Tests
+
+- Unit tests (`stoptime_test.go`): all `--stop-at` forms, the four `70a6dff` overflow/malformed values, three `46c031c` `--stop-after` invalid values, mutual exclusion, past-time rejection, deadline reach semantics, and a `stopDeadlineReader` integration test proving the read stream returns `ErrStopLimit` at the deadline and that `IsStopLimit` unwraps `%w` chains (so the rc=30 mapping in `main.go` survives propagation).
+- Cross-checked against native rsync 3.4.3: future `--stop-at` / `--stop-after=60` transfer normally with identical trees and rc=0; past time, overflow and invalid values are rejected by gosync with rc=1 (native 3.4.3 predates the two fixes and still accepts them, so the rejection behaviour is validated against the upstream semantics, not against 3.4.3). All three date formats (`yyyy-mm-ddThh:mm`, `yy-mm-ddThh:mm`, `mm-ddThh:mm`) and the `T23:59` form match native rc=0. `go test ./...` and `go build ./...` green.
+
 ## [0.13.0] - 2026-12-13
 
 Residual-gap cleanup for `-X` / `-A`. This milestone closes the last entries on

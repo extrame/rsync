@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	version         = "0.13.0"
+	version         = "0.14.0"
 	protocolVersion = 32
 )
 
@@ -31,9 +31,10 @@ func main() {
 	case err := <-errChan:
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			// --timeout 触发的 I/O 空闲超时对齐 C 端 RERR_TIMEOUT=30
-			// （errcode.h），便于脚本按退出码识别"超时"而非普通失败。
-			if rsync.IsIOTimeout(err) {
+			// --timeout 触发的 I/O 空闲超时、以及 --stop-at/--stop-after
+			// 到点都对齐 C 端 RERR_TIMEOUT=30（errcode.h），便于脚本按
+			// 退出码识别"超时/到点"而非普通失败。
+			if rsync.IsIOTimeout(err) || rsync.IsStopLimit(err) {
 				os.Exit(30)
 			}
 			os.Exit(1)
@@ -84,6 +85,12 @@ func run(args []string) error {
 	}
 	// delete-timing 家族互斥解析（对齐 options.c:2209，多于一个报错）。
 	deleteTiming, err := buildDeleteTiming(options)
+	if err != nil {
+		return err
+	}
+	// --stop-at / --stop-after：解析为绝对截止时间（含溢出/非法值校验，
+	// 对齐 options.c 的 parse_time / OPT_STOP_AFTER）。
+	stopTime, err := rsync.BuildStopTime(options.StopAt, options.StopAfter)
 	if err != nil {
 		return err
 	}
@@ -150,6 +157,7 @@ func run(args []string) error {
 		ModifyWindow:    int64(options.ModifyWindow),
 		FilesFrom:       filesFrom,
 		Timeout:         options.Timeout,
+		StopTime:        stopTime,
 		Port:            options.Port,
 		Source:          options.Source,
 		Destination:     options.Destination,

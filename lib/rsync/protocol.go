@@ -106,6 +106,9 @@ type Protocol struct {
 	// 客户侧本地强制（--timeout 的实质作用），同时作为 server option 转发
 	// （options.c:2792），让远端 C rsync 也启用同一阈值。
 	timeoutOpt int
+	// stopTime --stop-at / --stop-after：绝对截止时间（纯 client 侧，
+	// 不转发 server）。Connect 时包装 reader，读循环检查到点返回 ErrStopLimit。
+	stopTime StopTime
 	// idleGuard 是 ssh 通道上的空闲看门狗；daemon 走 idleConn，不需要它。
 	idleGuard      *sshIdleGuard
 	preserveDevs   bool // -D：设备 + 特殊文件（上游 'D' 不区分两者）
@@ -157,6 +160,10 @@ func (p *Protocol) SetDelayUpdates(v bool) { p.delayUpdatesOpt = v }
 // SetTimeout 设置 --timeout（秒，<=0 表示不启用）：
 // 本地对传输连接做 I/O 空闲超时，并作为 server option 转发给远端 rsync。
 func (p *Protocol) SetTimeout(secs int) { p.timeoutOpt = secs }
+
+// SetStopTime 设置 --stop-at / --stop-after 的绝对截止时间（纯 client 侧）。
+// 须在 Connect 前调用；Connect 时包装协议 reader 以在读循环检查到点。
+func (p *Protocol) SetStopTime(s StopTime) { p.stopTime = s }
 
 // timeoutArg 生成转发给远端的 --timeout 参数（对齐 options.c:2792）。
 func (p *Protocol) timeoutArg() string {
@@ -667,6 +674,9 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		chanOut = &activityWriter{w: sessCh, g: guard}
 	}
 
+	// --stop-at/--stop-after：在协议读流上包一层截止时间检查（对齐 C 端
+	// io.c:943 的 perform_io 读循环检查）。纯 client 侧，不转发 server。
+	chanIn = newStopDeadlineReader(chanIn, p.stopTime)
 	p.reader = bufio.NewReader(chanIn)  // 通道数据 = 远端 stdout
 	p.writer = bufio.NewWriter(chanOut) // 写通道 = 远端 stdin
 

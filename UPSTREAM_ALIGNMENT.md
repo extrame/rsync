@@ -2,17 +2,18 @@
 
 This document records gosync's **alignment progress and the baseline commit** relative to upstream rsync, enabling incremental alignment next time: only review new commits after the baseline instead of re-evaluating history.
 
-## 1. Baseline info (as of 2026-12-02)
+## 1. Baseline info (as of 2026-12-14)
 
 | Item | Value |
 |---|---|
 | Upstream repo | `https://github.com/WayneD/rsync` (use mirror `https://gitee.com/mirrors/rsync.git` when GitHub is unreachable) |
-| Alignment baseline commit | `df0bb4e03a25fdd4fa2dddbbbb06fadd6f7d523d` (`df0bb4e`, 2026-11-27) |
-| Review scope | The 10 commits immediately before the baseline (table below) |
-| Local C source tree | `../c-rsync/`, `RSYNC_VERSION = 3.5.0dev` (from an early source tarball, not a git clone; this review used a temporary clone of the official mirror) |
-| gosync version | `v0.4.0` |
+| Alignment baseline commit | `e72a464f66e3cfee9c17b5f34329acdfbfdb1194` (`e72a464`, 2026-12-11) |
+| Review scope | The 25 commits `df0bb4e..e72a464`: 16 skip / 0 port / 9 backlog — tables in §2b & §2c |
+| Local C source tree | `../c-rsync/`, `RSYNC_VERSION = 3.5.0dev` (from an early source tarball, not a git clone) |
+| Persistent upstream clone | `../rsync-upstream/` (full git clone of the official repo; replaced the old throwaway `/tmp/rsync-official`) |
+| gosync version | `v0.14.0` |
 
-> Next incremental alignment starting point: `git log --date=short --pretty=format:"%h %ad %s" df0bb4e..HEAD`
+> Next incremental alignment starting point: `git log --date=short --pretty=format:"%h %ad %s" e72a464..HEAD`
 
 ## 2. Review of the last 10 upstream commits
 
@@ -30,6 +31,59 @@ This document records gosync's **alignment progress and the baseline commit** re
 | `88610d3` | 11-23 | generator: preserve newer dest symlinks with `--update-links` | **ported (verified)** | maps to `--update-links`, skip semantics for symlinks independent of `-u` |
 
 **Summary**: of the 10 commits, 8 were skipped due to missing foundation capabilities; backup landed as v0.3.0 and progress2 landed as v0.4.0; 2 were ported and verified (below).
+
+## 2b. Review of the 25 commits `df0bb4e..e72a464` (reviewed 2026-12-14, re-triaged 2026-12-14)
+
+**Corrected criterion** (user directive 2026-12-14): a missing gosync foundation is a **backlog item to close, never a skip reason**. Skipping every feature whose foundation is absent would freeze gosync permanently behind upstream. Three buckets:
+- `skip` — **not rsync feature semantics**: CI/build/docs/testsuite; C-internal refactors with no wire/behavioral change; deliberately-excluded protocol boundaries (e.g. `inc_recurse`).
+- `port` — feature semantics **and gosync has the foundation**: land it in this pass.
+- `backlog` — feature semantics **but gosync lacks the foundation**: record in §2c and schedule the port (this is a gap, not a dismissal).
+
+| commit | date | subject | verdict | rationale |
+|---|---|---|---|---|
+| `e72a464` | 12-11 | auth: match group rules only for exactly username spelling | backlog | rsyncd auth group-rule matching — real auth semantics; gosync daemon auth exists but has no group rules |
+| `f8e37d9` | 12-06 | ci: fix setup warnings and flakes | skip | CI scripts/workflows only |
+| `85591d0` | 12-06 | build: eliminate compiler and CI warnings | skip | warning cleanup across C sources + CI; no protocol/feature semantics |
+| `298c429` | 12-06 | fileflags: rename the option to `--preserve-nodump` | backlog | nodump/fileflags preservation is a real feature; gosync has no fileflags layer |
+| `70a6dff` | 12-05 | options: reject integer overflow in `--stop-at` | **ported (v0.14.0)** | `--stop-at` + full `parse_time` port incl. this `INT_MAX` overflow guard |
+| `0cf652c` | 12-05 | receiver: simplify device writes and pathname handling | skip | internal C refactor; no wire-format change, gosync device path is independent |
+| `3a2df68` | 12-05 | fileio: retain unwritten bytes after a failed flush | skip | C fileio write-buffer robustness + test hooks; no wire/behavioral change on the wire, gosync uses Go's io.Writer |
+| `7677386` | 12-05 | ci: share VM host package setup | skip | CI scripts/workflows only |
+| `305e73b` | 12-04 | generator: add a logical file transfer budget | backlog | new feature (`--max-transfers`-class budget); gosync has no budget foundation |
+| `a9770f5` | 12-05 | fileflags: preserve nodump on local FreeBSD transfers | backlog | same fileflags/nodump feature family as `298c429`; FreeBSD-specific |
+| `769e0ab` | 12-05 | ci: queue master runs | skip | CI config only |
+| `e7fc45e` | 12-04 | testsuite: make full-write block count deterministic | skip | testsuite only |
+| `1be121c` | 12-04 | testsuite: avoid preserving daemon module root time | skip | testsuite only |
+| `aee8f3d` | 12-04 | receiver: preserve destination prefixes during sparse append | backlog | sparse-file creation is a real feature; gosync has no sparse foundation (v0.9 append is tail-only) |
+| `adfb1e8` | 12-04 | daemon: support PROXY protocol on filesystem Unix sockets | backlog | PROXY protocol is daemon feature semantics; gosync daemon has no PROXY support |
+| `970ade5` | 12-04 | syscall: use getentropy for temporary file names | skip | C temp-name safety hardening; no functional/protocol semantics |
+| `94c4b53` | 12-04 | daemon: pad module names in the module list | skip | daemon module-list cosmetic |
+| `60b2ccf` | 12-04 | sender: support exact-size local FIFO transfers on Linux | backlog | `--stream-source` is a real feature; gosync has no stream-source foundation |
+| `46c031c` | 12-04 | options: reject trailing text and overflow in `--stop-after` | **ported (v0.14.0)** | `--stop-after` incl. trailing-text/overflow validation |
+| `17c055d` | 12-04 | generator: create child dirs before restoring read-only permissions | skip | depends on `inc_recurse` + `FLAG_DIR_WRITE_TWEAKED`; deliberately excluded protocol boundary (gosync never advertises `CF_INC_RECURSE`, §6) |
+| `b2abe58` | 12-04 | docs: add SLES and openSUSE to the package summary | skip | docs only |
+| `c662571` | 12-04 | docs: clarify `--relative` behavior with `--files-from` | skip | docs only |
+| `a6e63c3` | 12-04 | syscall: restore nested Unix sockets through checked parents | skip | C path-safety (`O_NOFOLLOW`/bindat) for nested sockets; gosync socket handling independent, no wire change |
+| `02e630a` | 12-03 | progress: show unknown ETA when data remains at zero rate | skip | gosync progress2 column 4 shows **elapsed**, not ETA (model choice since v0.4.0); this commit patches C's ETA zero-rate corner case, which has no counterpart field in gosync. Not a capability gap — progress2 itself is present. (A future "align progress2 ETA column" enhancement could be filed separately.) |
+| `4da5640` | 11-28 | ci: restore LLVM packages and verify blocked endpoint reporting | skip | CI scripts/workflows only |
+
+**Summary**: 25 commits → 16 `skip` (CI/build/docs/testsuite + C-internal no-wire changes + `inc_recurse` boundary + progress elapsed-vs-ETA model difference), 2 `port` (`70a6dff`, `46c031c` — landed in v0.14.0), 7 `backlog` still open (auth group rules, fileflags/nodump ×2, transfer budget, sparse append, PROXY protocol, stream-source). Baseline `e72a464`; the two stop-family commits were the first backlog closures under the corrected criterion. Remaining 7 gaps are tracked in §2c.
+
+## 2c. Backlog — feature gaps to close (as of 2026-12-14)
+
+These are genuine rsync features that gosync does not yet implement. Per the corrected criterion they must be closed to converge with upstream, not dismissed. Ordered by foundation dependency / estimated cost:
+
+| # | feature family | commits | gosync foundation needed | est. cost | status |
+|---|---|---|---|---|---|
+| ~~1~~ | ~~`--stop-at` / `--stop-after` time-bounded transfer~~ | `70a6dff`, `46c031c` | CLI option + transfer-loop deadline check | — | **closed in v0.14.0** |
+| 2 | daemon auth group rules | `e72a464` | daemon auth (exists) + group-rule parsing in uidlist | medium | open |
+| 3 | transfer budget (`--max-transfers`-class) | `305e73b` | options + generator admit-file accounting + redo handling | medium | open |
+| 4 | PROXY protocol (daemon Unix sockets) | `adfb1e8` | daemon accept path + PROXY header parse | medium | open |
+| 5 | fileflags / `--preserve-nodump` | `298c429`, `a9770f5` | fileflags layer on top of xattr wire format (§5) | large, FreeBSD-specific | open |
+| 6 | sparse files (`--sparse` + append) | `aee8f3d` | sparse file writing + append interplay | large | open |
+| 7 | `--stream-source` (FIFO exact-size) | `60b2ccf` | stream-source option + poll-based FIFO reader | large, Linux-specific | open |
+
+> Sequence: pick from the top (cheapest foundation first). After each port, update §2c status and advance the baseline in §1. A `backlog` item stays open until ported or explicitly reclassified with a documented protocol-boundary rationale. First closure: item 1 (`--stop-at`/`--stop-after`) in v0.14.0.
 
 ### Critical bug found during alignment (fixed in v0.4.1)
 
@@ -148,8 +202,11 @@ Baseline commit is unchanged: v0.9 ports options from the reference tree rather 
 
 ## 8. Next incremental alignment procedure
 
-1. **Refresh the upstream repo**: `git -C /tmp/rsync-official fetch`; re-clone the mirror if the temp dir is gone.
-2. **List new commits**: `git log --date=short --pretty=format:"%h %ad %s" df0bb4e..HEAD`.
-3. **Evaluate each commit**: decide whether to port based on (a) whether gosync has the foundation capability and (b) whether it is protocol/feature semantics; CI / daemon / backup-class commits are generally skipped.
+1. **Refresh the upstream repo**: `git -C ../rsync-upstream fetch origin` (persistent clone at `../rsync-upstream/`; fall back to re-cloning `https://gitee.com/mirrors/rsync.git` only if it is missing).
+2. **List new commits**: `git log --date=short --pretty=format:"%h %ad %s" e72a464..HEAD`.
+3. **Evaluate each commit** — classify into exactly one of three buckets (the missing-foundation case is NOT a skip reason):
+   - **(A) skip — not rsync feature semantics**: CI / build / docs / testsuite, C-internal refactors with no wire-format or behavioral change, and deliberately-excluded protocol boundaries (e.g. `inc_recurse`). These do not create a gosync gap.
+   - **(B) port now — feature semantics + gosync already has the foundation**: implement and verify in this pass.
+   - **(C) backlog — feature semantics but gosync lacks the foundation**: **this is a gap to close, not a skip**. Record it in §2c with its dependency/cost, then schedule the port. Refusing to port purely because the foundation is missing would freeze gosync and leave it permanently behind.
 4. **Port**: CLI option → `RsyncOptions` → sender/receiver propagation → `Receiver`/`Sender` implementation → unit tests + e2e (`test/e2e_ssh.sh`, target config in `test/.e2e_target.sh`).
 5. **Update the baseline**: after porting and verifying, update the baseline commit in section 1 to the new upstream HEAD, refresh the section-2 review table, and clear WIP statuses in section 3.

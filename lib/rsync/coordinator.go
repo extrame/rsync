@@ -69,6 +69,8 @@ type SyncCoordinator struct {
 	delayUpdates bool
 	// --timeout：I/O 空闲超时（秒），0 = 不启用
 	timeout int
+	// --stop-at / --stop-after：绝对截止时间（纯 client 侧）
+	stopTime StopTime
 	// --bwlimit：输出限速（rsync 语义）。空串/0 表示不限速。
 	bwlimit string
 	// --inplace / --append（appendMode: 0/1/2），push 时传给远端命令与 sender。
@@ -113,6 +115,10 @@ func (sc *SyncCoordinator) SetDelayUpdates(v bool) { sc.delayUpdates = v }
 // 并作为 server option 转发给远端 rsync。
 func (sc *SyncCoordinator) SetTimeout(secs int) { sc.timeout = secs }
 
+// SetStopTime 设置 --stop-at / --stop-after 的绝对截止时间（纯 client 侧，
+// 不转发 server）。须在 Connect 前调用。
+func (sc *SyncCoordinator) SetStopTime(s StopTime) { sc.stopTime = s }
+
 // SetDeleteExcluded 设置 --delete-excluded（转发给 Sender）。
 func (sc *SyncCoordinator) SetDeleteExcluded(v bool) { sc.deleteExcluded = v }
 
@@ -145,6 +151,7 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 	sc.protocol.SetDeleteTiming(sc.deleteTiming)
 	sc.protocol.SetDelayUpdates(sc.delayUpdates)
 	sc.protocol.SetTimeout(sc.timeout)
+	sc.protocol.SetStopTime(sc.stopTime)
 	sc.protocol.SetPreserveDevices(sc.preserveDevs)
 	sc.protocol.SetPreserveXattrs(sc.preserveXattrs)
 	sc.protocol.SetPreserveAcls(sc.preserveAcls)

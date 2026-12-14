@@ -79,9 +79,13 @@ type Options struct {
 	MaxSize        string
 	MinSize        string
 	// ModifyWindow --modify-window/-@：mtime 比较容差（秒）；0 为精确比较。
-	ModifyWindow   int
-	BwLimit        string
-	Timeout        int
+	ModifyWindow int
+	BwLimit      string
+	Timeout      int
+	// StopAt / StopAfter：--stop-at=y-m-dTh:m / --stop-after=MINS（别名 --time-limit）。
+	// 都是纯 client 侧选项，归约为绝对截止时间后在 IO 读循环检查。
+	StopAt         string
+	StopAfter      string
 	Stats          bool
 	ItemizeChanges bool
 	Rsh            string
@@ -224,6 +228,9 @@ func (p *Parser) setupFlags() {
 	fs.IntVarP(&p.options.ModifyWindow, "modify-window", "@", 0, "mtime comparison window in seconds")
 	fs.StringVar(&p.options.BwLimit, "bwlimit", "", "bandwidth limit")
 	fs.IntVar(&p.options.Timeout, "timeout", 0, "I/O timeout")
+	fs.StringVar(&p.options.StopAt, "stop-at", "", "stop rsync at the specified point in time")
+	fs.StringVar(&p.options.StopAfter, "stop-after", "", "stop rsync after MINS minutes have elapsed")
+	fs.StringVar(&p.options.StopAfter, "time-limit", "", "earlier name for --stop-after")
 	fs.BoolVar(&p.options.Stats, "stats", false, "show stats")
 	fs.BoolVarP(&p.options.ItemizeChanges, "itemize-changes", "i", false, "itemize changes")
 	fs.StringVarP(&p.options.Rsh, "rsh", "e", "", "specify remote shell")

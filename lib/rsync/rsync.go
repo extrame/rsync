@@ -97,7 +97,10 @@ type RsyncOptions struct {
 	DelayUpdates bool
 	// Timeout --timeout：I/O 空闲超时（秒），0 = 不启用。
 	// 触发后以 ErrIOTimeout 结束本次传输（对齐 C 端 RERR_TIMEOUT=30）。
-	Timeout     int
+	Timeout int
+	// StopTime --stop-at / --stop-after：绝对截止时间（纯 client 侧）。
+	// 到点后以 ErrStopLimit 结束传输（对齐 C 端 RERR_TIMEOUT=30）。
+	StopTime    StopTime
 	Perms       bool
 	Owner       bool
 	Group       bool
@@ -156,6 +159,16 @@ func (r *Rsync) Printf(format string, args ...interface{}) {
 	if r.options.Verbose && !r.options.Quiet {
 		fmt.Printf("[rsync] "+format+"\n", args...)
 	}
+}
+
+// checkStop 检查 --stop-at / --stop-after 截止时间是否到达。到点时打印
+// C 端同款信息并返回 ErrStopLimit（main.go 映射 RERR_TIMEOUT=30）。
+func (r *Rsync) checkStop() error {
+	if r.options.StopTime.Reached() {
+		fmt.Fprintln(os.Stderr, "stopping at requested limit")
+		return ErrStopLimit
+	}
+	return nil
 }
 
 func (r *Rsync) Sync() error {
@@ -350,6 +363,11 @@ func (r *Rsync) syncDirectory(source, dest string, fl *flist.FileList) error {
 }
 
 func (r *Rsync) syncFile(src, dst string) error {
+	// --stop-at / --stop-after：到达截止时间后停止（对齐 C 端 io.c:944
+	// 打印 "stopping at requested limit" 后 RERR_TIMEOUT=30 退出）。
+	if err := r.checkStop(); err != nil {
+		return err
+	}
 	srcInfo, err := os.Stat(src)
 	if err != nil {
 		return err

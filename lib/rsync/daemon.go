@@ -185,11 +185,14 @@ func (p *Protocol) ConnectDaemon(t *DaemonTarget, sender bool) error {
 	// 作为全局量，从握手阶段就生效）。握手用裸行读写（multiplex 尚未开始），
 	// 用 bufio.Reader/Writer 缓存；包装层对上层透明。
 	// 注意 p.daemonConn 仍保存原始 conn，CloseWrite 的半关闭需要真实 *net.TCPConn。
-	var rw net.Conn = conn
+	var rw io.ReadWriter = conn
 	if p.timeoutOpt > 0 {
 		rw = newIdleConn(conn, p.timeoutOpt)
 	}
-	br := bufio.NewReader(rw)
+	// --stop-at/--stop-after：包装读流，在读循环检查截止时间（对齐 C 端
+	// io.c:943 的 perform_io 检查）。纯 client 侧，不转发 server。
+	rwReader := newStopDeadlineReader(rw, p.stopTime)
+	br := bufio.NewReader(rwReader)
 	bw := bufio.NewWriter(rw)
 
 	// 1. greeting：客户端先写自己的版本（带子协议号 + daemon auth digest 列表，
