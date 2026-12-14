@@ -78,6 +78,9 @@ type Options struct {
 	IgnoreExisting bool
 	MaxSize        string
 	MinSize        string
+	// FileTransferBudget --file-transfer-budget：本地拷贝准入的常规文件
+	// 完整长度上限（纯 local 选项，不转发 server）。
+	FileTransferBudget string
 	// ModifyWindow --modify-window/-@：mtime 比较容差（秒）；0 为精确比较。
 	ModifyWindow int
 	BwLimit      string
@@ -225,6 +228,7 @@ func (p *Parser) setupFlags() {
 	fs.BoolVar(&p.options.IgnoreExisting, "ignore-existing", false, "skip existing files")
 	fs.StringVar(&p.options.MaxSize, "max-size", "", "max file size")
 	fs.StringVar(&p.options.MinSize, "min-size", "", "min file size")
+	fs.StringVar(&p.options.FileTransferBudget, "file-transfer-budget", "", "limit total admitted regular-file length (local copy only)")
 	fs.IntVarP(&p.options.ModifyWindow, "modify-window", "@", 0, "mtime comparison window in seconds")
 	fs.StringVar(&p.options.BwLimit, "bwlimit", "", "bandwidth limit")
 	fs.IntVar(&p.options.Timeout, "timeout", 0, "I/O timeout")

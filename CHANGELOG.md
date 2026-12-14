@@ -4,6 +4,59 @@ All notable changes to this project are documented here. Versioning follows [Sem
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-14
+
+Third upstream-alignment backlog closure: `--file-transfer-budget` (upstream
+commit `305e73b`, "generator: add a logical file transfer budget"). Bounds the
+sum of the full lengths of regular files admitted for data transfer in a local
+copy. gosync's local path had no budget concept and no generator-style
+quick-check, so this milestone adds both.
+
+### Added
+
+- **`--file-transfer-budget=SIZE`**: size syntax reuses `parseSizeArg` (same
+  suffix rules as `--max-size`, `defSuffix='b'`). Admission counts logical file
+  lengths (`entry.Size`), not socket traffic, bytes written or unmatched delta.
+  Unchanged files do not count; a file that fits exactly is admitted; a zero
+  budget admits empty files. At the first file that does not fit, gosync leaves
+  that entry untouched, prints `file transfer budget cannot admit <name>; no
+  further files will be scheduled`, stops scheduling all later entries
+  (directories/symlinks included) and finishes already-admitted work, then exits
+  with **23** (`RERR_PARTIAL`). Local copy only; the option is rejected for
+  remote/daemon endpoints and when combined with deletion, backup, partial,
+  in-place, basis (`--link-dest`/`--copy-dest`/`--compare-dest`), device or
+  hard-link modes.
+- **Local quick-check (`entryNeedsTransfer`)**: the budget only counts files that
+  actually need transferring — mirroring upstream `generator.c`'s
+  `destination_quick_check_ok` (missing/non-regular target, `-u` newer target,
+  size/mtime difference within `--modify-window`, or content difference under
+  `--checksum`). Previously the gosync local path copied every regular file
+  unconditionally, so this check is what makes the budget semantically correct
+  (an already-matching file neither counts nor transfers).
+
+### Notes
+
+- `--file-transfer-budget` landed in upstream after rsync 3.4.3, so native 3.4.3
+  does not recognise the option (`unknown option`). Behaviour is validated
+  against the upstream `rsync.1.md` description and the
+  `file-transfer-budget*.py` testsuite scenarios rather than a native
+  cross-check.
+
+### Tests
+
+- Unit tests (`budget_test.go`): disabled budget admits everything; exact-fit and
+  over-budget refusals; once-refused semantics; zero budget admits empty only;
+  negative-size defensive refusal; `ParseTransferBudget` (empty / plain bytes /
+  `1KiB`=1024 / `1KB`=1000 / invalid / negative); `IsBudgetRefused` with `%w`
+  wrapping.
+- End-to-end against the testsuite scenarios: `--file-transfer-budget=4` with an
+  already-matching file, a 4-byte exact fit, a 5-byte refusal (destination
+  symlink left intact) and a later file (not scheduled) → rc=23, exact fit
+  installed, symlink preserved, later file absent; dry-run rc=23 leaving the
+  destination untouched; zero budget installs only the empty file; incompatible
+  modes and remote endpoints rejected; sufficient / exact-total budgets rc=0 with
+  all files present. `go test ./...` and `go build ./...` green.
+
 ## [0.15.0] - 2026-12-14
 
 Second upstream-alignment backlog closure: rsyncd **auth users group rules**,

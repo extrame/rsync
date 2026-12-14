@@ -10,11 +10,12 @@ import (
 	"syscall"
 
 	"github.com/extrame/rsync/lib/cli"
+	"github.com/extrame/rsync/lib/remote"
 	"github.com/extrame/rsync/lib/rsync"
 )
 
 const (
-	version         = "0.15.0"
+	version         = "0.16.0"
 	protocolVersion = 32
 )
 
@@ -36,6 +37,11 @@ func main() {
 			// 退出码识别"超时/到点"而非普通失败。
 			if rsync.IsIOTimeout(err) || rsync.IsStopLimit(err) {
 				os.Exit(30)
+			}
+			// --file-transfer-budget 拒绝文件时对齐 C 端 RERR_PARTIAL=23：
+			// 已准入的文件正常完成，但有文件因预算未传输。
+			if rsync.IsBudgetRefused(err) {
+				os.Exit(23)
 			}
 			os.Exit(1)
 		}
@@ -77,6 +83,28 @@ func run(args []string) error {
 	sizeFilter, err := rsync.BuildSizeFilter(options.MaxSize, options.MinSize)
 	if err != nil {
 		return err
+	}
+	// --file-transfer-budget：解析大小参数（与 --max-size 同一套后缀语法）。
+	budget, err := rsync.ParseTransferBudget(options.FileTransferBudget)
+	if err != nil {
+		return err
+	}
+	if budget.Enabled() {
+		// 对齐 options.c:3058/2464 + main.c:1637：预算是纯 local 拷贝特性，
+		// 且与删除/备份/partial/in-place/基准/设备/硬链接等模式互斥。
+		if options.Delete || options.Backup || options.Partial || options.PartialDir != "" ||
+			options.Inplace || len(options.LinkDest) > 0 || len(options.CopyDest) > 0 ||
+			len(options.CompareDest) > 0 || options.HardLinks || options.Devices {
+			return fmt.Errorf("--file-transfer-budget requires ordinary local temporary-file transfers; deletion, backup, partial, basis, device and hard-link modes are incompatible")
+		}
+		for _, p := range append([]string{}, options.Source...) {
+			if remote.IsRemotePath(p) {
+				return fmt.Errorf("--file-transfer-budget requires a local copy")
+			}
+		}
+		if remote.IsRemotePath(options.Destination) {
+			return fmt.Errorf("--file-transfer-budget requires a local copy")
+		}
 	}
 	// --files-from：读取文件列表并构建白名单（含隐含父目录）。
 	filesFrom, err := rsync.LoadFilesFrom(options.FilesFrom, options.From0)
@@ -154,6 +182,7 @@ func run(args []string) error {
 		CopyUnsafeLinks: options.CopyUnsafeLinks,
 		DestBasis:       buildDestBasis(options),
 		SizeFilter:      sizeFilter,
+		Budget:          budget,
 		ModifyWindow:    int64(options.ModifyWindow),
 		FilesFrom:       filesFrom,
 		Timeout:         options.Timeout,

@@ -88,6 +88,10 @@ type RsyncOptions struct {
 	DestBasis DestBasis
 	// SizeFilter --max-size / --min-size：按文件大小跳过条目（对齐 generator.c）。
 	SizeFilter SizeFilter
+	// Budget --file-transfer-budget：本地拷贝准入的常规文件长度上限（对齐 305e73b）。
+	// 零值 TransferBudget{} 的 Remaining==0 是合法零预算，必须显式初始化为
+	// NoTransferBudget() 表示"未设置"，否则所有文件都会被拒绝。
+	Budget TransferBudget
 	// ModifyWindow --modify-window：mtime 比较容差（秒），默认 0。
 	ModifyWindow int64
 	// FilesFrom --files-from：按文件列表选择传输项（含隐含父目录）。
@@ -136,6 +140,11 @@ func NewRsync(opts *RsyncOptions) *Rsync {
 	// 库调用方很可能不填这个字段，这里把零值归一化为未设置。
 	if opts != nil && opts.SizeFilter == (SizeFilter{}) {
 		opts.SizeFilter = NoSizeFilter()
+	}
+	// TransferBudget 零值 Remaining==0 是合法零预算；用 Set 标记区分未设置，
+	// 库调用方不填该字段时归一化为"未设置"。
+	if opts != nil && !opts.Budget.Set && opts.Budget.Remaining == 0 {
+		opts.Budget = NoTransferBudget()
 	}
 	return &Rsync{
 		options: opts,
@@ -237,7 +246,26 @@ func (r *Rsync) syncLocal(source, dest string) error {
 
 	if r.options.DryRun {
 		for _, entry := range fl.Entries {
+			// dry-run 同样对 proposed regular-file transfers 应用预算（对齐
+			// rsync.1.md："A dry run applies the same budget to its proposed
+			// file transfers"）——但不修改目标端。
+			if r.options.Budget.Set && r.options.Budget.Refused {
+				continue
+			}
+			if entry.FileType == flist.FileTypeRegular && r.options.SizeFilter.Allows(entry.Size) {
+				srcPath := filepath.Join(source, entry.Name)
+				dstPath := filepath.Join(dest, entry.Name)
+				if !r.entryNeedsTransfer(entry, srcPath, dstPath) {
+					continue // 未改变的文件不计入 dry-run 预算
+				}
+				if !r.options.Budget.Admit(entry.Name, entry.Size) {
+					continue
+				}
+			}
 			r.Printf("would sync: %s", entry.Name)
+		}
+		if r.options.Budget.Refused {
+			return ErrBudgetRefused
 		}
 		return nil
 	}
@@ -285,11 +313,50 @@ func (r *Rsync) syncLocal(source, dest string) error {
 	r.stats.EndTime = time.Now()
 	r.printStats()
 
+	// --file-transfer-budget：即使被拒前已准入的文件全部完成，只要发生过
+	// 预算拒绝，就以 RERR_PARTIAL=23 结束（对齐 C 端 exit status 23）。
+	if r.options.Budget.Refused {
+		return ErrBudgetRefused
+	}
 	return nil
+}
+
+// entryNeedsTransfer 判断一个常规文件是否真的需要传输（对齐 C 端 generator.c
+// 的 destination_quick_check_ok）：目标不存在或不是常规文件 → 需要；-u 且目标
+// 不旧于源 → 不需要；size 或 mtime（含 --modify-window 容差）不同 → 需要；
+// --checksum 时内容不同 → 需要。仅用于 --file-transfer-budget 的准入计数，
+// 使预算只对"实际会传输的文件"生效。
+func (r *Rsync) entryNeedsTransfer(entry *flist.FileEntry, srcPath, dstPath string) bool {
+	dstInfo, err := os.Stat(dstPath)
+	if err != nil {
+		return true // 目标不存在
+	}
+	if !dstInfo.Mode().IsRegular() {
+		return true // 目标是目录/符号链接等，需替换
+	}
+	if r.options.Update && !entry.Mtime.After(dstInfo.ModTime()) {
+		return false // -u：目标不旧于源，跳过
+	}
+	if entry.Size != dstInfo.Size() {
+		return true
+	}
+	if !sameTime(entry.Mtime.Unix(), dstInfo.ModTime().Unix(), r.options.ModifyWindow) {
+		return true
+	}
+	if r.options.Checksum && !r.compareFiles(srcPath, dstPath) {
+		return true
+	}
+	return false
 }
 
 func (r *Rsync) syncDirectory(source, dest string, fl *flist.FileList) error {
 	for _, entry := range fl.Entries {
+		// --file-transfer-budget：第一个装不下的文件被拒后，不再调度任何
+		// 后续条目（含目录/符号链接）——对齐 C 端 "no further files will
+		// be scheduled" 与 "later directories are not created or replaced"。
+		if r.options.Budget.Set && r.options.Budget.Refused {
+			continue
+		}
 		// --files-from：只处理列表中的条目（及其隐含父目录）。
 		if r.options.FilesFrom.Enabled() {
 			if entry.Name != "." && !r.options.FilesFrom.Allow[filepath.ToSlash(entry.Name)] {
@@ -322,6 +389,20 @@ func (r *Rsync) syncDirectory(source, dest string, fl *flist.FileList) error {
 			if !r.options.SizeFilter.Allows(entry.Size) {
 				r.stats.FilesSkipped++
 				continue
+			}
+			// --file-transfer-budget：只对"确实需要传输"的文件按完整长度准入
+			// （未改变的文件不计数、不传输，对齐 rsync.1.md："Unchanged files
+			// do not count"）。装不下则跳过该文件，不修改目标端已存在的条目，
+			// 并停止调度后续文件（见循环开头）。
+			if r.options.Budget.Set {
+				if !r.entryNeedsTransfer(entry, srcPath, dstPath) {
+					r.stats.FilesSkipped++
+					continue
+				}
+				if !r.options.Budget.Admit(entry.Name, entry.Size) {
+					r.stats.FilesSkipped++
+					continue
+				}
 			}
 			// --link-dest / --copy-dest / --compare-dest：基准中已有一致文件时
 			// 硬链接 / 复制 / 跳过，而不是重新复制。
