@@ -8,10 +8,10 @@ This document records gosync's **alignment progress and the baseline commit** re
 |---|---|
 | Upstream repo | `https://github.com/WayneD/rsync` (use mirror `https://gitee.com/mirrors/rsync.git` when GitHub is unreachable) |
 | Alignment baseline commit | `e72a464f66e3cfee9c17b5f34329acdfbfdb1194` (`e72a464`, 2026-12-11) |
-| Review scope | The 25 commits `df0bb4e..e72a464`: 16 skip / 0 port / 9 backlog — tables in §2b & §2c |
+| Review scope | The 25 commits `df0bb4e..e72a464`: 16 skip / 3 port / 6 backlog — tables in §2b & §2c |
 | Local C source tree | `../c-rsync/`, `RSYNC_VERSION = 3.5.0dev` (from an early source tarball, not a git clone) |
 | Persistent upstream clone | `../rsync-upstream/` (full git clone of the official repo; replaced the old throwaway `/tmp/rsync-official`) |
-| gosync version | `v0.14.0` |
+| gosync version | `v0.15.0` |
 
 > Next incremental alignment starting point: `git log --date=short --pretty=format:"%h %ad %s" e72a464..HEAD`
 
@@ -41,7 +41,7 @@ This document records gosync's **alignment progress and the baseline commit** re
 
 | commit | date | subject | verdict | rationale |
 |---|---|---|---|---|
-| `e72a464` | 12-11 | auth: match group rules only for exactly username spelling | backlog | rsyncd auth group-rule matching — real auth semantics; gosync daemon auth exists but has no group rules |
+| `e72a464` | 12-11 | auth: match group rules only for exactly username spelling | **ported in v0.15.0** | rsyncd auth group-rule matching — real auth semantics; gosync daemon auth existed but had no rule engine, now ported in `authgroup.go` (username/`@group` wildcards, `:deny`/`:ro`/`:rw`, `@group` secrets + e72a464 exact-spelling / group-lookup-failure refusals) |
 | `f8e37d9` | 12-06 | ci: fix setup warnings and flakes | skip | CI scripts/workflows only |
 | `85591d0` | 12-06 | build: eliminate compiler and CI warnings | skip | warning cleanup across C sources + CI; no protocol/feature semantics |
 | `298c429` | 12-06 | fileflags: rename the option to `--preserve-nodump` | backlog | nodump/fileflags preservation is a real feature; gosync has no fileflags layer |
@@ -67,7 +67,7 @@ This document records gosync's **alignment progress and the baseline commit** re
 | `02e630a` | 12-03 | progress: show unknown ETA when data remains at zero rate | skip | gosync progress2 column 4 shows **elapsed**, not ETA (model choice since v0.4.0); this commit patches C's ETA zero-rate corner case, which has no counterpart field in gosync. Not a capability gap — progress2 itself is present. (A future "align progress2 ETA column" enhancement could be filed separately.) |
 | `4da5640` | 11-28 | ci: restore LLVM packages and verify blocked endpoint reporting | skip | CI scripts/workflows only |
 
-**Summary**: 25 commits → 16 `skip` (CI/build/docs/testsuite + C-internal no-wire changes + `inc_recurse` boundary + progress elapsed-vs-ETA model difference), 2 `port` (`70a6dff`, `46c031c` — landed in v0.14.0), 7 `backlog` still open (auth group rules, fileflags/nodump ×2, transfer budget, sparse append, PROXY protocol, stream-source). Baseline `e72a464`; the two stop-family commits were the first backlog closures under the corrected criterion. Remaining 7 gaps are tracked in §2c.
+**Summary**: 25 commits → 16 `skip` (CI/build/docs/testsuite + C-internal no-wire changes + `inc_recurse` boundary + progress elapsed-vs-ETA model difference), 3 `port` (`70a6dff`, `46c031c` landed in v0.14.0; `e72a464` landed in v0.15.0), 6 `backlog` still open (fileflags/nodump ×2, transfer budget, sparse append, PROXY protocol, stream-source). Baseline `e72a464`; the three ported commits are backlog closures under the corrected criterion. Remaining 6 gaps are tracked in §2c.
 
 ## 2c. Backlog — feature gaps to close (as of 2026-12-14)
 
@@ -76,14 +76,14 @@ These are genuine rsync features that gosync does not yet implement. Per the cor
 | # | feature family | commits | gosync foundation needed | est. cost | status |
 |---|---|---|---|---|---|
 | ~~1~~ | ~~`--stop-at` / `--stop-after` time-bounded transfer~~ | `70a6dff`, `46c031c` | CLI option + transfer-loop deadline check | — | **closed in v0.14.0** |
-| 2 | daemon auth group rules | `e72a464` | daemon auth (exists) + group-rule parsing in uidlist | medium | open |
+| ~~2~~ | ~~daemon auth group rules~~ | `e72a464` | daemon auth (exists) + group-rule parsing in uidlist | — | **closed in v0.15.0** |
 | 3 | transfer budget (`--max-transfers`-class) | `305e73b` | options + generator admit-file accounting + redo handling | medium | open |
 | 4 | PROXY protocol (daemon Unix sockets) | `adfb1e8` | daemon accept path + PROXY header parse | medium | open |
 | 5 | fileflags / `--preserve-nodump` | `298c429`, `a9770f5` | fileflags layer on top of xattr wire format (§5) | large, FreeBSD-specific | open |
 | 6 | sparse files (`--sparse` + append) | `aee8f3d` | sparse file writing + append interplay | large | open |
 | 7 | `--stream-source` (FIFO exact-size) | `60b2ccf` | stream-source option + poll-based FIFO reader | large, Linux-specific | open |
 
-> Sequence: pick from the top (cheapest foundation first). After each port, update §2c status and advance the baseline in §1. A `backlog` item stays open until ported or explicitly reclassified with a documented protocol-boundary rationale. First closure: item 1 (`--stop-at`/`--stop-after`) in v0.14.0.
+> Sequence: pick from the top (cheapest foundation first). After each port, update §2c status and advance the baseline in §1. A `backlog` item stays open until ported or explicitly reclassified with a documented protocol-boundary rationale. Closures so far: item 1 (`--stop-at`/`--stop-after`) in v0.14.0; item 2 (daemon auth group rules) in v0.15.0.
 
 ### Critical bug found during alignment (fixed in v0.4.1)
 

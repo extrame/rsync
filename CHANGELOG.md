@@ -4,6 +4,29 @@ All notable changes to this project are documented here. Versioning follows [Sem
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-14
+
+Second upstream-alignment backlog closure: rsyncd **auth users group rules**,
+including upstream commit `e72a464` ("auth: match group rules only for exactly
+username spelling"). gosync's daemon already had MD5 challenge-response auth,
+but only exact single-username matching — no rule engine, no `@group`, no
+wildcards, no `:deny`/`:ro`/`:rw`, and no `@group:password` secrets. This
+milestone closes that gap.
+
+### Added
+
+- **auth users rule engine** (`authgroup.go`, faithful port of `authenticate.c:auth_server`): `auth users` is now parsed into an ordered rule list (upstream `conf_strtok` semantics — a leading comma splits on commas alone, so a rule name may contain spaces). Each rule is a username pattern or an `@group` pattern (both rsync wildcards), optionally suffixed `:deny` / `:ro` / `:rw`. Rules match in order, first hit wins, mirroring upstream. `@group` resolves the authenticating username through the OS account database (`os/user`: `Lookup` + `GroupIds` + `LookupGroupId`) and matches the group name against the pattern; a matched group looks up `"@" + group` in the secrets file. Wildcard matching is reused from `lib/filter` via a newly exported `filter.WildMatch`.
+- **e72a464 security fixes**: a `@group` rule now resolves the client spelling with `Lookup` and, if the canonical account name differs from the supplied spelling (macOS case-folded lookup, shared-UID alias), **refuses the login instead of falling through** to a later permissive rule; a group-enumeration failure for a real account also refuses rather than falling through. An unresolved (non-system) username is treated as having no groups and may still match later rules. This closes the `@group:deny` / `@group:ro` bypass that the old exact-match-plus-fallback model could not express at all.
+
+### Notes
+
+- `:ro` / `:rw` are parsed and carried on the match result, but gosync's daemon does not yet enforce module `read only` in the transfer phase, so the access-level override is not applied (documented boundary). `deny`, group matching, secrets-by-group and the e72a464 refusals are fully enforced.
+
+### Tests
+
+- Unit tests (`authgroup_test.go`): rule tokenisation (whitespace / leading-comma / spaced group names / uppercase opts / unknown opts), username + wildcard matches, `@group` match with lazy-once lookup, and all four e72a464 cases (spelling mismatch hard-reject, group-enum failure hard-reject, unresolved-user falls through, canonical group member still denied).
+- End-to-end protocol handshake against a live gosync daemon (8/8): canonical staff user + correct password → OK; case-variant spelling → refused; wrong password → refused; explicit username rule → OK; `liuming:deny` rule → refused; fallback `*:rw` rule → OK; nonexistent user with no fallback → refused. `go test ./...` and `go build ./...` green.
+
 ## [0.14.0] - 2026-12-14
 
 First upstream-alignment backlog closure: `--stop-at` / `--stop-after` time-bounded

@@ -40,11 +40,13 @@ import (
 
 // DaemonModule 是 rsyncd.conf 里一个 module 的最小配置。
 type DaemonModule struct {
-	Name     string
-	Path     string
-	ReadOnly bool
-	AuthUser string
-	Secrets  map[string]string // user -> password（来自 secrets file）
+	Name       string
+	Path       string
+	ReadOnly   bool
+	AuthUser   string            // 原始 auth users 配置串（非空即启用认证）
+	AuthRules  []AuthRule        // 解析后的有序授权规则（对齐 authenticate.c:auth_server）
+	Secrets    map[string]string // user 或 @group -> password（来自 secrets file）
+	userLookup SystemUserLookup  // 系统账号查询；nil 时用 osSystemUserLookup（便于测试注入）
 }
 
 // DaemonServerConfig 是 daemon 服务端配置。
@@ -94,6 +96,7 @@ func ParseDaemonConfig(path string) (*DaemonServerConfig, error) {
 			cur.ReadOnly = val == "yes" || val == "true"
 		case "auth users":
 			cur.AuthUser = val
+			cur.AuthRules = parseAuthRules(val)
 		case "secrets file":
 			secrets, sErr := loadSecretsFile(val)
 			if sErr == nil {
@@ -524,6 +527,11 @@ func (s *DaemonServer) ServeConn(conn net.Conn) error {
 
 // daemonAuth 校验 AUTHREQD 响应：response = base64(md5(password || challenge))，
 // 无 padding（authenticate.c:generate_hash + base64_encode pad=0）。
+//
+// 授权判定对齐 authenticate.c:auth_server：按顺序匹配 auth users 规则，
+// 命中用户名或 @group 后才校验 secrets；@group 命中时用匹配到的组名查
+// "@group:password" 条目。e72a464 的精确拼写 / 组枚举失败均导致硬拒绝，
+// 不走后续 fallback 规则（见 authgroup.go）。
 func (s *DaemonServer) daemonAuth(br *bufio.Reader, bw *bufio.Writer, module *DaemonModule) error {
 	challengeBytes := make([]byte, 8)
 	rand.Read(challengeBytes)
@@ -543,17 +551,47 @@ func (s *DaemonServer) daemonAuth(br *bufio.Reader, bw *bufio.Writer, module *Da
 		return fmt.Errorf("bad auth line: %q", line)
 	}
 	user, resp := fields[0], fields[1]
-	secret := module.Secrets[user]
+
+	// 规则引擎：按顺序匹配，得到访问级别与命中的组名。
+	lookup := module.userLookup
+	if lookup == nil {
+		lookup = osSystemUserLookup{}
+	}
+	match := matchAuthRules(user, module.AuthRules, lookup)
+
+	// 拒绝：拼写不符 / 组枚举失败（e72a464）或命中 deny 规则。
+	if match.HardError != "" || match.Deny {
+		reason := match.HardError
+		if reason == "" {
+			reason = "denied by rule"
+		}
+		fmt.Fprintf(bw, "@ERROR: auth failed on module %s\n@RSYNCD: EXIT\n", module.Name)
+		bw.Flush()
+		return fmt.Errorf("auth failed for user %q: %s", user, reason)
+	}
+	// 没有任何规则命中。
+	if !match.Matched {
+		fmt.Fprintf(bw, "@ERROR: auth failed on module %s\n@RSYNCD: EXIT\n", module.Name)
+		bw.Flush()
+		return fmt.Errorf("auth failed for user %q: no matching rule", user)
+	}
+
+	// secrets 查找键：@group 命中用 "@"+group，否则用用户名。
+	secretKey := user
+	if match.Group != "" {
+		secretKey = "@" + match.Group
+	}
+	secret := module.Secrets[secretKey]
 	h := md5.New()
 	io.WriteString(h, secret)
 	io.WriteString(h, challenge)
 	expect := base64.RawStdEncoding.EncodeToString(h.Sum(nil))
-	if user != module.AuthUser || resp != expect {
+	if resp != expect {
 		fmt.Fprintf(bw, "@ERROR: auth failed on module %s\n@RSYNCD: EXIT\n", module.Name)
 		bw.Flush()
-		return fmt.Errorf("auth failed for user %q", user)
+		return fmt.Errorf("auth failed for user %q (key %q): password mismatch", user, secretKey)
 	}
-	debugf("[DSRV] auth ok for user=%s\n", user)
+	debugf("[DSRV] auth ok for user=%s (key=%s)\n", user, secretKey)
 	return nil
 }
 

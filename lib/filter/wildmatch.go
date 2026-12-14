@@ -20,6 +20,13 @@ const (
 	abortSS   = -2 // ABORT_TO_STARSTAR
 )
 
+// WildMatch reports whether text matches the rsync-style wildcard pattern,
+// anchored at the start (where == 0). It is exported for non-filter callers
+// such as daemon auth rule matching (authenticate.c:wildmatch(tok, line)).
+func WildMatch(pattern, text string) bool {
+	return wildmatchWhere(pattern, text, 0)
+}
+
 // wildmatchWhere matches pattern against text with upstream's where
 // handling:
 //
