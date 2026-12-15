@@ -4,6 +4,37 @@ All notable changes to this project are documented here. Versioning follows [Sem
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-15
+
+Fifth upstream-alignment backlog closure: module `hosts allow` / `hosts deny`
+access rules on the rsync daemon (upstream `cc4eed0`, "daemon: match named Unix
+sockets in module access rules", plus the `UNIX_ACCESS_*` refinement from
+`adfb1e8f`). The daemon previously had no module ACL at all.
+
+- `lib/rsync/access.go` (new): the access-rule engine ported from
+  `access.c:allow_access`/`access_match`/`match_hostname`/`match_address`.
+  Token forms: literal IP, IPv4/IPv6 CIDR and dotted netmask, rsync-style
+  hostname wildcards (case-insensitive, matching C's `strlower` + `iwildmatch`),
+  and `unix:` for a directly-accepted named Unix socket. `allow` wins, then
+  `deny`, then default-allow. Unresolvable hostname tokens fail closed on
+  deny lists (CVE-2026-43617 follow-up) and do not grant access on allow lists.
+  Reverse hostnames are forward-confirmed before use (`clientname.c:check_name`).
+- `daemon_server.go`: parse global and per-module `hosts allow`, `hosts deny`,
+  `reverse lookup`, `forward lookup` with global→module inheritance; run the
+  ACL check after module lookup and **before** authentication, with the same
+  `@ERROR: access denied to <module> from <host> (<addr>)` reply as upstream.
+  PROXY-forwarded clients are matched on the forwarded address with `unix:`
+  disabled, matching `start_daemon_session`'s `named_unix = False`.
+- daemon config keys are now case-insensitive (matching `params.c`).
+- Unit tests cover address/CIDR/netmask (incl. the no-mask exact match), `unix:`
+  three-state, hostname wildcards, allow/deny precedence, forward-DNS
+  fail-closed, reverse-lookup-off placeholder, and global→module inheritance.
+  End-to-end: 7 TCP handshake scenarios against a real gosync daemon all pass,
+  including verification that the ACL denial precedes AUTHREQD.
+
+Note: the `unix:` rule is implemented and unit-tested but cannot yet fire in
+practice because `--daemon` still listens TCP-only (backlog item 8).
+
 ## [0.17.0] - 2026-12-14
 
 Fourth upstream-alignment backlog closure: rsync daemon PROXY protocol

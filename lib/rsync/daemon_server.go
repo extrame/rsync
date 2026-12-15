@@ -52,6 +52,11 @@ type DaemonModule struct {
 	AuthRules  []AuthRule        // 解析后的有序授权规则（对齐 authenticate.c:auth_server）
 	Secrets    map[string]string // user 或 @group -> password（来自 secrets file）
 	userLookup SystemUserLookup  // 系统账号查询；nil 时用 osSystemUserLookup（便于测试注入）
+
+	// hosts allow / hosts deny 与反向/正向解析开关（v0.18，access.go）。
+	// ACL 为零值时向后兼容：无列表即放行，reverse/forward lookup 由
+	// defaultHostACLConfig 提供 true 默认值。
+	ACL hostACLConfig
 }
 
 // DaemonServerConfig 是 daemon 服务端配置。
@@ -71,6 +76,8 @@ func ParseDaemonConfig(path string) (*DaemonServerConfig, error) {
 		return nil, err
 	}
 	cfg := &DaemonServerConfig{}
+	// 全局 ACL 是各模块的默认值（rsyncd.conf 全局段即 local 参数默认值）。
+	globalACL := defaultHostACLConfig()
 	var cur *DaemonModule
 	for _, raw := range strings.Split(string(data), "\n") {
 		line := strings.TrimSpace(raw)
@@ -86,10 +93,10 @@ func ParseDaemonConfig(path string) (*DaemonServerConfig, error) {
 		if eq < 0 {
 			continue
 		}
-		key := strings.TrimSpace(line[:eq])
+		key := strings.ToLower(strings.TrimSpace(line[:eq]))
 		val := strings.TrimSpace(line[eq+1:])
 		if cur == nil {
-			// 全局项：port 与 proxy protocol 家族
+			// 全局项：port 与 proxy protocol 家族，以及 ACL 默认值。
 			switch key {
 			case "port":
 				if p, pErr := strconv.Atoi(val); pErr == nil {
@@ -99,6 +106,14 @@ func ParseDaemonConfig(path string) (*DaemonServerConfig, error) {
 				cfg.ProxyProtocol = parseConfBool(val)
 			case "proxy protocol hosts":
 				cfg.ProxyProtocolHosts = val
+			case "hosts allow":
+				globalACL.allow, globalACL.allowSet = val, true
+			case "hosts deny":
+				globalACL.deny, globalACL.denySet = val, true
+			case "reverse lookup":
+				globalACL.reverseLookup, globalACL.reverseSet = parseConfBool(val), true
+			case "forward lookup":
+				globalACL.forwardLookup, globalACL.forwardSet = parseConfBool(val), true
 			}
 			continue
 		}
@@ -115,12 +130,21 @@ func ParseDaemonConfig(path string) (*DaemonServerConfig, error) {
 			if sErr == nil {
 				cur.Secrets = secrets
 			}
+		case "hosts allow":
+			cur.ACL.allow, cur.ACL.allowSet = val, true
+		case "hosts deny":
+			cur.ACL.deny, cur.ACL.denySet = val, true
+		case "reverse lookup":
+			cur.ACL.reverseLookup, cur.ACL.reverseSet = parseConfBool(val), true
+		case "forward lookup":
+			cur.ACL.forwardLookup, cur.ACL.forwardSet = parseConfBool(val), true
 		}
 	}
 	for _, m := range cfg.Modules {
 		if m.Path == "" {
 			return nil, fmt.Errorf("daemon module [%s] missing path", m.Name)
 		}
+		m.ACL = m.ACL.inherit(globalACL)
 	}
 	return cfg, nil
 }
@@ -395,14 +419,27 @@ func (s *DaemonServer) ServeConn(conn net.Conn) error {
 	br := bufio.NewReader(ic)
 	bw := bufio.NewWriter(ic)
 
-	// 0. PROXY protocol：必须在 greeting 之前完成。头是未认证的对端输入，
-	//    所以先验证直连对端是否受信任，再限时读头（见 proxyproto.go）。
+	// 0. 直连对端身份：ACL 的 unix: 规则只认"命名 Unix 直连"，PROXY
+	//    转发后的地址则来自头里的转发地址（upstream start_daemon_session
+	//    在读 PROXY 头后把 named_unix 强制置 False）。
+	peer := syscompat.DescribePeer(conn)
+	identity := AccessIdentity{NamedUnix: peer.Kind == syscompat.PeerKindUnixPath}
+	if peer.Kind == syscompat.PeerKindUnixPath {
+		identity.Addr = "unix:"
+	} else {
+		identity.Addr = peer.Addr
+	}
+
+	// PROXY protocol：必须在 greeting 之前完成。头是未认证的对端输入，
+	// 所以先验证直连对端是否受信任，再限时读头（见 proxyproto.go）。
 	if s.cfg.ProxyProtocol {
 		clientAddr, err := s.verifyProxyPeer(conn, br)
 		if err != nil {
 			return err
 		}
 		debugf("[DSRV] client addr %s (via proxy protocol)\n", clientAddr)
+		// 转发客户端取代直连对端参与模块 ACL；传输不再是命名 Unix。
+		identity.Addr, identity.NamedUnix = clientAddr, false
 	}
 
 	// 1. greeting：先发自己的（对齐 output_daemon_greeting），再读 client 的。
@@ -448,14 +485,30 @@ func (s *DaemonServer) ServeConn(conn net.Conn) error {
 		return fmt.Errorf("unknown module %q", moduleName)
 	}
 
-	// 3. 认证（module 配置了 auth users 时）。
+	// 3. hosts allow / hosts deny（在认证之前，对齐 clientserver.c:rsync_module）。
+	//    upstream 在 list 关闭时用 "Unknown module" 掩盖存在性；gosync 无 list
+	//    参数（恒为 listable），因此统一报 access denied。
+	allowed, host := module.ACL.checkAccess(identity, nil)
+	if !allowed {
+		// 诊断文案对齐 upstream：占位名大写（匹配用的常量是小写）。
+		if host == "" || host == undeterminedHostname {
+			host = "UNDETERMINED"
+		}
+		fmt.Fprintf(bw, "@ERROR: access denied to %s from %s (%s)\n@RSYNCD: EXIT\n",
+			module.Name, host, identity.Addr)
+		bw.Flush()
+		return fmt.Errorf("access denied to module %q from %s (%s)", module.Name, host, identity.Addr)
+	}
+	debugf("[DSRV] access allowed on module %s from %s (%s)\n", module.Name, host, identity.Addr)
+
+	// 4. 认证（module 配置了 auth users 时）。
 	if module.AuthUser != "" {
 		if err := s.daemonAuth(br, bw, module); err != nil {
 			return err
 		}
 	}
 
-	// 4. OK，进入参数接收。
+	// 5. OK，进入参数接收。
 	fmt.Fprint(bw, "@RSYNCD: OK\n")
 	if err := bw.Flush(); err != nil {
 		return fmt.Errorf("send ok: %w", err)

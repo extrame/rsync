@@ -8,10 +8,10 @@ This document records gosync's **alignment progress and the baseline commit** re
 |---|---|
 | Upstream repo | `https://github.com/WayneD/rsync` (use mirror `https://gitee.com/mirrors/rsync.git` when GitHub is unreachable) |
 | Alignment baseline commit | `e72a464f66e3cfee9c17b5f34329acdfbfdb1194` (`e72a464`, 2026-12-11) |
-| Review scope | The 25 commits `df0bb4e..e72a464`: 16 skip / 5 port / 4 backlog — tables in §2b & §2c |
+| Review scope | The 25 commits `df0bb4e..e72a464`: 16 skip / 6 port / 3 backlog — tables in §2b & §2c |
 | Local C source tree | `../c-rsync/`, `RSYNC_VERSION = 3.5.0dev` (from an early source tarball, not a git clone) |
 | Persistent upstream clone | `../rsync-upstream/` (full git clone of the official repo; replaced the old throwaway `/tmp/rsync-official`) |
-| gosync version | `v0.17.0` |
+| gosync version | `v0.18.0` |
 
 > Next incremental alignment starting point: `git log --date=short --pretty=format:"%h %ad %s" e72a464..HEAD`
 
@@ -25,7 +25,7 @@ This document records gosync's **alignment progress and the baseline commit** re
 | `4f993ff` | 11-26 | flist: skip marked source dirs in local copies | skip | local-copy path only; gosync uses SSH remote mode |
 | `1915782` | 11-26 | progress: exclude skipped files from progress2 totals | **landed (v0.4.0)** | gosync implements `--info=progress2` (v0.4.0) with this commit's semantics: only generator-confirmed transfers (ITEM_TRANSFER) count toward progress2 totals |
 | `02cfb76` | 11-25 | fake-super: `--chmod-dest` for backup perms | skip | gosync had no fake-super / backup system at review time |
-| `cc4eed0` | 11-25 | daemon: named Unix sockets in module access rules | backlog (reclassified) | at review time gosync had no rsyncd daemon; it does now, so this is a real gap — tracked as §2c item 9 (`hosts allow` / `hosts deny` module ACL, incl. the `unix:` peer rule) |
+| `cc4eed0` | 11-25 | daemon: named Unix sockets in module access rules | **ported (v0.18.0)** | gosync daemon gained module `hosts allow` / `hosts deny` ACL with the `unix:` peer rule, address/CIDR/mask and hostname matching, deny/allow precedence and forward-DNS fail-closed (§2c item 9 closed) |
 | `ebe5e2d` | 11-24 | backup: preserve deleted dirs, fail on copy errors | **landed (v0.3.0)** | incremental patch to the C backup system; gosync built its basic `--backup` system accordingly (backup-dir precedence, default `~` suffix, `--backup --delete` routes deletions to the backup dir, internal backup-dir auto-excluded) |
 | `0efa098` | 11-23 | sockopts: more socket options incl. strings | skip | transport-layer tuning, no functional semantics |
 | `88610d3` | 11-23 | generator: preserve newer dest symlinks with `--update-links` | **ported (verified)** | maps to `--update-links`, skip semantics for symlinks independent of `-u` |
@@ -67,7 +67,7 @@ This document records gosync's **alignment progress and the baseline commit** re
 | `02e630a` | 12-03 | progress: show unknown ETA when data remains at zero rate | skip | gosync progress2 column 4 shows **elapsed**, not ETA (model choice since v0.4.0); this commit patches C's ETA zero-rate corner case, which has no counterpart field in gosync. Not a capability gap — progress2 itself is present. (A future "align progress2 ETA column" enhancement could be filed separately.) |
 | `4da5640` | 11-28 | ci: restore LLVM packages and verify blocked endpoint reporting | skip | CI scripts/workflows only |
 
-**Summary**: 25 commits → 16 `skip` (CI/build/docs/testsuite + C-internal no-wire changes + `inc_recurse` boundary + progress elapsed-vs-ETA model difference), 5 `port` (`70a6dff`, `46c031c` landed in v0.14.0; `e72a464` landed in v0.15.0; `305e73b` landed in v0.16.0; `adfb1e8` landed in v0.17.0), 4 `backlog` still open (fileflags/nodump ×2, sparse append, stream-source). Baseline `e72a464`; the five ported commits are backlog closures under the corrected criterion. Remaining gaps — including two discovered while porting — are tracked in §2c.
+**Summary**: 25 commits → 16 `skip` (CI/build/docs/testsuite + C-internal no-wire changes + `inc_recurse` boundary + progress elapsed-vs-ETA model difference), 6 `port` (`70a6dff`, `46c031c` landed in v0.14.0; `e72a464` landed in v0.15.0; `305e73b` landed in v0.16.0; `adfb1e8` landed in v0.17.0; `cc4eed0` landed in v0.18.0), 3 `backlog` still open (fileflags/nodump ×2, sparse append, stream-source). Baseline `e72a464`; the six ported commits are backlog closures under the corrected criterion. Remaining gaps — including the daemon inetd/Unix-socket listener discovered while porting — are tracked in §2c.
 
 ## 2c. Backlog — feature gaps to close (as of 2026-12-14)
 
@@ -83,9 +83,9 @@ These are genuine rsync features that gosync does not yet implement. Per the cor
 | 6 | sparse files (`--sparse` + append) | `aee8f3d` | sparse file writing + append interplay | large | open |
 | 7 | `--stream-source` (FIFO exact-size) | `60b2ccf` | stream-source option + poll-based FIFO reader | large, Linux-specific | open |
 | 8 | daemon inetd / Unix-socket listener | — (found in `adfb1e8` analysis) | `--daemon` entry that treats stdin as a connected socket, so a filesystem-named Unix socket can actually reach the daemon | medium | open |
-| 9 | `hosts allow` / `hosts deny` module ACL | `cc4eed0`, `adfb1e8` | access-rule engine (token match, `unix:` peer rule, deny/allow precedence) | medium | open |
+| ~~9~~ | ~~`hosts allow` / `hosts deny` module ACL~~ | `cc4eed0`, `adfb1e8` | — | — | **closed in v0.18.0** |
 
-> Sequence: pick from the top (cheapest foundation first). After each port, update §2c status and advance the baseline in §1. A `backlog` item stays open until ported or explicitly reclassified with a documented protocol-boundary rationale. Closures so far: item 1 (`--stop-at`/`--stop-after`) in v0.14.0; item 2 (daemon auth group rules) in v0.15.0; item 3 (`--file-transfer-budget`) in v0.16.0; item 4 (PROXY protocol) in v0.17.0. Items 8 and 9 were **discovered** while porting item 4: the PROXY header path and the peer-identity layer are in place, but `--daemon` still listens TCP-only and module ACLs do not exist yet.
+> Sequence: pick from the top (cheapest foundation first). After each port, update §2c status and advance the baseline in §1. A `backlog` item stays open until ported or explicitly reclassified with a documented protocol-boundary rationale. Closures so far: item 1 (`--stop-at`/`--stop-after`) in v0.14.0; item 2 (daemon auth group rules) in v0.15.0; item 3 (`--file-transfer-budget`) in v0.16.0; item 4 (PROXY protocol) in v0.17.0; item 9 (module `hosts allow`/`hosts deny` ACL) in v0.18.0. Item 8 was **discovered** while porting item 4: the PROXY/ACL peer-identity path is in place, but `--daemon` still listens TCP-only, so a filesystem-named Unix socket cannot actually reach the daemon yet (the `unix:` rule is implemented and unit-tested but cannot fire over the TCP listener).
 
 ### Critical bug found during alignment (fixed in v0.4.1)
 
