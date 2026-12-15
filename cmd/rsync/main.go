@@ -12,10 +12,11 @@ import (
 	"github.com/extrame/rsync/lib/cli"
 	"github.com/extrame/rsync/lib/remote"
 	"github.com/extrame/rsync/lib/rsync"
+	"github.com/extrame/rsync/lib/syscompat"
 )
 
 const (
-	version         = "0.18.0"
+	version         = "0.19.0"
 	protocolVersion = 32
 )
 
@@ -291,13 +292,28 @@ func runDaemon(args []string) error {
 	if warn := cfg.ProxyProtocolWarning(); warn != "" {
 		fmt.Fprintf(os.Stderr, "gosync daemon: %s\n", warn)
 	}
+
+	srv := rsync.NewDaemonServer(cfg)
+
+	// inetd / socket activation：stdin 已是 accept 好的连接时，直接用它跑
+	// 一次会话（读写同一个 socket），不监听端口、不打印横幅（避免污染协议流）。
+	// peer 类别由 DescribePeer 从 conn 还原，因此 PROXY 信任与 hosts ACL 的
+	// unix: 规则在 inetd 路径下同样生效。
+	if conn, ok := syscompat.InetdConn(); ok {
+		defer conn.Close()
+		if err := srv.ServeConn(conn); err != nil {
+			// 会话级错误只记录，不让 inetd 进程返回非零（对齐 upstream）。
+			fmt.Fprintf(os.Stderr, "[gosync-daemon] %v\n", err)
+		}
+		return nil
+	}
+
 	addr := fmt.Sprintf(":%d", port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", addr, err)
 	}
 	fmt.Printf("gosync daemon started, listening on %s (%d modules)\n", addr, len(cfg.Modules))
-	srv := rsync.NewDaemonServer(cfg)
 	return srv.Serve(ln)
 }
 

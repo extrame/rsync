@@ -4,6 +4,37 @@ All notable changes to this project are documented here. Versioning follows [Sem
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-15
+
+Sixth backlog closure (done in reverse order): the daemon inetd /
+Unix-socket listener — the foundation gap that prevented v0.18's `unix:` ACL
+rule from ever firing. Upstream's `daemon_main()` checks whether stdin is
+already a connected stream socket and, if so, runs one daemon session over it
+instead of listening on TCP. This makes named Unix sockets actually reach the
+daemon (inetd / systemd socket activation / testsuite-style launch).
+
+- `lib/syscompat/inetd.go` + platform files (new): `InetdConn()` decides
+  whether fd0 is a connected stream socket (`SO_TYPE=SOCK_STREAM` +
+  `getpeername`, named/abstract Unix accepted, unnamed socketpair and pipes
+  rejected) and wraps it via `net.FileConn` for full-duplex I/O. Unix is fully
+  implemented; Windows / plan9 / js / wasip1 are fail-safe stubs that return
+  false and fall through to TCP listen. Cross-platform plan in
+  `docs/daemon-socket.md`.
+- `cmd/rsync/main.go:runDaemon`: probe inetd stdin before listening; on a hit,
+  run a single `ServeConn` session and exit (no TCP banner printed, avoiding
+  protocol-stream pollution); otherwise keep the original TCP accept loop.
+  The inetd session shares `ServeConn` with TCP sessions, so peer identity
+  from `DescribePeer` drives PROXY trust and the `unix:` ACL unchanged —
+  a named-Unix `hosts allow = unix:` module now returns `@RSYNCD: OK`.
+- Tests: `inetd_test.go` covers TCP / named Unix / abstract Unix detection and
+  pipe rejection; end-to-end handshakes over a real named Unix socket confirm
+  `allow unix:` → OK, `deny unix:` → denied, IP-only allow → denied (no IP
+  identity), and inetd TCP + `allow 127.0.0.1` → OK. Session-level errors are
+  logged to stderr with a normal exit, matching upstream's inetd behaviour.
+
+Remaining backlog: fileflags/nodump (`298c429`, `a9770f5`), sparse files
+(`aee8f3d`), `--stream-source` (`60b2ccf`).
+
 ## [0.18.0] - 2026-12-15
 
 Fifth upstream-alignment backlog closure: module `hosts allow` / `hosts deny`

@@ -11,7 +11,7 @@ This document records gosync's **alignment progress and the baseline commit** re
 | Review scope | The 25 commits `df0bb4e..e72a464`: 16 skip / 6 port / 3 backlog — tables in §2b & §2c |
 | Local C source tree | `../c-rsync/`, `RSYNC_VERSION = 3.5.0dev` (from an early source tarball, not a git clone) |
 | Persistent upstream clone | `../rsync-upstream/` (full git clone of the official repo; replaced the old throwaway `/tmp/rsync-official`) |
-| gosync version | `v0.18.0` |
+| gosync version | `v0.19.0` |
 
 > Next incremental alignment starting point: `git log --date=short --pretty=format:"%h %ad %s" e72a464..HEAD`
 
@@ -67,7 +67,7 @@ This document records gosync's **alignment progress and the baseline commit** re
 | `02e630a` | 12-03 | progress: show unknown ETA when data remains at zero rate | skip | gosync progress2 column 4 shows **elapsed**, not ETA (model choice since v0.4.0); this commit patches C's ETA zero-rate corner case, which has no counterpart field in gosync. Not a capability gap — progress2 itself is present. (A future "align progress2 ETA column" enhancement could be filed separately.) |
 | `4da5640` | 11-28 | ci: restore LLVM packages and verify blocked endpoint reporting | skip | CI scripts/workflows only |
 
-**Summary**: 25 commits → 16 `skip` (CI/build/docs/testsuite + C-internal no-wire changes + `inc_recurse` boundary + progress elapsed-vs-ETA model difference), 6 `port` (`70a6dff`, `46c031c` landed in v0.14.0; `e72a464` landed in v0.15.0; `305e73b` landed in v0.16.0; `adfb1e8` landed in v0.17.0; `cc4eed0` landed in v0.18.0), 3 `backlog` still open (fileflags/nodump ×2, sparse append, stream-source). Baseline `e72a464`; the six ported commits are backlog closures under the corrected criterion. Remaining gaps — including the daemon inetd/Unix-socket listener discovered while porting — are tracked in §2c.
+**Summary**: 25 commits → 16 `skip` (CI/build/docs/testsuite + C-internal no-wire changes + `inc_recurse` boundary + progress elapsed-vs-ETA model difference), 6 `port` (`70a6dff`, `46c031c` landed in v0.14.0; `e72a464` landed in v0.15.0; `305e73b` landed in v0.16.0; `adfb1e8` landed in v0.17.0; `cc4eed0` landed in v0.18.0), 3 `backlog` still open (fileflags/nodump ×2, sparse append, stream-source). Baseline `e72a464`; the six ported commits are backlog closures under the corrected criterion. The daemon inetd/Unix-socket listener discovered while porting was closed in v0.19.0 (not an upstream commit but a foundation gap). Remaining gaps are tracked in §2c.
 
 ## 2c. Backlog — feature gaps to close (as of 2026-12-14)
 
@@ -82,10 +82,10 @@ These are genuine rsync features that gosync does not yet implement. Per the cor
 | 5 | fileflags / `--preserve-nodump` | `298c429`, `a9770f5` | fileflags layer on top of xattr wire format (§5) | large, FreeBSD-specific | open |
 | 6 | sparse files (`--sparse` + append) | `aee8f3d` | sparse file writing + append interplay | large | open |
 | 7 | `--stream-source` (FIFO exact-size) | `60b2ccf` | stream-source option + poll-based FIFO reader | large, Linux-specific | open |
-| 8 | daemon inetd / Unix-socket listener | — (found in `adfb1e8` analysis) | `--daemon` entry that treats stdin as a connected socket, so a filesystem-named Unix socket can actually reach the daemon | medium | open |
+| ~~8~~ | ~~daemon inetd / Unix-socket listener~~ | — (found in `adfb1e8` analysis) | — | — | **closed in v0.19.0** |
 | ~~9~~ | ~~`hosts allow` / `hosts deny` module ACL~~ | `cc4eed0`, `adfb1e8` | — | — | **closed in v0.18.0** |
 
-> Sequence: pick from the top (cheapest foundation first). After each port, update §2c status and advance the baseline in §1. A `backlog` item stays open until ported or explicitly reclassified with a documented protocol-boundary rationale. Closures so far: item 1 (`--stop-at`/`--stop-after`) in v0.14.0; item 2 (daemon auth group rules) in v0.15.0; item 3 (`--file-transfer-budget`) in v0.16.0; item 4 (PROXY protocol) in v0.17.0; item 9 (module `hosts allow`/`hosts deny` ACL) in v0.18.0. Item 8 was **discovered** while porting item 4: the PROXY/ACL peer-identity path is in place, but `--daemon` still listens TCP-only, so a filesystem-named Unix socket cannot actually reach the daemon yet (the `unix:` rule is implemented and unit-tested but cannot fire over the TCP listener).
+> Sequence: pick from the top (cheapest foundation first). After each port, update §2c status and advance the baseline in §1. A `backlog` item stays open until ported or explicitly reclassified with a documented protocol-boundary rationale. Closures so far: item 1 (`--stop-at`/`--stop-after`) in v0.14.0; item 2 (daemon auth group rules) in v0.15.0; item 3 (`--file-transfer-budget`) in v0.16.0; item 4 (PROXY protocol) in v0.17.0; item 9 (module `hosts allow`/`hosts deny` ACL) in v0.18.0; item 8 (daemon inetd/Unix-socket listener) in v0.19.0. Items 8 and 9 were **discovered** while porting item 4; both are now closed — the `unix:` ACL rule from v0.18 fires over a real named-Unix-socket inetd session in v0.19.
 
 ### Critical bug found during alignment (fixed in v0.4.1)
 
