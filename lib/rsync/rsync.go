@@ -104,14 +104,18 @@ type RsyncOptions struct {
 	Timeout int
 	// StopTime --stop-at / --stop-after：绝对截止时间（纯 client 侧）。
 	// 到点后以 ErrStopLimit 结束传输（对齐 C 端 RERR_TIMEOUT=30）。
-	StopTime    StopTime
-	Perms       bool
-	Owner       bool
-	Group       bool
-	Times       bool
-	Port        int
-	Source      []string
-	Destination string
+	StopTime StopTime
+	// StreamSource --stream-source / --stream-size / --stream-timeout：
+	// 单个本地 FIFO 的精确流式传输（对齐 60b2ccf）。启用时 Sync 走专用
+	// 路径，绕过远程与目录递归逻辑。
+	StreamSource StreamSource
+	Perms        bool
+	Owner        bool
+	Group        bool
+	Times        bool
+	Port         int
+	Source       []string
+	Destination  string
 }
 
 type Rsync struct {
@@ -189,6 +193,23 @@ func (r *Rsync) Sync() error {
 	}
 
 	r.stats.StartTime = time.Now()
+
+	// --stream-source：单源单目标纯本地 FIFO 传输，走专用路径（对齐
+	// upstream 60b2ccf）。CLI 已校验恰好一个本地源、本地目标与互斥选项；
+	// 这里直接执行精确读 + EOF 校验 + 原子发布，不走远程/递归逻辑。
+	if r.options.StreamSource.Enabled {
+		source := r.options.Source[0]
+		if err := SyncStreamSource(source, r.options.Destination, r.options.StreamSource); err != nil {
+			return err
+		}
+		r.stats.FilesCopied = 1
+		r.stats.BytesCopied = r.options.StreamSource.Size
+		r.stats.TotalSize = r.options.StreamSource.Size
+		r.stats.EndTime = time.Now()
+		r.printStats()
+		return nil
+	}
+
 	source := r.options.Source[0]
 
 	if r.options.Archive {

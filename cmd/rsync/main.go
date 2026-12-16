@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	version         = "0.19.0"
+	version         = "0.20.0"
 	protocolVersion = 32
 )
 
@@ -43,6 +43,14 @@ func main() {
 			// 已准入的文件正常完成，但有文件因预算未传输。
 			if rsync.IsBudgetRefused(err) {
 				os.Exit(23)
+			}
+			// --stream-source 的短读/超限/非 FIFO 对齐 RERR_FILEIO=11；
+			// FIFO 等待超时对齐 RERR_TIMEOUT=30（与 I/O 超时同码）。
+			if rsync.IsStreamFileIO(err) {
+				os.Exit(11)
+			}
+			if rsync.IsStreamTimeout(err) {
+				os.Exit(30)
 			}
 			os.Exit(1)
 		}
@@ -106,6 +114,11 @@ func run(args []string) error {
 		if remote.IsRemotePath(options.Destination) {
 			return fmt.Errorf("--file-transfer-budget requires a local copy")
 		}
+	}
+	// --stream-source：解析与互斥校验（对齐 options.c:check_stream_options）。
+	streamSrc, err := buildStreamSource(options, syscompat.StreamSourceSupported())
+	if err != nil {
+		return err
 	}
 	// --files-from：读取文件列表并构建白名单（含隐含父目录）。
 	filesFrom, err := rsync.LoadFilesFrom(options.FilesFrom, options.From0)
@@ -184,6 +197,7 @@ func run(args []string) error {
 		DestBasis:       buildDestBasis(options),
 		SizeFilter:      sizeFilter,
 		Budget:          budget,
+		StreamSource:    streamSrc,
 		ModifyWindow:    int64(options.ModifyWindow),
 		FilesFrom:       filesFrom,
 		Timeout:         options.Timeout,
@@ -239,6 +253,70 @@ func buildDeleteTiming(o *cli.Options) (rsync.DeleteTiming, error) {
 		return 0, fmt.Errorf("only one of --delete-before, --delete-during, --delete-delay, --delete-after may be specified")
 	}
 	return result, nil
+}
+
+// buildStreamSource 解析并校验 --stream-source 家族（对齐 upstream
+// options.c:check_stream_options 的互斥清单）。gosync 只校验自身具备的
+// 对应字段；每条错误消息都含 "--stream-source" 便于脚本识别。
+func buildStreamSource(o *cli.Options, supported bool) (rsync.StreamSource, error) {
+	// 未启用时也拒绝"孤儿"的 --stream-size / --stream-timeout（后者默认 30，
+	// 只有显式给出才算孤儿；pflag 无法区分默认值，故只对 size 做硬校验，
+	// timeout 交给上游语义：单独给 timeout 而无 source 会被当成普通 I/O
+	// 超时忽略，这里不误伤）。
+	if !o.StreamSource {
+		if o.StreamSize != "" {
+			return rsync.NoStreamSource(), fmt.Errorf("--stream-size and --stream-timeout require --stream-source")
+		}
+		return rsync.NoStreamSource(), nil
+	}
+
+	// 平台门禁：对齐 upstream 在非 Linux 于选项校验阶段报 not supported。
+	if !supported {
+		return rsync.NoStreamSource(), fmt.Errorf("--stream-source is not supported on this platform")
+	}
+
+	// 单源单目标、纯本地。
+	if len(o.Source) != 1 || o.Destination == "" {
+		return rsync.NoStreamSource(), fmt.Errorf("--stream-source requires one local source and one local destination")
+	}
+	for _, p := range append([]string{o.Destination}, o.Source...) {
+		if remote.IsRemotePath(p) {
+			return rsync.NoStreamSource(), fmt.Errorf("--stream-source requires one local source and one local destination")
+		}
+	}
+
+	// 解析 size / timeout（含范围校验）。
+	cfg, err := rsync.ParseStreamSource(true, o.StreamSize, o.StreamTimeout)
+	if err != nil {
+		return rsync.NoStreamSource(), err
+	}
+
+	// 与 --file-transfer-budget 互斥。
+	if o.FileTransferBudget != "" {
+		return rsync.NoStreamSource(), fmt.Errorf("--stream-source cannot be combined with --file-transfer-budget")
+	}
+	// same-directory temporary file without partials or backups。
+	if o.Inplace || o.Append || o.AppendVerify || o.Partial || o.PartialDir != "" ||
+		o.DelayUpdates || o.Backup || o.BackupDir != "" || o.Devices {
+		return rsync.NoStreamSource(), fmt.Errorf("--stream-source requires a same-directory temporary file without partials or backups")
+	}
+	// deletions / missing-arg / batch。
+	if o.Delete || o.DeleteBefore || o.DeleteDuring || o.DeleteDelay || o.DeleteAfter ||
+		o.DeleteExcluded || o.IgnoreExisting {
+		return rsync.NoStreamSource(), fmt.Errorf("--stream-source cannot be combined with deletions, missing-arg handling or batch mode")
+	}
+	// transfer selection / listing / dry-run。
+	if o.DryRun || o.Checksum || o.Update || o.UpdateLinks || o.MaxSize != "" || o.MinSize != "" ||
+		o.Existing || len(o.Exclude) > 0 || len(o.Include) > 0 || o.CvsExclude ||
+		o.Relative || o.FilesFrom != "" {
+		return rsync.NoStreamSource(), fmt.Errorf("--stream-source cannot be combined with transfer selection, listing or dry-run options")
+	}
+	// alternate paths / extended metadata / other timeout options。
+	if len(o.LinkDest) > 0 || len(o.CopyDest) > 0 || len(o.CompareDest) > 0 ||
+		o.CopyLinks || o.CopyDirLinks || o.CopyUnsafeLinks || o.Xattrs || o.Acls || o.Timeout != 0 {
+		return rsync.NoStreamSource(), fmt.Errorf("--stream-source does not support alternate paths, extended metadata or other timeout options")
+	}
+	return cfg, nil
 }
 
 // progressMode 决定实时进度模式：

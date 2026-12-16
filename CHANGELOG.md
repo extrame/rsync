@@ -4,6 +4,43 @@ All notable changes to this project are documented here. Versioning follows [Sem
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-16
+
+Seventh backlog closure (last item, done in reverse order): `--stream-source`,
+the local-FIFO exact-size transfer from upstream `60b2ccf`. The core contract —
+"require an exact byte count and EOF before replacing a regular destination" —
+is fully aligned; delta reuse is intentionally omitted (gosync's local path is
+`io.Copy`, so FIFO and ordinary local files behave identically).
+
+- `lib/syscompat/streamsource.go` + platform files (new): `IsFIFO` and
+  `ReadStreamExact(path, size, timeout)` with typed errors (`ErrStreamShort`,
+  `ErrStreamExceeds`, `ErrStreamTimeout`, `ErrStreamNotFIFO`). Non-blocking
+  open so an absent writer never blocks, bounded wait via `poll()` on Linux /
+  most *BSD and `select()` on darwin/netbsd (XNU `poll()` does not wake on
+  empty-FIFO EOF — reproduced and fixed, matching upstream's `__APPLE__`
+  fallback). Platform gate `StreamSourceSupported()` is Linux-only, matching
+  upstream `SUPPORT_STREAM_SOURCE`.
+- `lib/rsync/streamsource.go` (new): `ParseStreamSource` (size/timeout parsing
+  and range checks) and `SyncStreamSource` — verify the source is a FIFO and
+  the destination is a regular file in an existing directory, read exactly
+  `size` bytes + EOF gate, stage to a same-directory temp file and atomically
+  `rename` on success; any failure leaves the destination byte-for-byte and
+  metadata unchanged. `Rsync.Sync` routes `StreamSource.Enabled` through this
+  dedicated path.
+- `cmd/rsync/main.go`: `buildStreamSource` implements `check_stream_options`
+  validation (single local source+destination, platform gate, budget/partial/
+  backup/deletion/selection/metadata/timeouts exclusions), new exit codes
+  (short/exceeds/non-FIFO → 11 `RERR_FILEIO`, timeout → 30 `RERR_TIMEOUT`).
+- Tests: real-FIFO unit tests for success boundaries (0/1/4/32767/32768/32769/
+  262144), short, exceeds, absent-writer timeout, idle-after-data timeout,
+  and destination-preservation on every failure; CLI validation tests for the
+  platform gate and all exclusion branches.
+- New doc `docs/stream-source.md` (layering, platform matrix, poll-vs-select
+  rationale, semantic alignment, architecture-difference boundaries,
+  verification).
+
+Remaining backlog: fileflags/`--preserve-nodump`, sparse files.
+
 ## [0.19.0] - 2026-12-15
 
 Sixth backlog closure (done in reverse order): the daemon inetd /

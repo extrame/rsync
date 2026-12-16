@@ -87,8 +87,13 @@ type Options struct {
 	Timeout      int
 	// StopAt / StopAfter：--stop-at=y-m-dTh:m / --stop-after=MINS（别名 --time-limit）。
 	// 都是纯 client 侧选项，归约为绝对截止时间后在 IO 读循环检查。
-	StopAt         string
-	StopAfter      string
+	StopAt    string
+	StopAfter string
+	// StreamSource / StreamSize / StreamTimeout：--stream-source 单 FIFO 精确
+	// 流式传输家族（对齐 60b2ccf）。StreamTimeout 默认 30 秒。
+	StreamSource   bool
+	StreamSize     string
+	StreamTimeout  int
 	Stats          bool
 	ItemizeChanges bool
 	Rsh            string
@@ -235,6 +240,9 @@ func (p *Parser) setupFlags() {
 	fs.StringVar(&p.options.StopAt, "stop-at", "", "stop rsync at the specified point in time")
 	fs.StringVar(&p.options.StopAfter, "stop-after", "", "stop rsync after MINS minutes have elapsed")
 	fs.StringVar(&p.options.StopAfter, "time-limit", "", "earlier name for --stop-after")
+	fs.BoolVar(&p.options.StreamSource, "stream-source", false, "copy a local FIFO as a regular file (Linux)")
+	fs.StringVar(&p.options.StreamSize, "stream-size", "", "exact byte count expected from the FIFO")
+	fs.IntVar(&p.options.StreamTimeout, "stream-timeout", 30, "maximum wait for FIFO data or EOF (seconds)")
 	fs.BoolVar(&p.options.Stats, "stats", false, "show stats")
 	fs.BoolVarP(&p.options.ItemizeChanges, "itemize-changes", "i", false, "itemize changes")
 	fs.StringVarP(&p.options.Rsh, "rsh", "e", "", "specify remote shell")
