@@ -155,6 +155,7 @@ func (r *Rsync) syncLocalToRemote(localPath, remotePath string, config *remote.S
 	// --inplace/--append：appendMode 语义（0=off 1=append 2=append-verify），
 	// append 隐含 inplace（对齐 options.c）。
 	coordinator.SetTransferMode(r.options.Inplace, appendModeOf(r.options))
+	coordinator.SetSparse(r.options.Sparse)
 	// -D：上游 server_options 把 devices/specials 绑定为 'D'；任一开启
 	// 都需远端处理设备/特殊文件条目（单独 --specials 上游走长参数，
 	// gosync 统一按 'D' 绑定，两端行为一致）。
@@ -286,6 +287,7 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	// --inplace/--append / --bwlimit：pull 时远端 sender 是数据发送方，
 	// append 模式与带宽上限都经 server option 转发。
 	proto.SetTransferMode(r.options.Inplace, appendModeOf(r.options))
+	proto.SetSparse(r.options.Sparse)
 	proto.SetBwLimit(r.options.BwLimit)
 	proto.SetSizeFilter(r.options.SizeFilter)
 	proto.SetModifyWindow(r.options.ModifyWindow)
@@ -345,6 +347,7 @@ func (r *Rsync) syncRemoteToLocal(localPath, remotePath string, config *remote.S
 	// --inplace/--append：append 落盘直接写目标文件（append 隐含 inplace）
 	recv.SetInplace(r.options.Inplace)
 	recv.SetAppendMode(appendModeOf(r.options))
+	recv.SetSparse(r.options.Sparse)
 	// 复刻官方 rsync 88610d3 / 30f649d
 	recv.SetUpdateLinks(r.options.UpdateLinks)
 	if err := recv.SetPlacementLog(r.options.PlacementLog); err != nil {

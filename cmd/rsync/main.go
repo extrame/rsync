@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	version         = "0.20.0"
+	version         = "0.21.0"
 	protocolVersion = 32
 )
 
@@ -184,6 +184,7 @@ func run(args []string) error {
 		Inplace:         options.Inplace,
 		Append:          options.Append,
 		AppendVerify:    options.AppendVerify,
+		Sparse:          options.Sparse,
 		Perms:           options.Perms,
 		Owner:           options.Owner,
 		Group:           options.Group,

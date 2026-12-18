@@ -45,6 +45,9 @@ type Options struct {
 	Inplace       bool
 	Append        bool
 	AppendVerify  bool
+	// Sparse -S/--sparse：写文件时把长零区间写成稀疏洞；与 --inplace /
+	// --append 组合时保留目标已有前缀（对齐 aee8f3d）。
+	Sparse bool
 	Backup        bool
 	BackupDir     string
 	Suffix        string
@@ -208,6 +211,7 @@ func (p *Parser) setupFlags() {
 	// verify 用 file sum 校验已有字节，失败回退全量。append 隐含 inplace。
 	fs.BoolVar(&p.options.Append, "append", false, "append data onto shorter files (implies --inplace)")
 	fs.BoolVar(&p.options.AppendVerify, "append-verify", false, "like --append, but verify existing data (old w/ --append)")
+	fs.BoolVarP(&p.options.Sparse, "sparse", "S", false, "transform holes into sparse files")
 	fs.BoolVar(&p.options.Backup, "backup", false, "make backups (default suffix ~)")
 	fs.StringVar(&p.options.BackupDir, "backup-dir", "", "backup directory")
 	fs.StringVar(&p.options.Suffix, "suffix", "", "backup suffix (default ~, or empty with --backup-dir)")

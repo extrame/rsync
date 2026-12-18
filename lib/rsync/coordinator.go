@@ -76,6 +76,8 @@ type SyncCoordinator struct {
 	// --inplace / --append（appendMode: 0/1/2），push 时传给远端命令与 sender。
 	inplace    bool
 	appendMode int
+	// --sparse：push 时转发给远端 receiver（落盘稀疏写）。
+	sparse bool
 	// daemon 模式目标（rsync://host:port/module/path）。非 nil 时走裸 TCP
 	// + @RSYNCD 握手，而非 SSH exec。
 	daemonTarget *DaemonTarget
@@ -92,6 +94,9 @@ func (sc *SyncCoordinator) SetTransferMode(inplace bool, appendMode int) {
 	sc.inplace = inplace
 	sc.appendMode = appendMode
 }
+
+// SetSparse 设置 --sparse（须在 Connect 前调用）。
+func (sc *SyncCoordinator) SetSparse(v bool) { sc.sparse = v }
 
 // SetFilterRules 注入过滤规则集（转发给 Sender）。
 func (sc *SyncCoordinator) SetFilterRules(rs *filter.RuleSet) { sc.filterRules = rs }
@@ -159,6 +164,7 @@ func (sc *SyncCoordinator) Connect(remotePath string, isSender bool) error {
 	sc.protocol.SetCompressChoice(sc.compressChoice)
 	sc.protocol.SetBwLimit(sc.bwlimit)
 	sc.protocol.SetTransferMode(sc.inplace, sc.appendMode)
+	sc.protocol.SetSparse(sc.sparse)
 	if sc.daemonTarget != nil {
 		if err := sc.protocol.ConnectDaemon(sc.daemonTarget, isSender); err != nil {
 			return err

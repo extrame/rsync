@@ -71,3 +71,26 @@ func TestLinkPolicyFlags(t *testing.T) {
 		t.Fatalf("link policy flags should default false: %+v", o)
 	}
 }
+
+// Sparse 的短/长选项绑定与默认关闭（--sparse 对齐 aee8f3d）。
+func TestSparseFlag(t *testing.T) {
+	for _, argv := range [][]string{
+		{"rsync", "-S", "a", "b"},
+		{"rsync", "--sparse", "a", "b"},
+	} {
+		o, err := newParsed(t, argv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !o.Sparse {
+			t.Fatalf("%v: sparse not set", argv)
+		}
+	}
+	o, err := newParsed(t, []string{"rsync", "a", "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.Sparse {
+		t.Fatal("sparse should default false")
+	}
+}

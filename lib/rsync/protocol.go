@@ -122,7 +122,13 @@ type Protocol struct {
 	// inplace），append-verify 先发 --append-verify，否则 --inplace。
 	inplaceOpt    bool
 	appendModeOpt int
+	// --sparse：上游 server_options（options.c:3318）在 sparse_files 时把
+	// 'S' 加入短选项簇转发给远端 receiver，使其落盘时稀疏写。
+	sparseOpt bool
 }
+
+// SetSparse 设置转发给远端 rsync 的 --sparse（须在 Connect 前调用）。
+func (p *Protocol) SetSparse(v bool) { p.sparseOpt = v }
 
 // SetBwLimit 设置转发给远端 rsync --server 的 --bwlimit 值（原样字符串，
 // 远端自行解析；须在 Connect 前调用）。
@@ -459,6 +465,11 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		if p.compress {
 			opts += "z"
 		}
+		// -S/--sparse：options.c:3318 在 sparse_files 时把 'S' 加入短选项簇
+		// 无条件转发给远端；push 时远端 receiver 据此稀疏落盘。
+		if p.sparseOpt {
+			opts += "S"
+		}
 		// -H：远端 receiver 据此对 XMIT_HLINKED 条目执行硬链接落盘
 		if p.preserveHardLinks {
 			opts += "H"
@@ -558,6 +569,12 @@ func (p *Protocol) Connect(sshConfig *SSHConfig, remotePath string, sender bool)
 		}
 		if p.compress {
 			opts += "z"
+		}
+		// -S/--sparse：对齐 C server_options（options.c:3318）无条件转发的
+		// 'S'；pull 时远端是 sender，稀疏写只在本地 receiver 生效，转发
+		// 'S' 对 sender 无副作用，但保持命令与 upstream 一致。
+		if p.sparseOpt {
+			opts += "S"
 		}
 		// -H：远端 sender 据此在 flist 中发送 XMIT_HLINKED 条目
 		if p.preserveHardLinks {

@@ -454,6 +454,11 @@ func (p *Protocol) daemonServerArgs(t *DaemonTarget, sender bool, proto int) []s
 	} else if p.inplaceOpt {
 		args = append(args, "--inplace")
 	}
+	// --sparse：对齐 server_options（options.c:3318）转发，让 daemon 侧
+	// receiver 落盘时稀疏写（push）；pull 时 daemon 是 sender 无副作用。
+	if p.sparseOpt {
+		args = append(args, "--sparse")
+	}
 
 	// 参数序列：... . <module/path>
 	args = append(args, ".", t.daemonRemotePath())

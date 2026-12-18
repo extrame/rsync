@@ -220,6 +220,7 @@ type daemonArgs struct {
 	deleteMode   bool
 	compress     bool
 	compressZstd bool
+	sparse       bool // -S：receiver 落盘稀疏写
 	preserveUID  bool
 	preserveGID  bool
 	// preserve 位（影响 flist 解析/发送），从短选项簇与独立参数共同提取
@@ -292,6 +293,8 @@ func parseDaemonServerArgs(args []string) (*daemonArgs, error) {
 		case strings.HasPrefix(arg, "-@"):
 			v, _ := strconv.ParseInt(strings.TrimPrefix(arg, "-@"), 10, 64)
 			a.modifyWindow = v
+		case arg == "--sparse":
+			a.sparse = true
 		case arg == "--delete":
 			a.deleteMode = true
 		case arg == "--delete-before":
@@ -347,6 +350,8 @@ func parseDaemonServerArgs(args []string) (*daemonArgs, error) {
 					a.preserveAcls = true
 				case 'z':
 					a.compress = true
+				case 'S': // sparse：receiver 落盘稀疏写（aee8f3d 前缀保护）
+					a.sparse = true
 				}
 			}
 		default:
@@ -799,6 +804,7 @@ func (s *DaemonServer) runPush(br *bufio.Reader, bw *bufio.Writer, a *daemonArgs
 	recv.compatFlags = compatFlags
 	recv.checksumSeed = seed
 	recv.serverMode = true
+	recv.SetSparse(a.sparse)
 	kind, err := checksumKindForName("md5")
 	if err != nil {
 		return err

@@ -155,6 +155,10 @@ type Receiver struct {
 	inplace     bool
 	appendMode  int
 	lastFileSum []byte
+
+	// --sparse：写文件时把长零区间写成稀疏洞（syscompat.WriteSparseFile）。
+	// append 时PrefixLen=已有 basis 长度，保留前缀不被截断（aee8f3d）。
+	sparse bool
 }
 
 // SetInplace 设置 --inplace（落盘直接写目标文件，须在 PullFromRemote 前调用）。
@@ -162,6 +166,23 @@ func (r *Receiver) SetInplace(v bool) { r.inplace = v }
 
 // SetAppendMode 设置 --append 模式（须在 PullFromRemote 前调用）。
 func (r *Receiver) SetAppendMode(v int) { r.appendMode = v }
+
+// SetSparse 设置 --sparse（须在 PullFromRemote 前调用）。
+func (r *Receiver) SetSparse(v bool) { r.sparse = v }
+
+// writeRegularFile 是普通文件的统一定盘入口：根据 --sparse 选择稀疏写
+// （syscompat.WriteSparseFile）或普通 os.WriteFile。prefixLen>0 表示这是
+// append 场景、data 的前 prefixLen 字节是目标端已有前缀；稀疏写时该段
+// 原样写入、洞从 prefixLen 之后开始，对齐 upstream aee8f3d 的
+// "preserve destination prefixes during sparse append"。
+func (r *Receiver) writeRegularFile(path string, data []byte, perm os.FileMode, prefixLen int64) error {
+	if r.sparse && syscompat.SparseSupported() {
+		_, _, err := syscompat.WriteSparseFile(path, data, perm, prefixLen)
+		return err
+	}
+	// 非稀疏平台也写出正确内容（全零），仅不省盘。
+	return os.WriteFile(path, data, perm)
+}
 
 // SetChecksumParams 注入协商后的校验和参数。
 // properSeedOrder 对外只影响 md5 块校验和的 seed 顺序（CF_CHKSUM_SEED_FIX）。
@@ -968,7 +989,7 @@ func (r *Receiver) ReceiveFiles() error {
 		if _, err := r.backupExisting(file.Name, localPath); err != nil {
 			return err
 		}
-		if err := os.WriteFile(localPath, data, os.FileMode(file.Mode&0777)); err != nil {
+		if err := r.writeRegularFile(localPath, data, os.FileMode(file.Mode&0777), 0); err != nil {
 			return fmt.Errorf("write %s: %w", file.Name, err)
 		}
 
@@ -1918,13 +1939,20 @@ func (r *Receiver) transferOneFile(ndx int, entry *FileEntry, appendMode int) er
 	// 写入文件：--inplace / --append 直接写目标文件（原地更新语义——保持
 	// inode、无 tmp+rename 的原子性，这正是 inplace 的定义）；默认仍走
 	// 临时文件 + rename，避免半成品。
+	// --sparse：改走 writeRegularFile（稀疏写）。append 时把已有 basis 长度
+	// 作为 prefixLen 传入，前缀区的零不打洞、洞从 append 位置算起——对齐
+	// upstream aee8f3d "preserve destination prefixes during sparse append"。
+	var sparsePrefix int64
+	if appendReq {
+		sparsePrefix = int64(len(basisData))
+	}
 	if r.inplace || appendReq {
-		if err := os.WriteFile(localPath, data, os.FileMode(entry.Mode&0777)); err != nil {
+		if err := r.writeRegularFile(localPath, data, os.FileMode(entry.Mode&0777), sparsePrefix); err != nil {
 			return fmt.Errorf("write in-place %s: %w", entry.Name, err)
 		}
 	} else {
 		tmpPath := localPath + ".gosync-tmp"
-		if err := os.WriteFile(tmpPath, data, os.FileMode(entry.Mode&0777)); err != nil {
+		if err := r.writeRegularFile(tmpPath, data, os.FileMode(entry.Mode&0777), 0); err != nil {
 			return fmt.Errorf("write %s: %w", entry.Name, err)
 		}
 		if err := os.Rename(tmpPath, localPath); err != nil {

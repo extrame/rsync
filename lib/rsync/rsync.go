@@ -14,6 +14,7 @@ import (
 	"github.com/extrame/rsync/lib/filter"
 	"github.com/extrame/rsync/lib/flist"
 	"github.com/extrame/rsync/lib/remote"
+	"github.com/extrame/rsync/lib/syscompat"
 )
 
 type RsyncOptions struct {
@@ -70,7 +71,10 @@ type RsyncOptions struct {
 	// 失败回退全量。append 隐含 inplace（对齐 options.c）。
 	Append       bool
 	AppendVerify bool
-	Links        bool
+	// Sparse -S/--sparse：写文件时把长零区间写成稀疏洞；append 场景保留
+	// 目标已有前缀（对齐 aee8f3d）。
+	Sparse bool
+	Links  bool
 	// CopyLinks -L/--copy-links：把符号链接 dereference 成它指向的目标
 	// （普通文件/目录），而不是传输链接本身。sender 端展开 file list，
 	// 并以 -L 转发给远端 receiver 保证两端语义一致。
@@ -509,6 +513,24 @@ func (r *Rsync) syncFile(src, dst string) error {
 }
 
 func (r *Rsync) copyFile(src, dst string) error {
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+
+	if r.options.Sparse && syscompat.SparseSupported() {
+		// 纯本地 --sparse：整文件读入后稀疏写（长零区间成洞）。本地拷贝
+		// 路径目前不支持 --append（既有边界），prefixLen=0。
+		data, err := os.ReadFile(src)
+		if err != nil {
+			return err
+		}
+		if _, _, err := syscompat.WriteSparseFile(dst, data, srcInfo.Mode().Perm(), 0); err != nil {
+			return err
+		}
+		return os.Chmod(dst, srcInfo.Mode().Perm())
+	}
+
 	srcFile, err := os.Open(src)
 	if err != nil {
 		return err
@@ -526,11 +548,6 @@ func (r *Rsync) copyFile(src, dst string) error {
 	}
 
 	if _, err := io.Copy(dstFile, srcFile); err != nil {
-		return err
-	}
-
-	srcInfo, err := os.Stat(src)
-	if err != nil {
 		return err
 	}
 
