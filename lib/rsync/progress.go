@@ -22,6 +22,10 @@ import (
 // progress2 totals）：只有 generator 确认传输（ITEM_TRANSFER）的文件
 // 才计入总字节，跳过的文件不进入分母。
 //
+// 吸收官方 rsync 02e630a（progress: unknown ETA at zero rate）：progress2
+// 中间行的第 4 列显示 ETA（剩余字节 / 当前速率）；速率为 0 且仍有数据待传
+// 时显示 ??:??:??。只有最终行（Finish）显示 elapsed。
+//
 // 线程安全说明：reporter 只在单 goroutine 的传输循环中调用，无需加锁。
 // 输出_stdout = 协议流时（server 角色）绝不注入 reporter——注入是
 // client 侧 opt-in 的（见 SetProgressReporter），server.go 侧不设置。
@@ -164,7 +168,7 @@ func (p *ProgressReporter) Finish() {
 	if !p.Enabled() || p.mode != ProgressTotal || !p.inited {
 		return
 	}
-	line := p.globalLine()
+	line := p.globalLine(true) // 最终行显示 elapsed（02e630a）
 	if p.isTTY {
 		fmt.Fprintf(p.out, "\r%s\n", p.pad(line))
 	} else {
@@ -194,7 +198,7 @@ func (p *ProgressReporter) redraw() {
 	case ProgressPerFile:
 		line = p.perFileLiveLine()
 	case ProgressTotal:
-		line = p.globalLine()
+		line = p.globalLine(false) // 中间行显示 ETA（02e630a）
 	}
 	fmt.Fprintf(p.out, "\r%s", p.pad(line))
 }
@@ -212,16 +216,50 @@ func (p *ProgressReporter) perFileLiveLine() string {
 		humanSize(p.fileDone), pct, rate, formatElapsed(elapsed))
 }
 
-// globalLine 生成 progress2 全量行（对齐 log.c）：
+// globalLine 生成 progress2 全量行（对齐 log.c: rprint_progress）：
 //
-//	3.00k  75%    0.00kB/s    0:00:00 (xfr#2, to-chk=1/4)
-func (p *ProgressReporter) globalLine() string {
+//	3.00k  75%    0.00kB/s    0:00:03 (xfr#2, to-chk=1/4)
+//
+// 第 4 列语义（02e630a）：
+//   - 最终行（final=true）：显示 elapsed（已用时间）；
+//   - 中间行（final=false）：显示 ETA（剩余字节 / 当前速率）；若速率为 0
+//     且仍有数据待传，显示 ??:??:??（C 端 (!show_elapsed && !rate && ofs<size)）。
+func (p *ProgressReporter) globalLine(final bool) string {
 	pct := percentOf(p.doneBytes, p.totalBytes)
 	elapsed := time.Since(p.startTime)
-	rate := humanRate(float64(p.doneBytes) / max(elapsed.Seconds(), 1e-9))
+	bps := float64(p.doneBytes) / max(elapsed.Seconds(), 1e-9)
+	rate := humanRate(bps)
+
+	timeField := formatElapsed(elapsed)
+	if !final {
+		timeField = formatETA(p.doneBytes, p.totalBytes, elapsed)
+	}
 	return fmt.Sprintf("%10s %3d%% %8s  %s (xfr#%d, to-chk=%d/%d)",
-		humanSize(p.doneBytes), pct, rate, formatElapsed(elapsed),
+		humanSize(p.doneBytes), pct, rate, timeField,
 		p.xfr, p.chkLeft, p.chkTotal)
+}
+
+// formatETA 计算 ETA（对齐 progress.c rprint_progress 的 remain 计算）。
+// remain = (size - ofs) / rate；rate=0 且仍有数据待传时显示 ??:??:??。
+func formatETA(done, total int64, elapsed time.Duration) string {
+	remaining := total - done
+	if remaining <= 0 {
+		return formatElapsed(0)
+	}
+	secs := elapsed.Seconds()
+	var rate float64
+	if secs > 0 {
+		rate = float64(done) / secs
+	}
+	if rate <= 0 {
+		return "??:??:??"
+	}
+	remain := float64(remaining) / rate
+	// 对齐 C 端：负数或超过 9999 小时视为未知。
+	if remain < 0 || remain > 9999.0*3600.0 {
+		return "??:??:??"
+	}
+	return formatElapsed(time.Duration(remain * float64(time.Second)))
 }
 
 func percentOf(done, total int64) int {

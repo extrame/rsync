@@ -1817,7 +1817,13 @@ func derefForPolicy(absPath, relPath string, policy LinkPolicy) (os.FileInfo, bo
 //  2. 需要 (dev,ino) 循环保护，避免链接成环时无限递归。
 func collectFilesToSendPolicy(srcDir string, rules *filter.RuleSet, preserveXattrs, preserveAcls bool, policy LinkPolicy) ([]FileToSend, error) {
 	var files []FileToSend
-	hasRules := rules != nil && len(rules.Rules()) > 0
+	// mergeStack 承载 per-dir merge 规则（':'/dir-merge）；普通 exclude/include
+	// 规则仍在 base RuleSet 中。二者统一经 mergeStack.Check 求值（子目录规则优先）。
+	mergeStack, err := filter.NewMergeStack(rules)
+	if err != nil {
+		return nil, err
+	}
+	hasRules := mergeStack.HasRules()
 	// ancestors 记录当前递归链上的目录 (dev,ino)，只用于拦截真正的环
 	// （如 d/sub/loop -> d）。不能做成全局 visited 集合：-k/-L 下同一个
 	// 真实目录可能通过不同链接以不同名字出现多次（rsync 会把它们都发送），
@@ -1941,6 +1947,13 @@ func collectFilesToSendPolicy(srcDir string, rules *filter.RuleSet, preserveXatt
 		// 退出本层时移出祖先链：同一 inode 在不同分支可再次进入。
 		defer delete(ancestors, id)
 
+		// 进入目录时加载本目录的 per-dir merge 文件；退出时弹栈。
+		// 根目录（relDir==""）也在 PushDir 中登记一层（通常为 NULL 规则）。
+		if err := mergeStack.PushDir(absDir, relDir); err != nil {
+			return err
+		}
+		defer mergeStack.PopDir()
+
 		entries, err := os.ReadDir(absDir)
 		if err != nil {
 			return err
@@ -1971,8 +1984,10 @@ func collectFilesToSendPolicy(srcDir string, rules *filter.RuleSet, preserveXatt
 		}
 
 		// 过滤规则（exclude.c 语义：第一条命中的规则生效；排除目录剪枝）
+		// 经 MergeStack 求值：per-dir merge 按目录压栈、子目录规则优先；
+		// 无 per-dir merge 时等价于原 RuleSet.Check。
 		if hasRules {
-			switch rules.Check(relPath, info.IsDir(), true) {
+			switch mergeStack.Check(relPath, info.IsDir(), true) {
 			case -1:
 				return nil
 			}

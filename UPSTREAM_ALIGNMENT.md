@@ -7,13 +7,13 @@ This document records gosync's **alignment progress and the baseline commit** re
 | Item | Value |
 |---|---|
 | Upstream repo | `https://github.com/WayneD/rsync` (use mirror `https://gitee.com/mirrors/rsync.git` when GitHub is unreachable) |
-| Alignment baseline commit | `e72a464f66e3cfee9c17b5f34329acdfbfdb1194` (`e72a464`, 2026-12-11) |
-| Review scope | The 25 commits `df0bb4e..e72a464`: 16 skip / 7 port / 2 backlog — tables in §2b & §2c |
+| Alignment baseline commit | `ccd9b8b75319c06ed53067c3ff56159914478b3d` (`ccd9b8b7`, 2026-12-15) |
+| Review scope | The 25 commits `df0bb4e..e72a464`: 16 skip / 8 port / 1 backlog (tables in §2b & §2c), plus 1 follow-up commit `e72a464..ccd9b8b7` (docs only, skip) |
 | Local C source tree | `../c-rsync/`, `RSYNC_VERSION = 3.5.0dev` (from an early source tarball, not a git clone) |
 | Persistent upstream clone | `../rsync-upstream/` (full git clone of the official repo; replaced the old throwaway `/tmp/rsync-official`) |
-| gosync version | `v0.21.0` |
+| gosync version | `v0.22.0` |
 
-> Next incremental alignment starting point: `git log --date=short --pretty=format:"%h %ad %s" e72a464..HEAD`
+> Next incremental alignment starting point: after `git -C ../rsync-upstream fetch origin`, run `git log --date=short --pretty=format:"%h %ad %s" ccd9b8b7..origin/master` (use `origin/master`, not `HEAD`).
 
 ## 2. Review of the last 10 upstream commits
 
@@ -66,8 +66,9 @@ This document records gosync's **alignment progress and the baseline commit** re
 | `a6e63c3` | 12-04 | syscall: restore nested Unix sockets through checked parents | skip | C path-safety (`O_NOFOLLOW`/bindat) for nested sockets; gosync socket handling independent, no wire change |
 | `02e630a` | 12-03 | progress: show unknown ETA when data remains at zero rate | skip | gosync progress2 column 4 shows **elapsed**, not ETA (model choice since v0.4.0); this commit patches C's ETA zero-rate corner case, which has no counterpart field in gosync. Not a capability gap — progress2 itself is present. (A future "align progress2 ETA column" enhancement could be filed separately.) |
 | `4da5640` | 11-28 | ci: restore LLVM packages and verify blocked endpoint reporting | skip | CI scripts/workflows only |
+| `ccd9b8b7` | 12-15 | docs: set maintainer funding and contribution expectations | skip | docs only (`.github/FUNDING.yml`, `AGENTS.md`, `CONTRIBUTING.md`, `README.md`); no code or protocol/feature semantics. Baseline advanced to this commit. |
 
-**Summary**: 25 commits → 16 `skip` (CI/build/docs/testsuite + C-internal no-wire changes + `inc_recurse` boundary + progress elapsed-vs-ETA model difference), 8 `port` (`70a6dff`, `46c031c` landed in v0.14.0; `e72a464` landed in v0.15.0; `305e73b` landed in v0.16.0; `adfb1e8` landed in v0.17.0; `cc4eed0` landed in v0.18.0; `60b2ccf` landed in v0.20.0; `aee8f3d` landed in v0.21.0), 1 `backlog` still open (fileflags/nodump ×2). Baseline `e72a464`; the ported commits are backlog closures under the corrected criterion. Two foundation gaps discovered while porting were also closed: the daemon inetd/Unix-socket listener in v0.19.0 and module ACLs in v0.18.0. Remaining gaps are tracked in §2c.
+**Summary**: 25 commits → 16 `skip` (CI/build/docs/testsuite + C-internal no-wire changes + `inc_recurse` boundary + progress elapsed-vs-ETA model difference), 8 `port` (`70a6dff`, `46c031c` landed in v0.14.0; `e72a464` landed in v0.15.0; `305e73b` landed in v0.16.0; `adfb1e8` landed in v0.17.0; `cc4eed0` landed in v0.18.0; `60b2ccf` landed in v0.20.0; `aee8f3d` landed in v0.21.0), 1 `backlog` still open (fileflags/nodump ×2). Plus 1 follow-up commit `ccd9b8b7` (docs only, skip) after `e72a464`; baseline advanced to `ccd9b8b7`. The ported commits are backlog closures under the corrected criterion. Two foundation gaps discovered while porting were also closed: the daemon inetd/Unix-socket listener in v0.19.0 and module ACLs in v0.18.0. Remaining gaps are tracked in §2c.
 
 ## 2c. Backlog — feature gaps to close (as of 2026-12-14)
 
@@ -204,11 +205,26 @@ Baseline commit is unchanged: v0.9 ports options from the reference tree rather 
 
 ## 8. Next incremental alignment procedure
 
-1. **Refresh the upstream repo**: `git -C ../rsync-upstream fetch origin` (persistent clone at `../rsync-upstream/`; fall back to re-cloning `https://gitee.com/mirrors/rsync.git` only if it is missing).
-2. **List new commits**: `git log --date=short --pretty=format:"%h %ad %s" e72a464..HEAD`.
+1. **Refresh the upstream repo**: `git -C ../rsync-upstream fetch origin` (persistent clone at `../rsync-upstream/`; fall back to re-cloning `https://gitee.com/mirrors/rsync.git` only if it is missing). `fetch` updates `origin/master` but does **not** move the local `HEAD` — always evaluate against `origin/master`, never `HEAD` (a bare `fetch` with `HEAD`-based `git log` silently reports no new commits and misses the alignment).
+2. **List new commits**: `git log --date=short --pretty=format:"%h %ad %s" e72a464..origin/master`.
 3. **Evaluate each commit** — classify into exactly one of three buckets (the missing-foundation case is NOT a skip reason):
    - **(A) skip — not rsync feature semantics**: CI / build / docs / testsuite, C-internal refactors with no wire-format or behavioral change, and deliberately-excluded protocol boundaries (e.g. `inc_recurse`). These do not create a gosync gap.
    - **(B) port now — feature semantics + gosync already has the foundation**: implement and verify in this pass.
    - **(C) backlog — feature semantics but gosync lacks the foundation**: **this is a gap to close, not a skip**. Record it in §2c with its dependency/cost, then schedule the port. Refusing to port purely because the foundation is missing would freeze gosync and leave it permanently behind.
 4. **Port**: CLI option → `RsyncOptions` → sender/receiver propagation → `Receiver`/`Sender` implementation → unit tests + e2e (`test/e2e_ssh.sh`, target config in `test/.e2e_target.sh`).
-5. **Update the baseline**: after porting and verifying, update the baseline commit in section 1 to the new upstream HEAD, refresh the section-2 review table, and clear WIP statuses in section 3.
+5. **Update the baseline**: after porting and verifying, update the baseline commit in section 1 to the new upstream `origin/master`, refresh the section-2 review table, and clear WIP statuses in section 3. Always read `origin/master`, not local `HEAD` (step 1).
+
+## 9. v0.22.0 — dir-merge filter rules + progress2 ETA
+
+Two non-commit-tied alignments landed in v0.22.0 (both source-level ports of
+the C reference tree / previously-deferred items):
+
+| Feature | C reference | gosync implementation | status |
+|---|---|---|---|
+| per-directory merge files (`.` / `:` / `--filter=merge,dir-merge`) | `exclude.c:parse_rule_tok` (`FILTRULE_MERGE_FILE`/`PERDIR_MERGE`), `parse_merge_name`, `push_local_filters`/`pop_local_filters`, `parse_filter_file` | `lib/filter/merge.go` `MergeStack` (push/pop layers, child-rules-first, `n` no-inherit, `e` exclude-self, `w` word-split, `-`/`+` no-prefixes); `Rule` extended with merge flags; `WirePrefix`/`WireStrings` emit `:`/`n`/`w`/`e`; wired into `collectFilesToSendPolicy` | ✅ verified: parse unit tests + stack-semantics tests + gosync-push vs native 3.4.3 e2e (inherit / child-override / `e` / `n` / long form all match) |
+| progress2 ETA column (`02e630a`, previously skip) | `progress.c:rprint_progress` `show_elapsed` + `??:??:??` for zero-rate ETA | `lib/rsync/progress.go`: `globalLine(final bool)` shows ETA on intermediate rows, elapsed on final; `formatETA` with zero-rate/unknown handling | ✅ verified: unit tests (`TestFormatETA`, `TestProgress2ETAMidVsFinal`, `TestProgress2ZeroRateUnknown`) |
+
+Note: gosync local-copy path uses `flist.ScanDirectory` and does not apply
+filter rules (pre-existing; filters are a sender/remote-mode feature — see §2
+"gosync uses SSH remote mode"). dir-merge is therefore exercised on the push
+(sender) path, which is where upstream applies it too.

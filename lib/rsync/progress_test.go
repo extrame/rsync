@@ -207,3 +207,69 @@ func TestProgressPadOverwrite(t *testing.T) {
 		t.Fatalf("padded short line %d < long line %d", len(short), len(long))
 	}
 }
+
+// TestFormatETA 覆盖官方 02e630a：中间行 ETA、零速率未知、超长未知。
+func TestFormatETA(t *testing.T) {
+	tests := []struct {
+		name             string
+		done, total      int64
+		elapsed          time.Duration
+		want             string
+	}{
+		{"zero-rate with data remaining", 0, 1000, 2 * time.Second, "??:??:??"},
+		{"zero elapsed with data remaining", 0, 1000, 0, "??:??:??"},
+		{"normal eta", 100, 1100, 1 * time.Second, "0:00:10"}, // 1000B / 100B/s
+		{"nothing remaining", 1000, 1000, time.Second, "0:00:00"},
+		{"over-completed", 1200, 1000, time.Second, "0:00:00"},
+	}
+	for _, tc := range tests {
+		if got := formatETA(tc.done, tc.total, tc.elapsed); got != tc.want {
+			t.Errorf("%s: formatETA(%d,%d,%v) = %q want %q",
+				tc.name, tc.done, tc.total, tc.elapsed, got, tc.want)
+		}
+	}
+}
+
+// TestProgress2ETAMidVsFinal 验证 progress2 中间行显示 ETA、最终行显示 elapsed。
+func TestProgress2ETAMidVsFinal(t *testing.T) {
+	p, buf := newTestReporter(ProgressTotal)
+	p.Init(1)
+	p.ExpectFile(1100)
+	p.FileStart("a", 1100)
+	p.startTime = time.Now().Add(-1 * time.Second)
+	p.doneBytes = 100
+	p.fileDone = 100
+
+	// 中间行（redraw）应含 ETA（此处速率 100B/s，剩 1000B → 0:00:10）。
+	p.redraw()
+	mid := buf.String()
+	if !strings.Contains(mid, "0:00:10") {
+		t.Fatalf("intermediate row should show ETA 0:00:10, got %q", mid)
+	}
+	if strings.Contains(mid, "??:??:??") {
+		t.Fatalf("intermediate row with rate should not be unknown, got %q", mid)
+	}
+
+	// 最终行应显示 elapsed（约 1 秒 → 0:00:01），不再是 ETA。
+	buf.Reset()
+	p.Finish()
+	final := buf.String()
+	if !strings.Contains(final, "0:00:01") {
+		t.Fatalf("final row should show elapsed ~0:00:01, got %q", final)
+	}
+}
+
+// TestProgress2ZeroRateUnknown 验证速率为 0 且仍有数据时的 ??:??:??。
+func TestProgress2ZeroRateUnknown(t *testing.T) {
+	p, buf := newTestReporter(ProgressTotal)
+	p.Init(2)
+	p.ExpectFile(500)
+	p.ExpectFile(500)
+	p.FileStart("a", 500)
+	// doneBytes=0, totalBytes=1000, elapsed>0 → rate 0 → ??:??:??
+	p.startTime = time.Now().Add(-2 * time.Second)
+	p.redraw()
+	if got := buf.String(); !strings.Contains(got, "??:??:??") {
+		t.Fatalf("zero-rate intermediate row should show ??:??:??, got %q", got)
+	}
+}

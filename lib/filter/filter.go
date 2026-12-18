@@ -20,7 +20,10 @@
 //	p  perishable
 //	C  CVS-ignore expansion (word-split default CVS ignore list)
 //
-// Merge files (". "/": " dir-merge) are intentionally not implemented.
+// Merge files (". "/": " / "--filter=merge/dir-merge") load their rules from
+// a file; dir-merge (':') re-reads the named file in every visited directory
+// with child rules taking precedence and optional inheritance control ('n'),
+// self-exclusion ('e') and word splitting ('w'). See merge.go.
 //
 // Matching semantics follow exclude.c:rule_matches and lib/wildmatch.c:
 //   - a pattern without '/' and without "**" matches the basename only;
@@ -35,6 +38,7 @@ package filter
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 )
 
@@ -65,6 +69,15 @@ type Rule struct {
 
 	SlashCnt int    // number of '/' in the pattern
 	Pattern  string // normalized pattern (no trailing '/')
+
+	// Merge-file fields (exclude.c FILTRULE_MERGE_FILE family).
+	MergeFile   bool   // '.' / 'merge' or ':' / 'dir-merge': rules come from a file
+	PerDir      bool   // ':' / 'dir-merge': re-read per directory
+	ExcludeSelf bool   // 'e' modifier: exclude the merge file itself
+	NoInherit   bool   // 'n' modifier: don't inherit rules into child dirs
+	WordSplit   bool   // 'w' modifier: word-split the merge file (CVS-style)
+	NoPrefixesMerge bool // '-'/'+' modifier: merge file lines are plain patterns
+	MergeName       string // merge file name/path (already cleaned)
 }
 
 // RuleSet is an ordered list of filter rules; the first matching rule wins.
@@ -106,8 +119,32 @@ func (rs *RuleSet) applyParsed(rule *Rule, pattern string) {
 		rs.rules = nil
 		return
 	}
+	if rule.MergeFile {
+		// For a merge rule the pattern is the merge file's name/path. Keep
+		// it as MergeName; it is not an ordinary match pattern, so it is
+		// stored separately and excluded from wire pattern emission below.
+		rule.MergeName = cleanMergeName(pattern)
+		if rule.MergeName == "" {
+			rule.MergeName = ".cvsignore"
+		}
+		rule.Pattern = rule.MergeName
+		rule.SlashCnt = strings.Count(rule.Pattern, "/")
+		rs.rules = append(rs.rules, rule)
+		return
+	}
 	normalizePattern(rule, pattern)
 	rs.rules = append(rs.rules, rule)
+}
+
+// cleanMergeName cleans a merge file path: collapses "./" and trims a single
+// trailing slash, matching clean_fname(CFN_COLLAPSE_DOT_DOT_DIRS) closely
+// enough for the merge names gosync accepts.
+func cleanMergeName(p string) string {
+	if p == "" {
+		return ""
+	}
+	p = filepath.Clean(p)
+	return p
 }
 
 // normalizePattern applies exclude.c:add_rule normalization: trailing '/'
@@ -222,6 +259,18 @@ func ParseRule(ruleStr string, mode ParseMode) (*Rule, string, error) {
 		} else {
 			ch, s = s[0], s[1:]
 		}
+	case strings.HasPrefix(s, "dir-merge"):
+		if rest, ok := ruleKeyword(s, "dir-merge"); ok {
+			ch, s = ':', rest
+		} else {
+			ch, s = s[0], s[1:]
+		}
+	case strings.HasPrefix(s, "merge"):
+		if rest, ok := ruleKeyword(s, "merge"); ok {
+			ch, s = '.', rest
+		} else {
+			ch, s = s[0], s[1:]
+		}
 	default:
 		ch = s[0]
 		s = s[1:]
@@ -231,6 +280,11 @@ func ParseRule(ruleStr string, mode ParseMode) (*Rule, string, error) {
 	case '+':
 		rule.Include = true
 	case '-':
+	case ':':
+		rule.MergeFile = true
+		rule.PerDir = true
+	case '.':
+		rule.MergeFile = true
 	case 'H':
 		rule.SenderSide = true
 		prefixSide = true
@@ -276,6 +330,37 @@ func ParseRule(ruleStr string, mode ParseMode) (*Rule, string, error) {
 				return nil, "", fmt.Errorf("invalid modifier 'C' in filter rule: %s", ruleStr)
 			}
 			rule.CVSIgnore = true
+		case '-':
+			// no-prefixes merge file: lines are plain exclude patterns.
+			if !rule.MergeFile || rule.NoPrefixesMerge {
+				return nil, "", fmt.Errorf("invalid modifier '-' in filter rule: %s", ruleStr)
+			}
+			rule.NoPrefixesMerge = true
+		case '+':
+			// no-prefixes merge file: lines are plain include patterns.
+			if !rule.MergeFile || rule.NoPrefixesMerge {
+				return nil, "", fmt.Errorf("invalid modifier '+' in filter rule: %s", ruleStr)
+			}
+			rule.NoPrefixesMerge = true
+			rule.Include = true
+		case 'e':
+			if !rule.MergeFile {
+				return nil, "", fmt.Errorf("invalid modifier 'e' in filter rule: %s", ruleStr)
+			}
+			rule.ExcludeSelf = true
+		case 'n':
+			if !rule.MergeFile {
+				return nil, "", fmt.Errorf("invalid modifier 'n' in filter rule: %s", ruleStr)
+			}
+			rule.NoInherit = true
+		case 'w':
+			if !rule.MergeFile {
+				return nil, "", fmt.Errorf("invalid modifier 'w' in filter rule: %s", ruleStr)
+			}
+			rule.WordSplit = true
+		case 'x':
+			// xattr filter flag: gosync applies -X as a whole, so accept and
+			// ignore it for wire compatibility (exclude.c FILTRULE_XATTR).
 		default:
 			return nil, "", fmt.Errorf("invalid modifier '%c' in filter rule: %s", s[0], ruleStr)
 		}
@@ -304,9 +389,9 @@ func ruleKeyword(s, name string) (string, bool) {
 	return "", false
 }
 
-// NoPrefixes reports whether the rule is a no-prefixes merge rule; gosync
-// does not implement merge files.
-func (r *Rule) NoPrefixes() bool { return false }
+// NoPrefixes reports whether the rule is a no-prefixes merge rule (CVS-style
+// file whose lines are plain include/exclude patterns).
+func (r *Rule) NoPrefixes() bool { return r.NoPrefixesMerge }
 
 // sideApplicable reports whether the rule applies to the given side
 // (exclude.c elide semantics): a rule with an explicit side flag applies
@@ -334,6 +419,10 @@ func (r *Rule) sideApplicable(sender bool) bool {
 func (rs *RuleSet) Check(path string, isDir bool, sender bool) int {
 	for _, r := range rs.rules {
 		if !r.sideApplicable(sender) {
+			continue
+		}
+		if r.MergeFile {
+			// Merge templates are expanded by MergeStack, not matched here.
 			continue
 		}
 		if r.CVSIgnore {
@@ -503,10 +592,13 @@ func (rs *RuleSet) AddCVSIgnore() {
 }
 
 // WirePrefix returns the prefix that upstream get_rule_prefix() emits for
-// this rule (protocol >= 29), e.g. "- ", "+s ", "-r ", "-/! ".
+// this rule (protocol >= 29), e.g. "- ", "+s ", "-r ", ":n ". It mirrors
+// exclude.c:get_rule_prefix so merge rules can be forwarded to the peer.
 func (r *Rule) WirePrefix() string {
 	var b strings.Builder
-	if r.Include {
+	if r.PerDir {
+		b.WriteByte(':')
+	} else if r.Include {
 		b.WriteByte('+')
 	} else {
 		b.WriteByte('-')
@@ -519,6 +611,23 @@ func (r *Rule) WirePrefix() string {
 	}
 	if r.CVSIgnore {
 		b.WriteByte('C')
+	} else {
+		if r.NoInherit {
+			b.WriteByte('n')
+		}
+		if r.WordSplit {
+			b.WriteByte('w')
+		}
+		if r.NoPrefixesMerge {
+			if r.Include {
+				b.WriteByte('+')
+			} else {
+				b.WriteByte('-')
+			}
+		}
+	}
+	if r.ExcludeSelf {
+		b.WriteByte('e')
 	}
 	if r.SenderSide {
 		b.WriteByte('s')
@@ -566,8 +675,9 @@ func (rs *RuleSet) WireStrings(amSender, deleteExcluded bool) []string {
 			} else {
 				elide = 1
 			}
-		} else if deleteExcluded && !r.SenderSide && !r.ReceiverSide {
+		} else if deleteExcluded && !r.SenderSide && !r.ReceiverSide && !r.MergeFile {
 			// Plain rules become sender-side under --delete-excluded.
+			// Per-dir merge rules are exempt (exclude.c:send_rules).
 			if amSender {
 				elide = 1
 			} else {
